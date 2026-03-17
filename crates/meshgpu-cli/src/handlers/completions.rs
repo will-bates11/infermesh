@@ -1,0 +1,158 @@
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::IntoResponse;
+use axum::Json;
+use meshgpu_core::ollama_types::OllamaGenerateResponse;
+use meshgpu_core::openai_types::*;
+use meshgpu_core::translate::{completion_request_to_ollama, ollama_generate_to_openai};
+use tokio_stream::StreamExt;
+
+use crate::proxy::AppState;
+
+fn generate_id() -> String {
+    format!("cmpl-{}", uuid::Uuid::new_v4().simple())
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+pub async fn completions(
+    State(state): State<AppState>,
+    Json(req): Json<CompletionRequest>,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let stream = req.stream.unwrap_or(false);
+
+    if stream {
+        handle_streaming(state, req).await
+    } else {
+        handle_non_streaming(state, req).await
+    }
+}
+
+async fn handle_non_streaming(
+    state: AppState,
+    req: CompletionRequest,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let ollama_req = completion_request_to_ollama(&req, false);
+
+    let resp = state.ollama.generate(&ollama_req).await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse {
+                error: ErrorBody {
+                    message: format!("Ollama error: {e}"),
+                    r#type: "upstream_error".to_string(),
+                    code: None,
+                },
+            }),
+        )
+    })?;
+
+    let ollama_resp: OllamaGenerateResponse = resp.json().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: ErrorBody {
+                    message: format!("Failed to parse Ollama response: {e}"),
+                    r#type: "internal_error".to_string(),
+                    code: None,
+                },
+            }),
+        )
+    })?;
+
+    let id = generate_id();
+    let created = now_unix();
+    let response = ollama_generate_to_openai(&ollama_resp, &id, created);
+    Ok(Json(response).into_response())
+}
+
+async fn handle_streaming(
+    state: AppState,
+    req: CompletionRequest,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let ollama_req = completion_request_to_ollama(&req, true);
+
+    let resp = state.ollama.generate(&ollama_req).await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse {
+                error: ErrorBody {
+                    message: format!("Ollama error: {e}"),
+                    r#type: "upstream_error".to_string(),
+                    code: None,
+                },
+            }),
+        )
+    })?;
+
+    let id = generate_id();
+    let created = now_unix();
+    let model = req.model.clone();
+
+    let byte_stream = resp.bytes_stream();
+
+    let stream = async_stream::stream! {
+        let mut buffer = String::new();
+
+        tokio::pin!(byte_stream);
+
+        while let Some(chunk_result) = byte_stream.next().await {
+            let bytes = match chunk_result {
+                Ok(b) => b,
+                Err(_) => break,
+            };
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+
+            while let Some(newline_pos) = buffer.find('\n') {
+                let line = buffer[..newline_pos].trim().to_string();
+                buffer = buffer[newline_pos + 1..].to_string();
+
+                if line.is_empty() {
+                    continue;
+                }
+
+                let ollama_chunk: OllamaGenerateResponse = match serde_json::from_str(&line) {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+
+                if ollama_chunk.done {
+                    let final_chunk = CompletionChunk {
+                        id: id.clone(),
+                        object: "text_completion".to_string(),
+                        created,
+                        model: model.clone(),
+                        choices: vec![CompletionChunkChoice {
+                            index: 0,
+                            text: String::new(),
+                            finish_reason: Some("stop".to_string()),
+                        }],
+                    };
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data(serde_json::to_string(&final_chunk).unwrap()));
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]".to_string()));
+                } else {
+                    let chunk = CompletionChunk {
+                        id: id.clone(),
+                        object: "text_completion".to_string(),
+                        created,
+                        model: model.clone(),
+                        choices: vec![CompletionChunkChoice {
+                            index: 0,
+                            text: ollama_chunk.response.clone(),
+                            finish_reason: None,
+                        }],
+                    };
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data(serde_json::to_string(&chunk).unwrap()));
+                }
+            }
+        }
+    };
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response())
+}
