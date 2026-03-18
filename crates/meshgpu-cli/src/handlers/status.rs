@@ -1,5 +1,6 @@
 use axum::extract::State;
 use axum::Json;
+use meshgpu_net::metrics::MetricsSnapshot;
 use serde::Serialize;
 
 use crate::proxy::AppState;
@@ -19,6 +20,8 @@ pub struct PeerStatusEntry {
     pub node_name: String,
     pub addr: String,
     pub model_count: usize,
+    pub routing_score: u64,
+    pub metrics: MetricsSnapshot,
 }
 
 #[derive(Serialize)]
@@ -38,10 +41,12 @@ pub async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
         let peer_count = connected.len();
         let peers: Vec<PeerStatusEntry> = connected
             .iter()
-            .map(|(name, addr, models)| PeerStatusEntry {
+            .map(|(name, addr, models, metrics, score)| PeerStatusEntry {
                 node_name: name.clone(),
                 addr: addr.to_string(),
                 model_count: models.len(),
+                routing_score: *score,
+                metrics: metrics.clone(),
             })
             .collect();
 

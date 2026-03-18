@@ -43,6 +43,7 @@ pub async fn completions(
 
     // If we have a mesh, try routing to a peer
     if let Some(mesh) = &state.mesh {
+        tracing::info!("Local Ollama failed for '{}', trying mesh peers", req.model);
         return handle_mesh_completion(mesh, &req, stream).await;
     }
 
@@ -172,14 +173,16 @@ async fn handle_streaming(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response())
 }
 
-/// Try to forward a completion request to a mesh peer.
+/// Try to forward a completion request to mesh peers with fallback.
 async fn handle_mesh_completion(
     mesh: &Arc<Mesh>,
     req: &CompletionRequest,
     stream: bool,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
-    let peer = mesh.find_peer_for_model(&req.model).await.ok_or_else(|| {
-        (
+    let peers = mesh.find_peers_for_model(&req.model).await;
+
+    if peers.is_empty() {
+        return Err((
             StatusCode::NOT_FOUND,
             Json(ErrorResponse {
                 error: ErrorBody {
@@ -188,15 +191,47 @@ async fn handle_mesh_completion(
                     code: None,
                 },
             }),
-        )
-    })?;
+        ));
+    }
 
-    tracing::info!(
-        "Routing '{}' to peer '{}'",
-        req.model,
-        peer.capabilities.node_name
-    );
+    let mut last_error = None;
 
+    for peer in &peers {
+        tracing::info!(
+            "Trying '{}' on peer '{}' (score={})",
+            req.model,
+            peer.capabilities.node_name,
+            peer.metrics.score()
+        );
+
+        let guard = peer.metrics.start_request();
+
+        match try_mesh_completion_peer(peer, req, stream).await {
+            Ok(response) => {
+                peer.metrics.record_success(guard);
+                return Ok(response);
+            }
+            Err(e) => {
+                peer.metrics.record_failure(guard);
+                tracing::warn!(
+                    "Peer '{}' failed: {}",
+                    peer.capabilities.node_name,
+                    e.1.error.message
+                );
+                last_error = Some(e);
+            }
+        }
+    }
+
+    Err(last_error.unwrap())
+}
+
+/// Attempt a single mesh completion request to one peer.
+async fn try_mesh_completion_peer(
+    peer: &meshgpu_net::mesh::ConnectedPeer,
+    req: &CompletionRequest,
+    stream: bool,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
     let ollama_req = completion_request_to_ollama(req, stream);
     let body = serde_json::to_vec(&ollama_req).unwrap();
 
