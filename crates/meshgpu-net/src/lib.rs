@@ -1,4 +1,6 @@
+pub mod health;
 pub mod mesh;
 pub mod peer;
+pub mod peers_file;
 pub mod relay;
 pub mod transport;

@@ -252,22 +252,6 @@ async fn handle_mesh_chat(
     let model = req.model.clone();
 
     if stream {
-        // Read all data from peer, then parse and stream as SSE
-        let data = recv.read_to_end(10 * 1024 * 1024).await.map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(ErrorResponse {
-                    error: ErrorBody {
-                        message: format!("Error reading peer response: {e}"),
-                        r#type: "mesh_error".to_string(),
-                        code: None,
-                    },
-                }),
-            )
-        })?;
-
-        let buffer = String::from_utf8_lossy(&data).to_string();
-
         let stream = async_stream::stream! {
             // Send initial role chunk
             let initial = ChatCompletionChunk {
@@ -288,52 +272,67 @@ async fn handle_mesh_chat(
                 Event::default().data(serde_json::to_string(&initial).unwrap())
             );
 
-            for line in buffer.lines() {
-                let line = line.trim();
-                if line.is_empty() { continue; }
+            let mut buffer = String::new();
+            let mut buf = [0u8; 8192];
 
-                let ollama_chunk: OllamaChatResponse =
-                    match serde_json::from_str(line) {
-                        Ok(c) => c,
-                        Err(_) => continue,
-                    };
+            loop {
+                match recv.read(&mut buf).await {
+                    Ok(Some(n)) => {
+                        buffer.push_str(&String::from_utf8_lossy(&buf[..n]));
 
-                if ollama_chunk.done {
-                    let final_chunk = ChatCompletionChunk {
-                        id: id.clone(),
-                        object: "chat.completion.chunk".to_string(),
-                        created,
-                        model: model.clone(),
-                        choices: vec![ChatChunkChoice {
-                            index: 0,
-                            delta: ChatDelta { role: None, content: None },
-                            finish_reason: Some("stop".to_string()),
-                        }],
-                    };
-                    yield Ok::<_, std::convert::Infallible>(
-                        Event::default().data(serde_json::to_string(&final_chunk).unwrap())
-                    );
-                    yield Ok::<_, std::convert::Infallible>(
-                        Event::default().data("[DONE]".to_string())
-                    );
-                } else {
-                    let chunk = ChatCompletionChunk {
-                        id: id.clone(),
-                        object: "chat.completion.chunk".to_string(),
-                        created,
-                        model: model.clone(),
-                        choices: vec![ChatChunkChoice {
-                            index: 0,
-                            delta: ChatDelta {
-                                role: None,
-                                content: Some(ollama_chunk.message.content.clone()),
-                            },
-                            finish_reason: None,
-                        }],
-                    };
-                    yield Ok::<_, std::convert::Infallible>(
-                        Event::default().data(serde_json::to_string(&chunk).unwrap())
-                    );
+                        while let Some(newline_pos) = buffer.find('\n') {
+                            let line = buffer[..newline_pos].trim().to_string();
+                            buffer = buffer[newline_pos + 1..].to_string();
+
+                            if line.is_empty() { continue; }
+
+                            let ollama_chunk: OllamaChatResponse =
+                                match serde_json::from_str(&line) {
+                                    Ok(c) => c,
+                                    Err(_) => continue,
+                                };
+
+                            if ollama_chunk.done {
+                                let final_chunk = ChatCompletionChunk {
+                                    id: id.clone(),
+                                    object: "chat.completion.chunk".to_string(),
+                                    created,
+                                    model: model.clone(),
+                                    choices: vec![ChatChunkChoice {
+                                        index: 0,
+                                        delta: ChatDelta { role: None, content: None },
+                                        finish_reason: Some("stop".to_string()),
+                                    }],
+                                };
+                                yield Ok::<_, std::convert::Infallible>(
+                                    Event::default().data(serde_json::to_string(&final_chunk).unwrap())
+                                );
+                                yield Ok::<_, std::convert::Infallible>(
+                                    Event::default().data("[DONE]".to_string())
+                                );
+                            } else {
+                                let chunk = ChatCompletionChunk {
+                                    id: id.clone(),
+                                    object: "chat.completion.chunk".to_string(),
+                                    created,
+                                    model: model.clone(),
+                                    choices: vec![ChatChunkChoice {
+                                        index: 0,
+                                        delta: ChatDelta {
+                                            role: None,
+                                            content: Some(ollama_chunk.message.content.clone()),
+                                        },
+                                        finish_reason: None,
+                                    }],
+                                };
+                                yield Ok::<_, std::convert::Infallible>(
+                                    Event::default().data(serde_json::to_string(&chunk).unwrap())
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => break, // Stream finished
+                    Err(_) => break,
                 }
             }
         };

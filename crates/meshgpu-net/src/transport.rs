@@ -4,7 +4,8 @@ use quinn::crypto::rustls::QuicClientConfig;
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use thiserror::Error;
@@ -30,8 +31,9 @@ pub fn build_server_config(identity: &NodeIdentity) -> Result<quinn::ServerConfi
     let node_cert = NodeCert::generate(identity)
         .map_err(|e| TransportError::Cert(e.to_string()))?;
 
+    let client_verifier = Arc::new(AcceptAnyClientCert);
     let mut tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
+        .with_client_cert_verifier(client_verifier)
         .with_single_cert(vec![node_cert.cert_der], node_cert.key_der)
         .map_err(|e| TransportError::Tls(e.to_string()))?;
 
@@ -99,6 +101,49 @@ impl ServerCertVerifier for PeerKeyVerifier {
         }
 
         Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ED25519]
+    }
+}
+
+/// Accept any client certificate (we extract the public key after connection).
+/// This enables mutual TLS so the server can read the client's identity.
+#[derive(Debug)]
+struct AcceptAnyClientCert;
+
+impl ClientCertVerifier for AcceptAnyClientCert {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, TlsError> {
+        // Accept any cert — we verify identity by extracting the Ed25519 public key
+        Ok(ClientCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
