@@ -1,0 +1,263 @@
+use crate::peer;
+use crate::relay;
+use crate::transport;
+use meshgpu_core::capability::{CapabilityMessage, ModelCapability};
+use meshgpu_crypto::certs::NodeCert;
+use meshgpu_crypto::identity::NodeIdentity;
+use meshgpu_crypto::invite::InviteData;
+use quinn::{Connection, Endpoint};
+use rustls::pki_types::CertificateDer;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+
+/// A connected peer with its QUIC connection and capabilities.
+#[derive(Clone)]
+pub struct ConnectedPeer {
+    pub connection: Connection,
+    pub capabilities: CapabilityMessage,
+    pub public_key: [u8; 32],
+    pub addr: SocketAddr,
+}
+
+/// The mesh manager tracks peers and routes requests.
+#[derive(Clone)]
+pub struct Mesh {
+    identity: Arc<NodeIdentity>,
+    endpoint: Endpoint,
+    peers: Arc<RwLock<HashMap<[u8; 32], ConnectedPeer>>>,
+    our_capabilities: Arc<RwLock<CapabilityMessage>>,
+    ollama_url: String,
+}
+
+impl Mesh {
+    /// Create a new mesh manager and start the QUIC endpoint.
+    pub async fn new(
+        identity: NodeIdentity,
+        bind_addr: SocketAddr,
+        node_name: String,
+        ollama_url: String,
+    ) -> Result<Self, transport::TransportError> {
+        let server_config = transport::build_server_config(&identity)?;
+        let endpoint = transport::create_endpoint(bind_addr, server_config).await?;
+
+        let capabilities = CapabilityMessage {
+            node_name,
+            models: Vec::new(),
+            accepting_requests: true,
+        };
+
+        Ok(Self {
+            identity: Arc::new(identity),
+            endpoint,
+            peers: Arc::new(RwLock::new(HashMap::new())),
+            our_capabilities: Arc::new(RwLock::new(capabilities)),
+            ollama_url,
+        })
+    }
+
+    /// Update our capabilities (e.g., after querying Ollama for models).
+    pub async fn update_capabilities(&self, models: Vec<ModelCapability>) {
+        let mut caps = self.our_capabilities.write().await;
+        caps.models = models;
+    }
+
+    /// Get the local endpoint's address.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.endpoint.local_addr().unwrap()
+    }
+
+    /// Connect to a peer using an invite code.
+    pub async fn connect_to_peer(
+        &self,
+        invite: &InviteData,
+    ) -> Result<(), transport::TransportError> {
+        let client_config = transport::build_client_config(&self.identity, invite.public_key)?;
+
+        let mut endpoint = self.endpoint.clone();
+        endpoint.set_default_client_config(client_config);
+
+        tracing::info!("Connecting to peer at {}...", invite.addr);
+        let connection = endpoint.connect(invite.addr, "meshgpu.local")?.await?;
+        tracing::info!("QUIC connection established with {}", invite.addr);
+
+        // Exchange capabilities
+        let our_caps = self.our_capabilities.read().await.clone();
+        let peer_caps = peer::exchange_capabilities(&connection, &our_caps)
+            .await
+            .map_err(|e| transport::TransportError::Tls(e.to_string()))?;
+
+        tracing::info!(
+            "Peer '{}' has {} models: {:?}",
+            peer_caps.node_name,
+            peer_caps.models.len(),
+            peer_caps.models.iter().map(|m| &m.name).collect::<Vec<_>>()
+        );
+
+        let connected_peer = ConnectedPeer {
+            connection,
+            capabilities: peer_caps,
+            public_key: invite.public_key,
+            addr: invite.addr,
+        };
+
+        self.peers
+            .write()
+            .await
+            .insert(invite.public_key, connected_peer);
+        Ok(())
+    }
+
+    /// Accept incoming peer connections (run in a background task).
+    pub async fn accept_connections(self: Arc<Self>) {
+        tracing::info!("Accepting peer connections on {}", self.local_addr());
+        while let Some(incoming) = self.endpoint.accept().await {
+            let mesh = Arc::clone(&self);
+            tokio::spawn(async move {
+                match incoming.await {
+                    Ok(connection) => {
+                        if let Err(e) = mesh.handle_incoming(connection).await {
+                            tracing::error!("Error handling incoming connection: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to accept connection: {e}");
+                    }
+                }
+            });
+        }
+    }
+
+    /// Handle a new incoming QUIC connection.
+    async fn handle_incoming(
+        &self,
+        connection: Connection,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let remote_addr = connection.remote_address();
+        tracing::info!("Incoming connection from {remote_addr}");
+
+        let mesh = self.clone();
+        let conn = connection.clone();
+
+        tokio::spawn(async move {
+            // First stream is always capability exchange
+            let mut first_stream = true;
+
+            loop {
+                match conn.accept_bi().await {
+                    Ok((send, recv)) => {
+                        if first_stream {
+                            first_stream = false;
+                            let mesh_clone = mesh.clone();
+                            let conn_clone = conn.clone();
+                            tokio::spawn(async move {
+                                let our_caps = mesh_clone.our_capabilities.read().await.clone();
+                                match peer::handle_capability_exchange(send, recv, &our_caps).await
+                                {
+                                    Ok(peer_caps) => {
+                                        tracing::info!(
+                                            "Received capabilities from peer '{}'",
+                                            peer_caps.node_name
+                                        );
+
+                                        // Extract public key from peer cert
+                                        let peer_key = conn_clone
+                                            .peer_identity()
+                                            .and_then(|certs: Box<dyn std::any::Any>| {
+                                                let certs = certs
+                                                    .downcast::<Vec<CertificateDer<'static>>>()
+                                                    .ok()?;
+                                                certs.first().and_then(|c| {
+                                                    NodeCert::extract_public_key(c)
+                                                })
+                                            })
+                                            .unwrap_or([0u8; 32]);
+
+                                        let connected_peer = ConnectedPeer {
+                                            connection: conn_clone,
+                                            capabilities: peer_caps,
+                                            public_key: peer_key,
+                                            addr: remote_addr,
+                                        };
+                                        mesh_clone
+                                            .peers
+                                            .write()
+                                            .await
+                                            .insert(peer_key, connected_peer);
+                                    }
+                                    Err(e) => {
+                                        tracing::error!("Capability exchange failed: {e}");
+                                    }
+                                }
+                            });
+                        } else {
+                            // Subsequent streams are relay requests
+                            let ollama_url = mesh.ollama_url.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) =
+                                    relay::handle_relay_request(send, recv, &ollama_url).await
+                                {
+                                    tracing::error!("Error handling relay: {e}");
+                                }
+                            });
+                        }
+                    }
+                    Err(quinn::ConnectionError::ApplicationClosed(_)) => {
+                        tracing::info!("Peer disconnected");
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::error!("Error accepting stream: {e}");
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    /// Find a peer that has the given model.
+    pub async fn find_peer_for_model(&self, model: &str) -> Option<ConnectedPeer> {
+        let peers = self.peers.read().await;
+        for peer in peers.values() {
+            if peer.capabilities.accepting_requests
+                && peer.capabilities.models.iter().any(|m| m.name == model)
+            {
+                return Some(peer.clone());
+            }
+        }
+        None
+    }
+
+    /// Get list of all models available across the mesh.
+    pub async fn all_mesh_models(&self) -> Vec<(String, String)> {
+        let peers = self.peers.read().await;
+        let mut models = Vec::new();
+        for peer in peers.values() {
+            for model in &peer.capabilities.models {
+                models.push((model.name.clone(), peer.capabilities.node_name.clone()));
+            }
+        }
+        models
+    }
+
+    /// Get a snapshot of connected peers for status display.
+    pub async fn connected_peers(&self) -> Vec<(String, SocketAddr, Vec<String>)> {
+        let peers = self.peers.read().await;
+        peers
+            .values()
+            .map(|p| {
+                let models: Vec<String> =
+                    p.capabilities.models.iter().map(|m| m.name.clone()).collect();
+                (p.capabilities.node_name.clone(), p.addr, models)
+            })
+            .collect()
+    }
+
+    /// Get the identity for invite code generation.
+    pub fn identity(&self) -> &NodeIdentity {
+        &self.identity
+    }
+}

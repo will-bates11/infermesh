@@ -1,0 +1,19 @@
+[package]
+name = "meshgpu-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+meshgpu-core = { path = "../meshgpu-core" }
+meshgpu-crypto = { path = "../meshgpu-crypto" }
+quinn = { workspace = true }
+rustls = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+futures-core = { workspace = true }
+async-stream = { workspace = true }
+tokio-stream = { workspace = true }
+reqwest = { workspace = true }
