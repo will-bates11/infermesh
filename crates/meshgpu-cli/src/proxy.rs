@@ -1,12 +1,15 @@
 use axum::Router;
 use axum::routing::{get, post};
 use meshgpu_core::ollama_client::OllamaClient;
+use meshgpu_net::mesh::Mesh;
+use std::sync::Arc;
 
 use crate::handlers;
 
 #[derive(Clone)]
 pub struct AppState {
     pub ollama: OllamaClient,
+    pub mesh: Option<Arc<Mesh>>,
 }
 
 async fn health() -> &'static str {
