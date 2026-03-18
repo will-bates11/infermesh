@@ -6,6 +6,9 @@ use axum::Json;
 use meshgpu_core::ollama_types::OllamaGenerateResponse;
 use meshgpu_core::openai_types::*;
 use meshgpu_core::translate::{completion_request_to_ollama, ollama_generate_to_openai};
+use meshgpu_net::mesh::Mesh;
+use meshgpu_net::relay::RelayHeader;
+use std::sync::Arc;
 use tokio_stream::StreamExt;
 
 use crate::proxy::AppState;
@@ -27,11 +30,23 @@ pub async fn completions(
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
     let stream = req.stream.unwrap_or(false);
 
-    if stream {
-        handle_streaming(state, req).await
+    // Try local first
+    let local_result = if stream {
+        handle_streaming(state.clone(), req.clone()).await
     } else {
-        handle_non_streaming(state, req).await
+        handle_non_streaming(state.clone(), req.clone()).await
+    };
+
+    if local_result.is_ok() {
+        return local_result;
     }
+
+    // If we have a mesh, try routing to a peer
+    if let Some(mesh) = &state.mesh {
+        return handle_mesh_completion(mesh, &req, stream).await;
+    }
+
+    local_result
 }
 
 async fn handle_non_streaming(
@@ -155,4 +170,152 @@ async fn handle_streaming(
     };
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response())
+}
+
+/// Try to forward a completion request to a mesh peer.
+async fn handle_mesh_completion(
+    mesh: &Arc<Mesh>,
+    req: &CompletionRequest,
+    stream: bool,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let peer = mesh.find_peer_for_model(&req.model).await.ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: ErrorBody {
+                    message: format!("Model '{}' not available locally or on mesh", req.model),
+                    r#type: "model_not_found".to_string(),
+                    code: None,
+                },
+            }),
+        )
+    })?;
+
+    tracing::info!(
+        "Routing '{}' to peer '{}'",
+        req.model,
+        peer.capabilities.node_name
+    );
+
+    let ollama_req = completion_request_to_ollama(req, stream);
+    let body = serde_json::to_vec(&ollama_req).unwrap();
+
+    let header = RelayHeader {
+        method: "generate".to_string(),
+        stream,
+    };
+
+    let mut recv = meshgpu_net::relay::send_relay_request(&peer.connection, &header, &body)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(ErrorResponse {
+                    error: ErrorBody {
+                        message: format!("Mesh relay error: {e}"),
+                        r#type: "mesh_error".to_string(),
+                        code: None,
+                    },
+                }),
+            )
+        })?;
+
+    let id = generate_id();
+    let created = now_unix();
+    let model = req.model.clone();
+
+    if stream {
+        let stream = async_stream::stream! {
+            let mut buffer = String::new();
+            let mut buf = [0u8; 8192];
+
+            loop {
+                match recv.read(&mut buf).await {
+                    Ok(Some(n)) => {
+                        buffer.push_str(&String::from_utf8_lossy(&buf[..n]));
+
+                        while let Some(newline_pos) = buffer.find('\n') {
+                            let line = buffer[..newline_pos].trim().to_string();
+                            buffer = buffer[newline_pos + 1..].to_string();
+                            if line.is_empty() { continue; }
+
+                            let ollama_chunk: OllamaGenerateResponse =
+                                match serde_json::from_str(&line) {
+                                    Ok(c) => c,
+                                    Err(_) => continue,
+                                };
+
+                            if ollama_chunk.done {
+                                let final_chunk = CompletionChunk {
+                                    id: id.clone(),
+                                    object: "text_completion".to_string(),
+                                    created,
+                                    model: model.clone(),
+                                    choices: vec![CompletionChunkChoice {
+                                        index: 0,
+                                        text: String::new(),
+                                        finish_reason: Some("stop".to_string()),
+                                    }],
+                                };
+                                yield Ok::<_, std::convert::Infallible>(
+                                    Event::default().data(serde_json::to_string(&final_chunk).unwrap())
+                                );
+                                yield Ok::<_, std::convert::Infallible>(
+                                    Event::default().data("[DONE]".to_string())
+                                );
+                            } else {
+                                let chunk = CompletionChunk {
+                                    id: id.clone(),
+                                    object: "text_completion".to_string(),
+                                    created,
+                                    model: model.clone(),
+                                    choices: vec![CompletionChunkChoice {
+                                        index: 0,
+                                        text: ollama_chunk.response.clone(),
+                                        finish_reason: None,
+                                    }],
+                                };
+                                yield Ok::<_, std::convert::Infallible>(
+                                    Event::default().data(serde_json::to_string(&chunk).unwrap())
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+        };
+        Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response())
+    } else {
+        let data = recv.read_to_end(10 * 1024 * 1024).await.map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(ErrorResponse {
+                    error: ErrorBody {
+                        message: format!("Error reading peer response: {e}"),
+                        r#type: "mesh_error".to_string(),
+                        code: None,
+                    },
+                }),
+            )
+        })?;
+
+        let ollama_resp: OllamaGenerateResponse =
+            serde_json::from_slice(&data).map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(ErrorResponse {
+                        error: ErrorBody {
+                            message: format!("Invalid peer response: {e}"),
+                            r#type: "mesh_error".to_string(),
+                            code: None,
+                        },
+                    }),
+                )
+            })?;
+
+        let response = ollama_generate_to_openai(&ollama_resp, &id, created);
+        Ok(Json(response).into_response())
+    }
 }
