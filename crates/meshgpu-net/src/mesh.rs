@@ -1,3 +1,4 @@
+use crate::metrics::{MetricsSnapshot, PeerMetrics};
 use crate::peer;
 use crate::peers_file::{PeersFile, SavedPeer};
 use crate::relay;
@@ -21,6 +22,7 @@ pub struct ConnectedPeer {
     pub capabilities: CapabilityMessage,
     pub public_key: [u8; 32],
     pub addr: SocketAddr,
+    pub metrics: Arc<PeerMetrics>,
 }
 
 /// The mesh manager tracks peers and routes requests.
@@ -105,6 +107,7 @@ impl Mesh {
             capabilities: peer_caps,
             public_key: invite.public_key,
             addr: invite.addr,
+            metrics: Arc::new(PeerMetrics::new()),
         };
 
         self.peers
@@ -185,6 +188,7 @@ impl Mesh {
                                             capabilities: peer_caps,
                                             public_key: peer_key,
                                             addr: remote_addr,
+                                            metrics: Arc::new(PeerMetrics::new()),
                                         };
                                         mesh_clone
                                             .peers
@@ -225,17 +229,25 @@ impl Mesh {
         Ok(())
     }
 
-    /// Find a peer that has the given model.
-    pub async fn find_peer_for_model(&self, model: &str) -> Option<ConnectedPeer> {
+    /// Find peers that have the given model, sorted by routing score (best first).
+    pub async fn find_peers_for_model(&self, model: &str) -> Vec<ConnectedPeer> {
         let peers = self.peers.read().await;
-        for peer in peers.values() {
-            if peer.capabilities.accepting_requests
-                && peer.capabilities.models.iter().any(|m| m.name == model)
-            {
-                return Some(peer.clone());
-            }
-        }
-        None
+        let mut candidates: Vec<ConnectedPeer> = peers
+            .values()
+            .filter(|p| {
+                p.capabilities.accepting_requests
+                    && p.capabilities.models.iter().any(|m| m.name == model)
+            })
+            .cloned()
+            .collect();
+
+        candidates.sort_by_key(|p| p.metrics.score());
+        candidates
+    }
+
+    /// Find the single best peer for a model (convenience wrapper).
+    pub async fn find_peer_for_model(&self, model: &str) -> Option<ConnectedPeer> {
+        self.find_peers_for_model(model).await.into_iter().next()
     }
 
     /// Get list of all models available across the mesh.
@@ -251,14 +263,20 @@ impl Mesh {
     }
 
     /// Get a snapshot of connected peers for status display.
-    pub async fn connected_peers(&self) -> Vec<(String, SocketAddr, Vec<String>)> {
+    pub async fn connected_peers(&self) -> Vec<(String, SocketAddr, Vec<String>, MetricsSnapshot, u64)> {
         let peers = self.peers.read().await;
         peers
             .values()
             .map(|p| {
                 let models: Vec<String> =
                     p.capabilities.models.iter().map(|m| m.name.clone()).collect();
-                (p.capabilities.node_name.clone(), p.addr, models)
+                (
+                    p.capabilities.node_name.clone(),
+                    p.addr,
+                    models,
+                    p.metrics.snapshot(),
+                    p.metrics.score(),
+                )
             })
             .collect()
     }
