@@ -1,4 +1,5 @@
 use crate::peer;
+use crate::peers_file::{PeersFile, SavedPeer};
 use crate::relay;
 use crate::transport;
 use meshgpu_core::capability::{CapabilityMessage, ModelCapability};
@@ -9,6 +10,7 @@ use quinn::{Connection, Endpoint};
 use rustls::pki_types::CertificateDer;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -29,6 +31,7 @@ pub struct Mesh {
     peers: Arc<RwLock<HashMap<[u8; 32], ConnectedPeer>>>,
     our_capabilities: Arc<RwLock<CapabilityMessage>>,
     ollama_url: String,
+    data_dir: Option<PathBuf>,
 }
 
 impl Mesh {
@@ -38,6 +41,7 @@ impl Mesh {
         bind_addr: SocketAddr,
         node_name: String,
         ollama_url: String,
+        data_dir: Option<PathBuf>,
     ) -> Result<Self, transport::TransportError> {
         let server_config = transport::build_server_config(&identity)?;
         let endpoint = transport::create_endpoint(bind_addr, server_config).await?;
@@ -54,6 +58,7 @@ impl Mesh {
             peers: Arc::new(RwLock::new(HashMap::new())),
             our_capabilities: Arc::new(RwLock::new(capabilities)),
             ollama_url,
+            data_dir,
         })
     }
 
@@ -106,6 +111,7 @@ impl Mesh {
             .write()
             .await
             .insert(invite.public_key, connected_peer);
+        self.save_peers().await;
         Ok(())
     }
 
@@ -185,6 +191,7 @@ impl Mesh {
                                             .write()
                                             .await
                                             .insert(peer_key, connected_peer);
+                                        mesh_clone.save_peers().await;
                                     }
                                     Err(e) => {
                                         tracing::error!("Capability exchange failed: {e}");
@@ -259,5 +266,84 @@ impl Mesh {
     /// Get the identity for invite code generation.
     pub fn identity(&self) -> &NodeIdentity {
         &self.identity
+    }
+
+    /// Save current peers to the peers file.
+    pub async fn save_peers(&self) {
+        let Some(ref data_dir) = self.data_dir else {
+            return;
+        };
+        let path = PeersFile::default_path(data_dir);
+        let peers = self.peers.read().await;
+        let mut file = PeersFile::default();
+        for peer in peers.values() {
+            file.add_peer(SavedPeer {
+                addr: peer.addr,
+                public_key: peer.public_key,
+                node_name: peer.capabilities.node_name.clone(),
+            });
+        }
+        if let Err(e) = file.save(&path) {
+            tracing::error!("Failed to save peers: {e}");
+        }
+    }
+
+    /// Reconnect to all saved peers. Logs errors but doesn't fail.
+    pub async fn reconnect_saved_peers(&self) {
+        let Some(ref data_dir) = self.data_dir else {
+            return;
+        };
+        let path = PeersFile::default_path(data_dir);
+        let file = match PeersFile::load(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!("Failed to load peers file: {e}");
+                return;
+            }
+        };
+
+        if file.peers.is_empty() {
+            return;
+        }
+
+        tracing::info!("Reconnecting to {} saved peers...", file.peers.len());
+        for saved in &file.peers {
+            let invite = InviteData {
+                addr: saved.addr,
+                public_key: saved.public_key,
+            };
+            match self.connect_to_peer(&invite).await {
+                Ok(()) => tracing::info!(
+                    "Reconnected to peer '{}' at {}",
+                    saved.node_name,
+                    saved.addr
+                ),
+                Err(e) => tracing::warn!(
+                    "Failed to reconnect to '{}' at {}: {e}",
+                    saved.node_name,
+                    saved.addr
+                ),
+            }
+        }
+    }
+
+    /// Get a snapshot of the peers map (for health checking).
+    pub async fn peers_snapshot(&self) -> HashMap<[u8; 32], ConnectedPeer> {
+        self.peers.read().await.clone()
+    }
+
+    /// Remove peers by public key and save updated peers file.
+    pub async fn remove_peers(&self, keys: &[[u8; 32]]) {
+        let mut peers = self.peers.write().await;
+        for key in keys {
+            peers.remove(key);
+        }
+        drop(peers);
+        self.save_peers().await;
+    }
+
+    /// Get the count of connected peers.
+    pub async fn peer_count(&self) -> usize {
+        self.peers.read().await.len()
     }
 }

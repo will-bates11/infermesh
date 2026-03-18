@@ -57,6 +57,9 @@ enum Commands {
         /// Ollama server URL
         #[arg(long, default_value = "http://localhost:11434")]
         ollama_url: String,
+        /// Connect to a peer on start (invite code)
+        #[arg(long)]
+        connect: Option<String>,
     },
     /// Manage invite codes
     Invite {
@@ -76,6 +79,15 @@ enum Commands {
     Models {
         #[arg(long, default_value = "http://localhost:11434")]
         ollama_url: String,
+    },
+    /// Show mesh status (requires running daemon)
+    Status {
+        /// Proxy host to query
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Proxy port to query
+        #[arg(short, long, default_value = "8080")]
+        port: u16,
     },
 }
 
@@ -160,6 +172,7 @@ async fn main() {
             ref host,
             mesh_port,
             ref ollama_url,
+            ref connect,
         } => {
             let identity = cli.load_identity();
             eprintln!("Node fingerprint: {}", identity.fingerprint());
@@ -202,10 +215,26 @@ async fn main() {
 
             // Start mesh
             let mesh_bind: SocketAddr = format!("0.0.0.0:{mesh_port}").parse().unwrap();
-            let mesh = Mesh::new(identity, mesh_bind, node_name, ollama_url.clone())
-                .await
-                .unwrap();
+            let mesh =
+                Mesh::new(identity, mesh_bind, node_name, ollama_url.clone(), Some(cli.data_dir()))
+                    .await
+                    .unwrap();
             mesh.update_capabilities(local_models).await;
+
+            // Reconnect to saved peers
+            mesh.reconnect_saved_peers().await;
+
+            // Connect to specified peer if --connect provided
+            if let Some(invite_code) = connect {
+                let invite = InviteData::decode(invite_code).unwrap_or_else(|e| {
+                    eprintln!("Invalid invite code: {e}");
+                    std::process::exit(1);
+                });
+                match mesh.connect_to_peer(&invite).await {
+                    Ok(()) => eprintln!("Connected to peer at {}", invite.addr),
+                    Err(e) => eprintln!("Warning: Failed to connect to peer: {e}"),
+                }
+            }
 
             let mesh = Arc::new(mesh);
 
@@ -213,6 +242,16 @@ async fn main() {
             let mesh_listener = Arc::clone(&mesh);
             tokio::spawn(async move {
                 mesh_listener.accept_connections().await;
+            });
+
+            // Spawn health monitor
+            let mesh_health = Arc::clone(&mesh);
+            tokio::spawn(async move {
+                meshgpu_net::health::run_health_monitor(
+                    mesh_health,
+                    std::time::Duration::from_secs(30),
+                )
+                .await;
             });
 
             eprintln!("Mesh listening on 0.0.0.0:{mesh_port}");
@@ -276,6 +315,7 @@ async fn main() {
                     mesh_bind,
                     node_name,
                     "http://localhost:11434".to_string(),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -353,6 +393,27 @@ async fn main() {
                 }
                 Err(e) => {
                     eprintln!("Error: {e}");
+                }
+            }
+        }
+
+        Commands::Status { ref host, port } => {
+            let url = format!("http://{host}:{port}/v1/status");
+            let client = reqwest::Client::new();
+            match client.get(&url).send().await {
+                Ok(resp) => {
+                    if resp.status().is_success() {
+                        let status: serde_json::Value = resp.json().await.unwrap();
+                        println!("{}", serde_json::to_string_pretty(&status).unwrap());
+                    } else {
+                        eprintln!("Error: HTTP {}", resp.status());
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Cannot reach MeshGPU daemon: {e}");
+                    eprintln!("Is `meshgpu start` running?");
+                    std::process::exit(1);
                 }
             }
         }
