@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 // ── Chat Completions ──
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct ChatCompletionRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
@@ -32,7 +32,7 @@ pub struct ChatMessage {
     pub content: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(untagged)]
 pub enum Stop {
     Single(String),
@@ -82,7 +82,7 @@ pub struct ChatDelta {
 
 // ── Completions (legacy) ──
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct CompletionRequest {
     pub model: String,
     pub prompt: String,

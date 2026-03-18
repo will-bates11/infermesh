@@ -1,7 +1,7 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
-use meshgpu_core::openai_types::{ErrorBody, ErrorResponse};
+use meshgpu_core::openai_types::{ErrorResponse, Model, ModelsResponse};
 use meshgpu_core::translate::ollama_models_to_openai;
 
 use crate::proxy::AppState;
@@ -9,20 +9,28 @@ use crate::proxy::AppState;
 pub async fn list_models(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    match state.ollama.list_models().await {
-        Ok(tags) => {
-            let response = ollama_models_to_openai(&tags);
-            Ok(Json(serde_json::to_value(response).unwrap()))
+    let mut response = match state.ollama.list_models().await {
+        Ok(tags) => ollama_models_to_openai(&tags),
+        Err(_) => ModelsResponse {
+            object: "list".to_string(),
+            data: Vec::new(),
+        },
+    };
+
+    // Add mesh models
+    if let Some(mesh) = &state.mesh {
+        for (model_name, peer_name) in mesh.all_mesh_models().await {
+            // Avoid duplicates
+            if !response.data.iter().any(|m| m.id == model_name) {
+                response.data.push(Model {
+                    id: model_name,
+                    object: "model".to_string(),
+                    created: 0,
+                    owned_by: format!("mesh:{peer_name}"),
+                });
+            }
         }
-        Err(e) => Err((
-            StatusCode::BAD_GATEWAY,
-            Json(ErrorResponse {
-                error: ErrorBody {
-                    message: format!("Ollama error: {e}"),
-                    r#type: "upstream_error".to_string(),
-                    code: None,
-                },
-            }),
-        )),
     }
+
+    Ok(Json(serde_json::to_value(response).unwrap()))
 }
