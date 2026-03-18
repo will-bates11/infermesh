@@ -44,6 +44,7 @@ pub async fn chat_completions(
 
     // If we have a mesh, try routing to a peer
     if let Some(mesh) = &state.mesh {
+        tracing::info!("Local Ollama failed for '{}', trying mesh peers", req.model);
         return handle_mesh_chat(mesh, &req, stream).await;
     }
 
@@ -198,14 +199,16 @@ async fn handle_streaming(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response())
 }
 
-/// Try to forward a chat request to a mesh peer.
+/// Try to forward a chat request to mesh peers with fallback.
 async fn handle_mesh_chat(
     mesh: &Arc<Mesh>,
     req: &ChatCompletionRequest,
     stream: bool,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
-    let peer = mesh.find_peer_for_model(&req.model).await.ok_or_else(|| {
-        (
+    let peers = mesh.find_peers_for_model(&req.model).await;
+
+    if peers.is_empty() {
+        return Err((
             StatusCode::NOT_FOUND,
             Json(ErrorResponse {
                 error: ErrorBody {
@@ -214,16 +217,48 @@ async fn handle_mesh_chat(
                     code: None,
                 },
             }),
-        )
-    })?;
+        ));
+    }
 
-    tracing::info!(
-        "Routing '{}' to peer '{}'",
-        req.model,
-        peer.capabilities.node_name
-    );
+    let mut last_error = None;
 
-    // Build the Ollama-format request
+    for peer in &peers {
+        tracing::info!(
+            "Trying '{}' on peer '{}' (score={})",
+            req.model,
+            peer.capabilities.node_name,
+            peer.metrics.score()
+        );
+
+        let guard = peer.metrics.start_request();
+
+        match try_mesh_chat_peer(peer, req, stream).await {
+            Ok(response) => {
+                peer.metrics.record_success(guard);
+                return Ok(response);
+            }
+            Err(e) => {
+                peer.metrics.record_failure(guard);
+                tracing::warn!(
+                    "Peer '{}' failed: {}",
+                    peer.capabilities.node_name,
+                    e.1.error.message
+                );
+                last_error = Some(e);
+            }
+        }
+    }
+
+    // All peers failed — return last error
+    Err(last_error.unwrap())
+}
+
+/// Attempt a single mesh chat request to one peer.
+async fn try_mesh_chat_peer(
+    peer: &meshgpu_net::mesh::ConnectedPeer,
+    req: &ChatCompletionRequest,
+    stream: bool,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
     let ollama_req = chat_request_to_ollama(req, stream);
     let body = serde_json::to_vec(&ollama_req).unwrap();
 
@@ -253,7 +288,6 @@ async fn handle_mesh_chat(
 
     if stream {
         let stream = async_stream::stream! {
-            // Send initial role chunk
             let initial = ChatCompletionChunk {
                 id: id.clone(),
                 object: "chat.completion.chunk".to_string(),
@@ -283,7 +317,6 @@ async fn handle_mesh_chat(
                         while let Some(newline_pos) = buffer.find('\n') {
                             let line = buffer[..newline_pos].trim().to_string();
                             buffer = buffer[newline_pos + 1..].to_string();
-
                             if line.is_empty() { continue; }
 
                             let ollama_chunk: OllamaChatResponse =
@@ -331,7 +364,7 @@ async fn handle_mesh_chat(
                             }
                         }
                     }
-                    Ok(None) => break, // Stream finished
+                    Ok(None) => break,
                     Err(_) => break,
                 }
             }
@@ -340,7 +373,6 @@ async fn handle_mesh_chat(
             .keep_alive(KeepAlive::default())
             .into_response())
     } else {
-        // Non-streaming: read full response
         let data = recv.read_to_end(10 * 1024 * 1024).await.map_err(|e| {
             (
                 StatusCode::BAD_GATEWAY,

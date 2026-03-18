@@ -8,6 +8,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -42,7 +43,15 @@ pub fn build_server_config(identity: &NodeIdentity) -> Result<quinn::ServerConfi
     let quic_config = QuicServerConfig::try_from(tls_config)
         .map_err(|e| TransportError::Tls(e.to_string()))?;
 
-    Ok(quinn::ServerConfig::with_crypto(Arc::new(quic_config)))
+    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_config));
+
+    // Keep mesh connections alive: send pings every 10s, allow up to 5 minutes idle.
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(10)));
+    transport.max_idle_timeout(Some(Duration::from_secs(300).try_into().unwrap()));
+    server_config.transport_config(Arc::new(transport));
+
+    Ok(server_config)
 }
 
 /// Build a Quinn client config that verifies a specific peer's public key.
@@ -66,7 +75,15 @@ pub fn build_client_config(
     let quic_config = QuicClientConfig::try_from(tls_config)
         .map_err(|e| TransportError::Tls(e.to_string()))?;
 
-    Ok(quinn::ClientConfig::new(Arc::new(quic_config)))
+    let mut client_config = quinn::ClientConfig::new(Arc::new(quic_config));
+
+    // Keep mesh connections alive: send pings every 10s, allow up to 5 minutes idle.
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(10)));
+    transport.max_idle_timeout(Some(Duration::from_secs(300).try_into().unwrap()));
+    client_config.transport_config(Arc::new(transport));
+
+    Ok(client_config)
 }
 
 /// Start a QUIC endpoint that can both listen and connect.
