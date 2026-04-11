@@ -1,4 +1,42 @@
+# Build artifacts
 /target
 *.exe
 *.pdb
+*.dll
+*.so
+*.dylib
+
+# Config (contains local secrets/paths)
 meshgpu.toml
+
+# Identity and peer data
+*.key
+peers.json
+
+# Editor and IDE
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Env files
+.env
+.env.*
+
+# Logs
+*.log
+
+# Docs that should not be published
+docs/superpowers/
+PLAN.md
+TASKS.md
+TODO.md
+CADENCE.md
+.claude/
