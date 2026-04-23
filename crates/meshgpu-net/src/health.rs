@@ -15,13 +15,13 @@ pub async fn run_health_monitor(mesh: Arc<Mesh>, interval: Duration) {
     loop {
         tokio::time::sleep(interval).await;
 
-        // Snapshot the peers so we release the read lock before any reconnect.
+        // Cheap Arc clone: acquires the read lock only long enough to bump refcount.
         let snapshot = mesh.peers_snapshot().await;
 
         let disconnected: Vec<_> = snapshot
-            .into_iter()
+            .iter()
             .filter(|(_, peer)| peer.connection.close_reason().is_some())
-            .map(|(key, peer)| {
+            .map(|(&key, peer)| {
                 (
                     key,
                     peer.addr,
@@ -33,9 +33,9 @@ pub async fn run_health_monitor(mesh: Arc<Mesh>, interval: Duration) {
 
         for (key, addr, public_key, node_name) in disconnected {
             tracing::info!(
-                "Peer '{}' at {} disconnected, attempting reconnect",
-                node_name,
-                addr
+                peer = %node_name,
+                addr = %addr,
+                "peer disconnected, attempting reconnect"
             );
 
             // Remove from active map so routing skips this peer immediately.
@@ -45,12 +45,12 @@ pub async fn run_health_monitor(mesh: Arc<Mesh>, interval: Duration) {
                 .try_reconnect(addr, public_key, RECONNECT_TIMEOUT)
                 .await
             {
-                tracing::info!("Reconnected to peer '{}' at {}", node_name, addr);
+                tracing::info!(peer = %node_name, addr = %addr, "reconnected to peer");
             } else {
                 tracing::warn!(
-                    "Could not reconnect to peer '{}' at {}; will retry next cycle",
-                    node_name,
-                    addr
+                    peer = %node_name,
+                    addr = %addr,
+                    "could not reconnect to peer; will retry next cycle"
                 );
                 // Keep peer in the file so it is retried on the next cycle.
                 mesh.retain_peer_in_file(addr, public_key, &node_name).await;

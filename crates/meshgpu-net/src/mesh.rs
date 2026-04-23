@@ -9,6 +9,7 @@ use meshgpu_crypto::certs::NodeCert;
 use meshgpu_crypto::identity::NodeIdentity;
 use meshgpu_crypto::invite::InviteData;
 use quinn::{Connection, Endpoint};
+use rand::seq::SliceRandom;
 use rustls::pki_types::CertificateDer;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -17,6 +18,9 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio::task::JoinSet;
+
+/// Alias for the inner peer table stored behind the Arc snapshot lock.
+type PeerTable = Arc<HashMap<[u8; 32], ConnectedPeer>>;
 
 /// A connected peer with its QUIC connection and capabilities.
 #[derive(Clone)]
@@ -33,11 +37,15 @@ pub struct ConnectedPeer {
 pub struct Mesh {
     identity: Arc<NodeIdentity>,
     endpoint: Endpoint,
-    peers: Arc<RwLock<HashMap<[u8; 32], ConnectedPeer>>>,
+    /// Peers stored as an Arc snapshot so reads are a single atomic clone.
+    /// Writers clone the inner HashMap, mutate it, then replace the Arc.
+    peers: Arc<RwLock<PeerTable>>,
     our_capabilities: Arc<RwLock<CapabilityMessage>>,
     ollama_url: String,
     data_dir: Option<PathBuf>,
     trusted_keys: Arc<StdRwLock<HashSet<[u8; 32]>>>,
+    /// Shared HTTP client for relaying requests to the local Ollama instance.
+    http_client: reqwest::Client,
 }
 
 impl Mesh {
@@ -61,14 +69,17 @@ impl Mesh {
             version: meshgpu_core::capability::PROTOCOL_VERSION,
         };
 
+        let http_client = reqwest::Client::new();
+
         Ok(Self {
             identity: Arc::new(identity),
             endpoint,
-            peers: Arc::new(RwLock::new(HashMap::new())),
+            peers: Arc::new(RwLock::new(Arc::new(HashMap::new()))),
             our_capabilities: Arc::new(RwLock::new(capabilities)),
             ollama_url,
             data_dir,
             trusted_keys,
+            http_client,
         })
     }
 
@@ -94,12 +105,12 @@ impl Mesh {
     ) -> Result<(), transport::TransportError> {
         let client_config = transport::build_client_config(&self.identity, invite.public_key)?;
 
-        tracing::info!("Connecting to peer at {}...", invite.addr);
+        tracing::info!(addr = %invite.addr, "connecting to peer");
         let connection = self
             .endpoint
             .connect_with(client_config, invite.addr, "meshgpu.local")?
             .await?;
-        tracing::info!("QUIC connection established with {}", invite.addr);
+        tracing::info!(addr = %invite.addr, "QUIC connection established");
 
         let our_caps = self.our_capabilities.read().await.clone();
         let peer_caps = peer::exchange_capabilities(&connection, &our_caps)
@@ -107,10 +118,9 @@ impl Mesh {
             .map_err(|e| transport::TransportError::Tls(e.to_string()))?;
 
         tracing::info!(
-            "Peer '{}' has {} models: {:?}",
-            peer_caps.node_name,
-            peer_caps.models.len(),
-            peer_caps.models.iter().map(|m| &m.name).collect::<Vec<_>>()
+            peer = %peer_caps.node_name,
+            model_count = peer_caps.models.len(),
+            "peer capabilities received"
         );
 
         let connected_peer = ConnectedPeer {
@@ -129,10 +139,11 @@ impl Mesh {
             trusted.insert(invite.public_key);
         }
 
-        self.peers
-            .write()
-            .await
-            .insert(invite.public_key, connected_peer);
+        let mut guard = self.peers.write().await;
+        let mut map = (**guard).clone();
+        map.insert(invite.public_key, connected_peer);
+        *guard = Arc::new(map);
+
         Ok(())
     }
 
@@ -148,18 +159,18 @@ impl Mesh {
 
     /// Accept incoming peer connections (run in a background task).
     pub async fn accept_connections(self: Arc<Self>) {
-        tracing::info!("Accepting peer connections on {}", self.local_addr());
+        tracing::info!(addr = %self.local_addr(), "accepting peer connections");
         while let Some(incoming) = self.endpoint.accept().await {
             let mesh = Arc::clone(&self);
             tokio::spawn(async move {
                 match incoming.await {
                     Ok(connection) => {
                         if let Err(e) = mesh.handle_incoming(connection).await {
-                            tracing::error!("Error handling incoming connection: {e}");
+                            tracing::error!(error = %e, "error handling incoming connection");
                         }
                     }
                     Err(e) => {
-                        tracing::error!("Failed to accept connection: {e}");
+                        tracing::error!(error = %e, "failed to accept connection");
                     }
                 }
             });
@@ -172,7 +183,7 @@ impl Mesh {
         connection: Connection,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let remote_addr = connection.remote_address();
-        tracing::info!("Incoming connection from {remote_addr}");
+        tracing::info!(remote_addr = %remote_addr, "incoming connection");
 
         let mesh = self.clone();
         let conn = connection.clone();
@@ -184,6 +195,7 @@ impl Mesh {
                         let mesh_clone = mesh.clone();
                         let conn_clone = conn.clone();
                         let ollama_url = mesh.ollama_url.clone();
+                        let http_client = mesh.http_client.clone();
 
                         tokio::spawn(async move {
                             // Read all stream data upfront to detect the stream type.
@@ -191,7 +203,7 @@ impl Mesh {
                             let data = match recv.read_to_end(32 * 1024 * 1024).await {
                                 Ok(d) => d,
                                 Err(e) => {
-                                    tracing::error!("Failed to read incoming stream: {e}");
+                                    tracing::error!(error = %e, "failed to read incoming stream");
                                     return;
                                 }
                             };
@@ -208,10 +220,15 @@ impl Mesh {
                                 .is_some();
 
                             if is_relay {
-                                if let Err(e) =
-                                    relay::handle_relay_request_data(send, &data, &ollama_url).await
+                                if let Err(e) = relay::handle_relay_request_data(
+                                    send,
+                                    &data,
+                                    &ollama_url,
+                                    &http_client,
+                                )
+                                .await
                                 {
-                                    tracing::error!("Error handling relay: {e}");
+                                    tracing::error!(error = %e, "error handling relay request");
                                 }
                             } else {
                                 let our_caps = mesh_clone.our_capabilities.read().await.clone();
@@ -220,8 +237,8 @@ impl Mesh {
                                 {
                                     Ok(peer_caps) => {
                                         tracing::info!(
-                                            "Received capabilities from peer '{}'",
-                                            peer_caps.node_name
+                                            peer = %peer_caps.node_name,
+                                            "received capabilities from peer"
                                         );
 
                                         // Reject connections where the peer cert cannot be parsed.
@@ -238,9 +255,8 @@ impl Mesh {
                                             Some(k) => k,
                                             None => {
                                                 tracing::warn!(
-                                                    "Dropping inbound connection from {}: \
-                                                     could not extract peer public key",
-                                                    remote_addr
+                                                    remote_addr = %remote_addr,
+                                                    "dropping inbound connection: could not extract peer public key",
                                                 );
                                                 conn_clone
                                                     .close(0u32.into(), b"no verifiable identity");
@@ -263,26 +279,28 @@ impl Mesh {
                                             addr: remote_addr,
                                             metrics: Arc::new(PeerMetrics::new()),
                                         };
-                                        mesh_clone
-                                            .peers
-                                            .write()
-                                            .await
-                                            .insert(peer_key, connected_peer);
+
+                                        let mut guard = mesh_clone.peers.write().await;
+                                        let mut map = (**guard).clone();
+                                        map.insert(peer_key, connected_peer);
+                                        *guard = Arc::new(map);
+                                        drop(guard);
+
                                         mesh_clone.save_peers().await;
                                     }
                                     Err(e) => {
-                                        tracing::error!("Capability exchange failed: {e}");
+                                        tracing::error!(error = %e, "capability exchange failed");
                                     }
                                 }
                             }
                         });
                     }
                     Err(quinn::ConnectionError::ApplicationClosed(_)) => {
-                        tracing::info!("Peer disconnected");
+                        tracing::info!("peer disconnected");
                         break;
                     }
                     Err(e) => {
-                        tracing::error!("Error accepting stream: {e}");
+                        tracing::error!(error = %e, "error accepting stream");
                         break;
                     }
                 }
@@ -294,9 +312,10 @@ impl Mesh {
 
     /// Find peers that have the given model, sorted by routing score (best first).
     /// Model names are normalized so `llama3.2` and `llama3.2:latest` match.
+    /// Equal-score peers are ordered randomly to spread load fairly.
     pub async fn find_peers_for_model(&self, model: &str) -> Vec<ConnectedPeer> {
-        let peers = self.peers.read().await;
-        let mut candidates: Vec<ConnectedPeer> = peers
+        let snapshot = self.peers_snapshot().await;
+        let mut candidates: Vec<ConnectedPeer> = snapshot
             .values()
             .filter(|p| {
                 p.capabilities.accepting_requests
@@ -308,6 +327,8 @@ impl Mesh {
             .cloned()
             .collect();
 
+        // Shuffle before stable-sort so equal scores are ordered randomly.
+        candidates.shuffle(&mut rand::thread_rng());
         candidates.sort_by_key(|p| p.metrics.score());
         candidates
     }
@@ -376,7 +397,7 @@ impl Mesh {
         }
         drop(peers);
         if let Err(e) = file.save(&path).await {
-            tracing::error!("Failed to save peers: {e}");
+            tracing::error!(error = %e, "failed to save peers");
         }
     }
 
@@ -391,7 +412,7 @@ impl Mesh {
         let file = match PeersFile::load(&path).await {
             Ok(f) => f,
             Err(e) => {
-                tracing::warn!("Failed to load peers file: {e}");
+                tracing::warn!(error = %e, "failed to load peers file");
                 return;
             }
         };
@@ -420,9 +441,9 @@ impl Mesh {
                 .filter(|saved| {
                     if peers.contains_key(&saved.public_key) {
                         tracing::debug!(
-                            "Peer '{}' at {} already connected, skipping",
-                            saved.node_name,
-                            saved.addr
+                            peer = %saved.node_name,
+                            addr = %saved.addr,
+                            "peer already connected, skipping"
                         );
                         false
                     } else {
@@ -436,7 +457,7 @@ impl Mesh {
             return;
         }
 
-        tracing::info!("Reconnecting to {} saved peers...", to_reconnect.len());
+        tracing::info!(count = to_reconnect.len(), "reconnecting to saved peers");
 
         let mut set: JoinSet<(String, SocketAddr, Result<(), transport::TransportError>)> =
             JoinSet::new();
@@ -466,13 +487,13 @@ impl Mesh {
         while let Some(task_result) = set.join_next().await {
             match task_result {
                 Ok((name, addr, Ok(()))) => {
-                    tracing::info!("Reconnected to peer '{}' at {}", name, addr);
+                    tracing::info!(peer = %name, addr = %addr, "reconnected to peer");
                 }
                 Ok((name, addr, Err(e))) => {
-                    tracing::warn!("Failed to reconnect to '{}' at {}: {}", name, addr, e);
+                    tracing::warn!(peer = %name, addr = %addr, error = %e, "failed to reconnect");
                 }
                 Err(e) => {
-                    tracing::error!("Reconnect task panicked: {e}");
+                    tracing::error!(error = %e, "reconnect task panicked");
                 }
             }
         }
@@ -481,25 +502,32 @@ impl Mesh {
         self.save_peers().await;
     }
 
-    /// Get a snapshot of the peers map (for health checking).
-    pub async fn peers_snapshot(&self) -> HashMap<[u8; 32], ConnectedPeer> {
-        self.peers.read().await.clone()
+    /// Get a cheap Arc snapshot of the peers map (for health checking).
+    /// Acquires the read lock only long enough to clone the inner Arc.
+    pub async fn peers_snapshot(&self) -> PeerTable {
+        Arc::clone(&*self.peers.read().await)
     }
 
     /// Remove a peer from the active peers map without touching the peers file.
     /// Used by the health monitor when scheduling a reconnect attempt; the
     /// peers file is updated separately depending on reconnect outcome.
     pub async fn remove_peer_active_only(&self, key: &[u8; 32]) {
-        self.peers.write().await.remove(key);
+        let mut guard = self.peers.write().await;
+        let mut map = (**guard).clone();
+        map.remove(key);
+        *guard = Arc::new(map);
     }
 
     /// Remove peers by public key and save updated peers file.
     pub async fn remove_peers(&self, keys: &[[u8; 32]]) {
-        let mut peers = self.peers.write().await;
-        for key in keys {
-            peers.remove(key);
+        {
+            let mut guard = self.peers.write().await;
+            let mut map = (**guard).clone();
+            for key in keys {
+                map.remove(key);
+            }
+            *guard = Arc::new(map);
         }
-        drop(peers);
         self.save_peers().await;
     }
 
@@ -518,11 +546,11 @@ impl Mesh {
                 true
             }
             Ok(Err(e)) => {
-                tracing::debug!("Reconnect attempt failed: {e}");
+                tracing::debug!(error = %e, "reconnect attempt failed");
                 false
             }
             Err(_) => {
-                tracing::debug!("Reconnect attempt timed out");
+                tracing::debug!("reconnect attempt timed out");
                 false
             }
         }
@@ -542,7 +570,6 @@ impl Mesh {
         };
         let path = PeersFile::default_path(data_dir);
 
-        // Load, merge (deduplicated), then save.
         let mut file = PeersFile::load(&path).await.unwrap_or_default();
         file.add_peer(SavedPeer {
             addr,
@@ -550,7 +577,7 @@ impl Mesh {
             node_name: node_name.to_string(),
         });
         if let Err(e) = file.save(&path).await {
-            tracing::error!("Failed to persist disconnected peer: {e}");
+            tracing::error!(error = %e, "failed to persist disconnected peer");
         }
     }
 

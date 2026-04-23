@@ -1,4 +1,5 @@
 mod handlers;
+mod prom_metrics;
 mod proxy;
 
 use clap::Parser;
@@ -290,7 +291,7 @@ async fn main() {
                         .collect::<Vec<_>>()
                 }
                 Err(e) => {
-                    eprintln!("Warning: Cannot reach Ollama at {ollama_url}: {e}");
+                    tracing::warn!(url = %ollama_url, error = %e, "cannot reach Ollama");
                     Vec::new()
                 }
             };
@@ -498,7 +499,7 @@ async fn main() {
                     eprintln!("Connected to Ollama ({count} models)");
                 }
                 Err(e) => {
-                    eprintln!("Warning: Cannot reach Ollama at {ollama_url}: {e}");
+                    tracing::warn!(url = %ollama_url, error = %e, "cannot reach Ollama");
                 }
             }
 

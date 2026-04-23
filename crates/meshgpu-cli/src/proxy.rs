@@ -9,9 +9,11 @@ use meshgpu_core::ollama_client::OllamaClient;
 use meshgpu_core::openai_types::{ErrorBody, ErrorResponse};
 use meshgpu_net::mesh::Mesh;
 use std::sync::Arc;
+use std::time::Instant;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 use crate::handlers;
+use crate::prom_metrics;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -23,6 +25,24 @@ pub struct AppState {
 
 async fn health() -> &'static str {
     "ok"
+}
+
+/// Middleware that records per-request Prometheus counters and latency histograms.
+async fn metrics_middleware(request: Request<axum::body::Body>, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    let start = Instant::now();
+    let response = next.run(request).await;
+    let elapsed = start.elapsed().as_secs_f64();
+    let status = response.status().as_u16().to_string();
+
+    prom_metrics::REQUEST_TOTAL
+        .with_label_values(&[&path, &status])
+        .inc();
+    prom_metrics::REQUEST_DURATION
+        .with_label_values(&[&path])
+        .observe(elapsed);
+
+    response
 }
 
 /// Middleware that enforces Bearer token authentication when an API key is
@@ -97,7 +117,9 @@ pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Route
 
     Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(handlers::metrics::metrics))
         .merge(api_routes)
+        .layer(middleware::from_fn(metrics_middleware))
         .layer(build_cors(&config.allowed_origins))
         .with_state(state)
 }
