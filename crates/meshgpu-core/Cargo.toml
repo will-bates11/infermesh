@@ -15,3 +15,6 @@ tokio-stream = { workspace = true }
 futures-core = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

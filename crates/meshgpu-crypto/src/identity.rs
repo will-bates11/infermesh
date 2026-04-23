@@ -70,3 +70,81 @@ impl NodeIdentity {
         &self.signing_key
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn generate_produces_non_empty_fingerprint() {
+        let id = NodeIdentity::generate();
+        assert!(!id.fingerprint().is_empty());
+    }
+
+    #[test]
+    fn public_key_bytes_consistent() {
+        let id = NodeIdentity::generate();
+        let bytes1 = id.public_key_bytes();
+        let bytes2 = id.public_key().to_bytes();
+        assert_eq!(bytes1, bytes2);
+    }
+
+    #[tokio::test]
+    async fn save_and_load_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("identity.key");
+        let id = NodeIdentity::generate();
+        id.save(&path).await.unwrap();
+        let loaded = NodeIdentity::load(&path).unwrap();
+        assert_eq!(id.public_key_bytes(), loaded.public_key_bytes());
+    }
+
+    #[tokio::test]
+    async fn save_creates_parent_directories() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("nested").join("dir").join("identity.key");
+        let id = NodeIdentity::generate();
+        id.save(&path).await.unwrap();
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn load_wrong_size_returns_invalid_key() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("bad.key");
+        std::fs::write(&path, [0u8; 16]).unwrap();
+        assert!(matches!(
+            NodeIdentity::load(&path),
+            Err(IdentityError::InvalidKey)
+        ));
+    }
+
+    #[test]
+    fn load_empty_file_returns_invalid_key() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("empty.key");
+        std::fs::write(&path, []).unwrap();
+        assert!(matches!(
+            NodeIdentity::load(&path),
+            Err(IdentityError::InvalidKey)
+        ));
+    }
+
+    #[test]
+    fn load_missing_file_returns_io_error() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("missing.key");
+        assert!(matches!(
+            NodeIdentity::load(&path),
+            Err(IdentityError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn two_generated_identities_differ() {
+        let id1 = NodeIdentity::generate();
+        let id2 = NodeIdentity::generate();
+        assert_ne!(id1.public_key_bytes(), id2.public_key_bytes());
+    }
+}

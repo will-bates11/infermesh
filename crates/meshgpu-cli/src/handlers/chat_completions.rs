@@ -1,8 +1,8 @@
+use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
-use axum::Json;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use meshgpu_core::ollama_client::OllamaError;
 use meshgpu_core::ollama_types::OllamaChatResponse;
 use meshgpu_core::openai_types::*;
@@ -46,13 +46,11 @@ pub async fn chat_completions(
     // Only fall back to mesh when Ollama returned model-not-found (404).
     // Do not fall back on 5xx or network errors -- those indicate Ollama is up
     // but unhealthy, and a different node is unlikely to help.
-    if let Some(mesh) = &state.mesh {
-        if let Err((status, _)) = &local_result {
-            if *status == StatusCode::NOT_FOUND {
-                tracing::info!("Local Ollama failed for '{}', trying mesh peers", req.model);
-                return handle_mesh_chat(mesh, &req, stream).await;
-            }
-        }
+    if let (Some(mesh), Err((status, _))) = (&state.mesh, &local_result)
+        && *status == StatusCode::NOT_FOUND
+    {
+        tracing::info!("Local Ollama failed for '{}', trying mesh peers", req.model);
+        return handle_mesh_chat(mesh, &req, stream).await;
     }
 
     // Return the original local error
@@ -203,7 +201,7 @@ async fn handle_streaming(
                         }],
                     };
                     yield Ok::<_, std::convert::Infallible>(Event::default().data(serde_json::to_string(&final_chunk).unwrap()));
-                    yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]".to_string()));
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]"));
                 } else {
                     let chunk = ChatCompletionChunk {
                         id: id.clone(),
@@ -225,7 +223,9 @@ async fn handle_streaming(
         }
     };
 
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response())
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
 }
 
 /// Try to forward a chat request to mesh peers with fallback.
@@ -377,7 +377,7 @@ async fn try_mesh_chat_peer(
                                     Event::default().data(serde_json::to_string(&final_chunk).unwrap())
                                 );
                                 yield Ok::<_, std::convert::Infallible>(
-                                    Event::default().data("[DONE]".to_string())
+                                    Event::default().data("[DONE]")
                                 );
                             } else {
                                 let chunk = ChatCompletionChunk {

@@ -3,6 +3,10 @@ name = "meshgpu"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+name = "meshgpu"
+path = "src/lib.rs"
+
 [[bin]]
 name = "meshgpu"
 path = "src/main.rs"

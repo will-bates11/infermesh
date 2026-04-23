@@ -45,3 +45,43 @@ impl Config {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn default_proxy_host() {
+        assert_eq!(Config::default().proxy.host, "127.0.0.1");
+    }
+
+    #[test]
+    fn default_proxy_port() {
+        assert_eq!(Config::default().proxy.port, 8080);
+    }
+
+    #[test]
+    fn default_ollama_url() {
+        assert_eq!(Config::default().ollama.url, "http://localhost:11434");
+    }
+
+    #[test]
+    fn load_or_default_returns_defaults_when_no_file() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config::load_or_default(dir.path());
+        assert_eq!(cfg.proxy.port, 8080);
+    }
+
+    #[test]
+    fn from_toml_overrides_defaults() {
+        let dir = TempDir::new().unwrap();
+        let toml =
+            "[proxy]\nhost = \"0.0.0.0\"\nport = 9999\n\n[ollama]\nurl = \"http://remote:11434\"\n";
+        std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
+        let cfg = Config::load_or_default(dir.path());
+        assert_eq!(cfg.proxy.host, "0.0.0.0");
+        assert_eq!(cfg.proxy.port, 9999);
+        assert_eq!(cfg.ollama.url, "http://remote:11434");
+    }
+}

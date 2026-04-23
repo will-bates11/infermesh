@@ -15,3 +15,74 @@ pub struct CapabilityMessage {
     pub models: Vec<ModelCapability>,
     pub accepting_requests: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serde_roundtrip() {
+        let msg = CapabilityMessage {
+            node_name: "alice".to_string(),
+            models: vec![ModelCapability {
+                name: "llama3:8b".to_string(),
+                parameter_size: Some("8B".to_string()),
+                quantization: Some("Q4_K_M".to_string()),
+            }],
+            accepting_requests: true,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        let decoded: CapabilityMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.node_name, "alice");
+        assert_eq!(decoded.models.len(), 1);
+        assert_eq!(decoded.models[0].name, "llama3:8b");
+        assert!(decoded.accepting_requests);
+    }
+
+    #[test]
+    fn not_accepting_empty_models() {
+        let msg = CapabilityMessage {
+            node_name: "bob".to_string(),
+            models: vec![],
+            accepting_requests: false,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        let decoded: CapabilityMessage = serde_json::from_str(&json).unwrap();
+        assert!(!decoded.accepting_requests);
+        assert!(decoded.models.is_empty());
+    }
+
+    #[test]
+    fn optional_fields_none() {
+        let model = ModelCapability {
+            name: "phi3".to_string(),
+            parameter_size: None,
+            quantization: None,
+        };
+        let json = serde_json::to_string(&model).unwrap();
+        let decoded: ModelCapability = serde_json::from_str(&json).unwrap();
+        assert!(decoded.parameter_size.is_none());
+        assert!(decoded.quantization.is_none());
+    }
+
+    #[test]
+    fn oversized_capability_message_truncation_fails() {
+        let models: Vec<ModelCapability> = (0..10_000)
+            .map(|i| ModelCapability {
+                name: format!("model-{i:06}"),
+                parameter_size: Some("7B".to_string()),
+                quantization: Some("Q4_K_M".to_string()),
+            })
+            .collect();
+        let msg = CapabilityMessage {
+            node_name: "spammer".to_string(),
+            models,
+            accepting_requests: true,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.len() > 64 * 1024, "expected oversized message");
+        let truncated = &json[..64 * 1024];
+        let result: Result<CapabilityMessage, _> = serde_json::from_str(truncated);
+        assert!(result.is_err(), "truncated JSON must fail to parse");
+    }
+}
