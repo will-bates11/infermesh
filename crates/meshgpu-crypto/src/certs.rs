@@ -67,37 +67,27 @@ impl NodeCert {
     }
 
     /// Extract the Ed25519 public key bytes from a DER-encoded certificate.
-    /// Searches for the subjectPublicKeyInfo containing Ed25519 OID followed
-    /// by a BIT STRING with exactly 33 bytes (1 padding + 32 key bytes).
+    /// Uses x509-parser for proper ASN.1/DER parsing of subjectPublicKeyInfo.
     pub fn extract_public_key(cert_der: &CertificateDer<'_>) -> Option<[u8; 32]> {
-        let cert_bytes = cert_der.as_ref();
-        // Ed25519 OID is 06 03 2b 65 70
-        let oid = [0x06, 0x03, 0x2b, 0x65, 0x70];
+        use x509_parser::prelude::*;
 
-        // Search all occurrences — the OID appears multiple times in a self-signed
-        // Ed25519 cert (signatureAlgorithm, subjectPublicKeyInfo, etc.)
-        let mut search_start = 0;
-        while let Some(rel_pos) = cert_bytes[search_start..]
-            .windows(oid.len())
-            .position(|w| w == oid)
-        {
-            let pos = search_start + rel_pos;
-            let after_oid = pos + oid.len();
+        // Ed25519 OID 1.3.101.112 encodes as bytes [0x2b, 0x65, 0x70]
+        const ED25519_OID_BYTES: &[u8] = &[0x2b, 0x65, 0x70];
 
-            // Check if next bytes are BIT STRING (03) with length 33 (21) and padding 00
-            if after_oid + 3 + 32 <= cert_bytes.len()
-                && cert_bytes[after_oid] == 0x03
-                && cert_bytes[after_oid + 1] == 0x21
-                && cert_bytes[after_oid + 2] == 0x00
-            {
-                let key_start = after_oid + 3;
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&cert_bytes[key_start..key_start + 32]);
-                return Some(key);
-            }
+        let (_, cert) = parse_x509_certificate(cert_der.as_ref()).ok()?;
+        let spki = cert.public_key();
 
-            search_start = pos + 1;
+        if spki.algorithm.algorithm.as_bytes() != ED25519_OID_BYTES {
+            return None;
         }
-        None
+
+        let key_data: &[u8] = &spki.subject_public_key.data;
+        if key_data.len() != 32 {
+            return None;
+        }
+
+        let mut key = [0u8; 32];
+        key.copy_from_slice(key_data);
+        Some(key)
     }
 }

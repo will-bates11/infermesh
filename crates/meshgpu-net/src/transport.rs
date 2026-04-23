@@ -6,8 +6,9 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme};
+use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -28,11 +29,16 @@ pub enum TransportError {
 }
 
 /// Build a Quinn server config from a node's identity.
-pub fn build_server_config(identity: &NodeIdentity) -> Result<quinn::ServerConfig, TransportError> {
+/// Only peers whose Ed25519 public key is in `trusted_keys` are accepted.
+/// When `trusted_keys` is empty the node is in bootstrap mode and admits any peer.
+pub fn build_server_config(
+    identity: &NodeIdentity,
+    trusted_keys: Arc<StdRwLock<HashSet<[u8; 32]>>>,
+) -> Result<quinn::ServerConfig, TransportError> {
     let node_cert = NodeCert::generate(identity)
         .map_err(|e| TransportError::Cert(e.to_string()))?;
 
-    let client_verifier = Arc::new(AcceptAnyClientCert);
+    let client_verifier = Arc::new(TrustedClientsVerifier { trusted_keys });
     let mut tls_config = rustls::ServerConfig::builder()
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(vec![node_cert.cert_der], node_cert.key_der)
@@ -45,7 +51,6 @@ pub fn build_server_config(identity: &NodeIdentity) -> Result<quinn::ServerConfi
 
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_config));
 
-    // Keep mesh connections alive: send pings every 10s, allow up to 5 minutes idle.
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
     transport.max_idle_timeout(Some(Duration::from_secs(300).try_into().unwrap()));
@@ -77,7 +82,6 @@ pub fn build_client_config(
 
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic_config));
 
-    // Keep mesh connections alive: send pings every 10s, allow up to 5 minutes idle.
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
     transport.max_idle_timeout(Some(Duration::from_secs(300).try_into().unwrap()));
@@ -93,6 +97,35 @@ pub async fn create_endpoint(
 ) -> Result<quinn::Endpoint, TransportError> {
     let endpoint = quinn::Endpoint::server(server_config, bind_addr)?;
     Ok(endpoint)
+}
+
+fn verify_ed25519(
+    key_bytes: &[u8; 32],
+    message: &[u8],
+    dss: &DigitallySignedStruct,
+) -> Result<HandshakeSignatureValid, TlsError> {
+    if dss.scheme != SignatureScheme::ED25519 {
+        return Err(TlsError::General(format!(
+            "unsupported signature scheme: {:?}",
+            dss.scheme
+        )));
+    }
+
+    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(key_bytes)
+        .map_err(|e| TlsError::General(format!("invalid Ed25519 public key: {e}")))?;
+
+    let sig_bytes: &[u8; 64] = dss
+        .signature()
+        .try_into()
+        .map_err(|_| TlsError::General("invalid Ed25519 signature length".into()))?;
+
+    let signature = ed25519_dalek::Signature::from_bytes(sig_bytes);
+
+    verifying_key
+        .verify_strict(message, &signature)
+        .map_err(|e| TlsError::General(format!("Ed25519 signature verification failed: {e}")))?;
+
+    Ok(HandshakeSignatureValid::assertion())
 }
 
 /// Custom TLS certificate verifier that checks the peer's Ed25519 public key.
@@ -111,10 +144,10 @@ impl ServerCertVerifier for PeerKeyVerifier {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
         let peer_key = NodeCert::extract_public_key(end_entity)
-            .ok_or_else(|| TlsError::General("Cannot extract public key from cert".into()))?;
+            .ok_or_else(|| TlsError::General("cannot extract public key from cert".into()))?;
 
         if peer_key != self.expected_peer_key {
-            return Err(TlsError::General("Peer identity mismatch".into()));
+            return Err(TlsError::General("peer identity mismatch".into()));
         }
 
         Ok(ServerCertVerified::assertion())
@@ -126,16 +159,16 @@ impl ServerCertVerifier for PeerKeyVerifier {
         _cert: &CertificateDer<'_>,
         _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        Err(TlsError::General("TLS 1.2 is not supported".into()))
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
+        message: &[u8],
         _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_ed25519(&self.expected_peer_key, message, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -143,24 +176,39 @@ impl ServerCertVerifier for PeerKeyVerifier {
     }
 }
 
-/// Accept any client certificate (we extract the public key after connection).
-/// This enables mutual TLS so the server can read the client's identity.
+/// Client-certificate verifier that checks the connecting peer is in the trusted-keys set.
+/// When the set is empty (fresh node, no saved peers) any peer with a valid cert is accepted,
+/// enabling the initial invite flow. Once peers are known, only their keys are admitted.
 #[derive(Debug)]
-struct AcceptAnyClientCert;
+struct TrustedClientsVerifier {
+    trusted_keys: Arc<StdRwLock<HashSet<[u8; 32]>>>,
+}
 
-impl ClientCertVerifier for AcceptAnyClientCert {
+impl ClientCertVerifier for TrustedClientsVerifier {
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
         &[]
     }
 
     fn verify_client_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, TlsError> {
-        // Accept any cert — we verify identity by extracting the Ed25519 public key
-        Ok(ClientCertVerified::assertion())
+        let peer_key = NodeCert::extract_public_key(end_entity)
+            .ok_or_else(|| TlsError::General("cannot extract public key from client cert".into()))?;
+
+        let trusted = self
+            .trusted_keys
+            .try_read()
+            .map_err(|_| TlsError::General("trusted-keys lock unavailable".into()))?;
+
+        // Empty set: bootstrap mode, no saved peers yet, admit any valid cert.
+        if trusted.is_empty() || trusted.contains(&peer_key) {
+            Ok(ClientCertVerified::assertion())
+        } else {
+            Err(TlsError::General("peer not in trusted set".into()))
+        }
     }
 
     fn verify_tls12_signature(
@@ -169,16 +217,18 @@ impl ClientCertVerifier for AcceptAnyClientCert {
         _cert: &CertificateDer<'_>,
         _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        Err(TlsError::General("TLS 1.2 is not supported".into()))
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        let peer_key = NodeCert::extract_public_key(cert)
+            .ok_or_else(|| TlsError::General("cannot extract public key from client cert".into()))?;
+        verify_ed25519(&peer_key, message, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
