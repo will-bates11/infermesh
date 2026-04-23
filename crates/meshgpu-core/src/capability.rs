@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub const PROTOCOL_VERSION: u32 = 1;
+
 /// A model available on a node.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelCapability {
@@ -14,6 +16,14 @@ pub struct CapabilityMessage {
     pub node_name: String,
     pub models: Vec<ModelCapability>,
     pub accepting_requests: bool,
+    /// Protocol version. Peers on different versions still connect; a warning
+    /// is logged when versions differ.
+    #[serde(default = "default_version")]
+    pub version: u32,
+}
+
+fn default_version() -> u32 {
+    PROTOCOL_VERSION
 }
 
 #[cfg(test)]
@@ -30,6 +40,7 @@ mod tests {
                 quantization: Some("Q4_K_M".to_string()),
             }],
             accepting_requests: true,
+            version: PROTOCOL_VERSION,
         };
         let json = serde_json::to_string(&msg).unwrap();
         let decoded: CapabilityMessage = serde_json::from_str(&json).unwrap();
@@ -37,6 +48,7 @@ mod tests {
         assert_eq!(decoded.models.len(), 1);
         assert_eq!(decoded.models[0].name, "llama3:8b");
         assert!(decoded.accepting_requests);
+        assert_eq!(decoded.version, PROTOCOL_VERSION);
     }
 
     #[test]
@@ -45,11 +57,19 @@ mod tests {
             node_name: "bob".to_string(),
             models: vec![],
             accepting_requests: false,
+            version: PROTOCOL_VERSION,
         };
         let json = serde_json::to_string(&msg).unwrap();
         let decoded: CapabilityMessage = serde_json::from_str(&json).unwrap();
         assert!(!decoded.accepting_requests);
         assert!(decoded.models.is_empty());
+    }
+
+    #[test]
+    fn old_peer_without_version_defaults_to_one() {
+        let json = r#"{"node_name":"legacy","models":[],"accepting_requests":true}"#;
+        let decoded: CapabilityMessage = serde_json::from_str(json).unwrap();
+        assert_eq!(decoded.version, 1);
     }
 
     #[test]
@@ -78,6 +98,7 @@ mod tests {
             node_name: "spammer".to_string(),
             models,
             accepting_requests: true,
+            version: PROTOCOL_VERSION,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.len() > 64 * 1024, "expected oversized message");

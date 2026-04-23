@@ -9,12 +9,18 @@ pub struct OllamaChatRequest {
     pub stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<OllamaOptions>,
+    /// Tool definitions forwarded from OpenAI-format requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct OllamaChatMessage {
     pub role: String,
     pub content: String,
+    /// Base64-encoded image data for multimodal requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +62,23 @@ pub struct OllamaGenerateResponse {
     pub eval_count: Option<u32>,
 }
 
+// ── Embeddings ──
+
+#[derive(Debug, Serialize)]
+pub struct OllamaEmbedRequest {
+    pub model: String,
+    /// Either a single string or a list of strings to embed.
+    pub input: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OllamaEmbedResponse {
+    pub model: String,
+    pub embeddings: Vec<Vec<f64>>,
+    #[serde(default)]
+    pub prompt_eval_count: Option<u32>,
+}
+
 // ── Options ──
 
 #[derive(Debug, Serialize)]
@@ -68,10 +91,9 @@ pub struct OllamaOptions {
     pub num_predict: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop: Option<Vec<String>>,
+    /// Translated from OpenAI presence_penalty / frequency_penalty.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub presence_penalty: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frequency_penalty: Option<f64>,
+    pub repeat_penalty: Option<f64>,
 }
 
 // ── Tags (model list) ──

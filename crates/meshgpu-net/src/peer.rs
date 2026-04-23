@@ -1,4 +1,4 @@
-use meshgpu_core::capability::CapabilityMessage;
+use meshgpu_core::capability::{CapabilityMessage, PROTOCOL_VERSION};
 use quinn::Connection;
 use thiserror::Error;
 
@@ -38,6 +38,15 @@ pub async fn exchange_capabilities(
     let data = recv.read_to_end(64 * 1024).await?;
     let peer_caps: CapabilityMessage = serde_json::from_slice(&data)?;
 
+    if peer_caps.version != PROTOCOL_VERSION {
+        tracing::warn!(
+            "Peer '{}' uses protocol version {} (we use {}); connected anyway",
+            peer_caps.node_name,
+            peer_caps.version,
+            PROTOCOL_VERSION
+        );
+    }
+
     Ok(peer_caps)
 }
 
@@ -60,6 +69,15 @@ pub async fn handle_capability_exchange_data(
     our_capabilities: &CapabilityMessage,
 ) -> Result<CapabilityMessage, PeerError> {
     let peer_caps: CapabilityMessage = serde_json::from_slice(data)?;
+
+    if peer_caps.version != PROTOCOL_VERSION {
+        tracing::warn!(
+            "Peer '{}' uses protocol version {} (we use {}); connected anyway",
+            peer_caps.node_name,
+            peer_caps.version,
+            PROTOCOL_VERSION
+        );
+    }
 
     // Send ours back
     let mut msg = serde_json::to_vec(our_capabilities)?;

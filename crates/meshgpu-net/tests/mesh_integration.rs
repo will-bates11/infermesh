@@ -29,10 +29,7 @@ async fn test_two_node_capability_exchange() {
     let mesh1 = make_mesh("node1").await;
     let mesh2 = make_mesh("node2").await;
 
-    let invite = InviteData {
-        addr: mesh1.local_addr(),
-        public_key: mesh1.identity().public_key_bytes(),
-    };
+    let invite = InviteData::new(mesh1.local_addr(), mesh1.identity().public_key_bytes());
 
     let mesh1 = Arc::new(mesh1);
     let mesh1_listener = Arc::clone(&mesh1);
@@ -71,10 +68,7 @@ async fn test_concurrent_connect_to_peer_deduplicates() {
     let mut handles = vec![];
     for _ in 0..3 {
         let mesh2_clone = Arc::clone(&mesh2);
-        let invite = InviteData {
-            addr: addr1,
-            public_key: pk1,
-        };
+        let invite = InviteData::new(addr1, pk1);
         handles.push(tokio::spawn(async move {
             mesh2_clone.connect_to_peer(&invite).await
         }));

@@ -1,8 +1,15 @@
+use axum::Json;
 use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use meshgpu_core::ollama_client::OllamaClient;
+use meshgpu_core::openai_types::{ErrorBody, ErrorResponse};
 use meshgpu_net::mesh::Mesh;
 use std::sync::Arc;
+use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 use crate::handlers;
 
@@ -10,21 +17,87 @@ use crate::handlers;
 pub struct AppState {
     pub ollama: OllamaClient,
     pub mesh: Option<Arc<Mesh>>,
+    /// Optional Bearer token that clients must supply for /v1/* routes.
+    pub api_key: Option<String>,
 }
 
 async fn health() -> &'static str {
     "ok"
 }
 
-pub fn create_router(state: AppState) -> Router {
-    Router::new()
-        .route("/health", get(health))
+/// Middleware that enforces Bearer token authentication when an API key is
+/// configured. Requests without a matching token receive 401 Unauthorized.
+async fn auth_middleware(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let Some(ref expected) = state.api_key else {
+        return next.run(request).await;
+    };
+
+    let provided = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+
+    match provided {
+        Some(token) if token == expected => next.run(request).await,
+        _ => (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: ErrorBody {
+                    message: "Invalid or missing API key".to_string(),
+                    r#type: "authentication_error".to_string(),
+                    code: Some("invalid_api_key".to_string()),
+                },
+            }),
+        )
+            .into_response(),
+    }
+}
+
+/// Build a CORS layer from a list of allowed origin strings.
+/// If the list is empty, all origins are allowed.
+fn build_cors(allowed_origins: &[String]) -> CorsLayer {
+    if allowed_origins.is_empty() {
+        return CorsLayer::permissive();
+    }
+
+    let origins: Vec<axum::http::HeaderValue> = allowed_origins
+        .iter()
+        .filter_map(|o| o.parse().ok())
+        .collect();
+
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_methods(AllowMethods::mirror_request())
+        .allow_headers(AllowHeaders::mirror_request())
+}
+
+pub struct RouterConfig {
+    pub allowed_origins: Vec<String>,
+}
+
+pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Router {
+    let api_routes = Router::new()
         .route("/v1/models", get(handlers::models::list_models))
         .route(
             "/v1/chat/completions",
             post(handlers::chat_completions::chat_completions),
         )
         .route("/v1/completions", post(handlers::completions::completions))
+        .route("/v1/embeddings", post(handlers::embeddings::embeddings))
         .route("/v1/status", get(handlers::status::status))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
+
+    Router::new()
+        .route("/health", get(health))
+        .merge(api_routes)
+        .layer(build_cors(&config.allowed_origins))
         .with_state(state)
 }
