@@ -48,7 +48,7 @@ impl PeerMetrics {
 
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_millis() as u64;
         self.last_success_epoch_ms.store(now_ms, Ordering::Relaxed);
     }

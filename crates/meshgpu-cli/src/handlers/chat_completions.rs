@@ -21,7 +21,7 @@ fn generate_id() -> String {
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_secs() as i64
 }
 
@@ -144,7 +144,13 @@ async fn handle_streaming(
                 finish_reason: None,
             }],
         };
-        yield Ok::<_, std::convert::Infallible>(Event::default().data(serde_json::to_string(&initial_chunk).unwrap()));
+        match serde_json::to_string(&initial_chunk) {
+            Ok(json) => yield Ok::<_, std::convert::Infallible>(Event::default().data(json)),
+            Err(e) => {
+                tracing::error!("Failed to serialize initial chunk: {e}");
+                return;
+            }
+        }
 
         tokio::pin!(byte_stream);
 
@@ -158,9 +164,12 @@ async fn handle_streaming(
                     let err_payload = serde_json::json!({
                         "error": {"message": format!("Stream error: {e}"), "type": "stream_error"}
                     });
-                    yield Ok::<_, std::convert::Infallible>(
-                        Event::default().event("error").data(serde_json::to_string(&err_payload).unwrap())
-                    );
+                    match serde_json::to_string(&err_payload) {
+                        Ok(json) => yield Ok::<_, std::convert::Infallible>(
+                            Event::default().event("error").data(json)
+                        ),
+                        Err(se) => tracing::error!("Failed to serialize error payload: {se}"),
+                    }
                     break;
                 }
             };
@@ -200,7 +209,13 @@ async fn handle_streaming(
                             finish_reason: Some("stop".to_string()),
                         }],
                     };
-                    yield Ok::<_, std::convert::Infallible>(Event::default().data(serde_json::to_string(&final_chunk).unwrap()));
+                    match serde_json::to_string(&final_chunk) {
+                        Ok(json) => yield Ok::<_, std::convert::Infallible>(Event::default().data(json)),
+                        Err(e) => {
+                            tracing::error!("Failed to serialize final chunk: {e}");
+                            break;
+                        }
+                    }
                     yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]"));
                 } else {
                     let chunk = ChatCompletionChunk {
@@ -217,7 +232,13 @@ async fn handle_streaming(
                             finish_reason: None,
                         }],
                     };
-                    yield Ok::<_, std::convert::Infallible>(Event::default().data(serde_json::to_string(&chunk).unwrap()));
+                    match serde_json::to_string(&chunk) {
+                        Ok(json) => yield Ok::<_, std::convert::Infallible>(Event::default().data(json)),
+                        Err(e) => {
+                            tracing::error!("Failed to serialize chunk: {e}");
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -278,8 +299,8 @@ async fn handle_mesh_chat(
         }
     }
 
-    // All peers failed -- return last error
-    Err(last_error.unwrap())
+    // All peers failed -- return last error. peers is non-empty so last_error is always Some.
+    Err(last_error.expect("peers is non-empty so last_error must be set"))
 }
 
 /// Attempt a single mesh chat request to one peer.
@@ -289,7 +310,18 @@ async fn try_mesh_chat_peer(
     stream: bool,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
     let ollama_req = chat_request_to_ollama(req, stream);
-    let body = serde_json::to_vec(&ollama_req).unwrap();
+    let body = serde_json::to_vec(&ollama_req).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: ErrorBody {
+                    message: format!("Failed to serialize request: {e}"),
+                    r#type: "internal_error".to_string(),
+                    code: None,
+                },
+            }),
+        )
+    })?;
 
     let header = RelayHeader {
         method: "chat".to_string(),
@@ -317,27 +349,12 @@ async fn try_mesh_chat_peer(
 
     if stream {
         let stream = async_stream::stream! {
-            let initial = ChatCompletionChunk {
-                id: id.clone(),
-                object: "chat.completion.chunk".to_string(),
-                created,
-                model: model.clone(),
-                choices: vec![ChatChunkChoice {
-                    index: 0,
-                    delta: ChatDelta {
-                        role: Some("assistant".to_string()),
-                        content: Some(String::new()),
-                    },
-                    finish_reason: None,
-                }],
-            };
-            yield Ok::<_, std::convert::Infallible>(
-                Event::default().data(serde_json::to_string(&initial).unwrap())
-            );
-
             // Raw byte buffer to avoid splitting multi-byte UTF-8 sequences.
             let mut buffer: Vec<u8> = Vec::new();
             let mut raw_buf = vec![0u8; 8192];
+            // Delay the role chunk until the peer starts responding so we do
+            // not commit output before confirming the peer is actually alive.
+            let mut role_emitted = false;
 
             loop {
                 match recv.read(&mut raw_buf).await {
@@ -361,6 +378,34 @@ async fn try_mesh_chat_peer(
                                     Err(_) => continue,
                                 };
 
+                            // Emit the role chunk only once we know the peer is responding.
+                            if !role_emitted && !ollama_chunk.done {
+                                role_emitted = true;
+                                let initial = ChatCompletionChunk {
+                                    id: id.clone(),
+                                    object: "chat.completion.chunk".to_string(),
+                                    created,
+                                    model: model.clone(),
+                                    choices: vec![ChatChunkChoice {
+                                        index: 0,
+                                        delta: ChatDelta {
+                                            role: Some("assistant".to_string()),
+                                            content: Some(String::new()),
+                                        },
+                                        finish_reason: None,
+                                    }],
+                                };
+                                match serde_json::to_string(&initial) {
+                                    Ok(json) => yield Ok::<_, std::convert::Infallible>(
+                                        Event::default().data(json)
+                                    ),
+                                    Err(e) => {
+                                        tracing::error!("Failed to serialize role chunk: {e}");
+                                        return;
+                                    }
+                                }
+                            }
+
                             if ollama_chunk.done {
                                 let final_chunk = ChatCompletionChunk {
                                     id: id.clone(),
@@ -373,9 +418,15 @@ async fn try_mesh_chat_peer(
                                         finish_reason: Some("stop".to_string()),
                                     }],
                                 };
-                                yield Ok::<_, std::convert::Infallible>(
-                                    Event::default().data(serde_json::to_string(&final_chunk).unwrap())
-                                );
+                                match serde_json::to_string(&final_chunk) {
+                                    Ok(json) => yield Ok::<_, std::convert::Infallible>(
+                                        Event::default().data(json)
+                                    ),
+                                    Err(e) => {
+                                        tracing::error!("Failed to serialize final chunk: {e}");
+                                        return;
+                                    }
+                                }
                                 yield Ok::<_, std::convert::Infallible>(
                                     Event::default().data("[DONE]")
                                 );
@@ -394,9 +445,15 @@ async fn try_mesh_chat_peer(
                                         finish_reason: None,
                                     }],
                                 };
-                                yield Ok::<_, std::convert::Infallible>(
-                                    Event::default().data(serde_json::to_string(&chunk).unwrap())
-                                );
+                                match serde_json::to_string(&chunk) {
+                                    Ok(json) => yield Ok::<_, std::convert::Infallible>(
+                                        Event::default().data(json)
+                                    ),
+                                    Err(e) => {
+                                        tracing::error!("Failed to serialize chunk: {e}");
+                                        return;
+                                    }
+                                }
                             }
                         }
                     }
@@ -405,9 +462,12 @@ async fn try_mesh_chat_peer(
                         let err_payload = serde_json::json!({
                             "error": {"message": format!("Stream error: {e}"), "type": "stream_error"}
                         });
-                        yield Ok::<_, std::convert::Infallible>(
-                            Event::default().event("error").data(serde_json::to_string(&err_payload).unwrap())
-                        );
+                        match serde_json::to_string(&err_payload) {
+                            Ok(json) => yield Ok::<_, std::convert::Infallible>(
+                                Event::default().event("error").data(json)
+                            ),
+                            Err(se) => tracing::error!("Failed to serialize error payload: {se}"),
+                        }
                         break;
                     }
                 }

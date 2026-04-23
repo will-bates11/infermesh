@@ -13,7 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::Duration;
 use tokio::sync::RwLock;
+use tokio::task::JoinSet;
 
 /// A connected peer with its QUIC connection and capabilities.
 #[derive(Clone)]
@@ -76,17 +78,20 @@ impl Mesh {
 
     /// Get the local endpoint's address.
     pub fn local_addr(&self) -> SocketAddr {
-        self.endpoint.local_addr().unwrap()
+        self.endpoint
+            .local_addr()
+            .expect("QUIC endpoint must have a bound address")
     }
 
-    /// Connect to a peer using an invite code.
-    pub async fn connect_to_peer(
+    /// Connect to a peer without persisting the peers file.
+    /// Used internally when batch-reconnecting saved peers so the file is
+    /// written only once after all reconnects complete.
+    async fn connect_to_peer_inner(
         &self,
         invite: &InviteData,
     ) -> Result<(), transport::TransportError> {
         let client_config = transport::build_client_config(&self.identity, invite.public_key)?;
 
-        // Use connect_with so each call carries its own config without touching shared state.
         tracing::info!("Connecting to peer at {}...", invite.addr);
         let connection = self
             .endpoint
@@ -94,7 +99,6 @@ impl Mesh {
             .await?;
         tracing::info!("QUIC connection established with {}", invite.addr);
 
-        // Exchange capabilities
         let our_caps = self.our_capabilities.read().await.clone();
         let peer_caps = peer::exchange_capabilities(&connection, &our_caps)
             .await
@@ -116,7 +120,10 @@ impl Mesh {
         };
 
         {
-            let mut trusted = self.trusted_keys.write().unwrap();
+            let mut trusted = self
+                .trusted_keys
+                .write()
+                .expect("trusted_keys lock not poisoned");
             trusted.insert(invite.public_key);
         }
 
@@ -124,6 +131,15 @@ impl Mesh {
             .write()
             .await
             .insert(invite.public_key, connected_peer);
+        Ok(())
+    }
+
+    /// Connect to a peer using an invite code and persist the peers file.
+    pub async fn connect_to_peer(
+        &self,
+        invite: &InviteData,
+    ) -> Result<(), transport::TransportError> {
+        self.connect_to_peer_inner(invite).await?;
         self.save_peers().await;
         Ok(())
     }
@@ -231,8 +247,10 @@ impl Mesh {
                                         };
 
                                         {
-                                            let mut trusted =
-                                                mesh_clone.trusted_keys.write().unwrap();
+                                            let mut trusted = mesh_clone
+                                                .trusted_keys
+                                                .write()
+                                                .expect("trusted_keys lock not poisoned");
                                             trusted.insert(peer_key);
                                         }
 
@@ -356,8 +374,10 @@ impl Mesh {
         }
     }
 
-    /// Reconnect to all saved peers. Logs errors but doesn't fail.
-    pub async fn reconnect_saved_peers(&self) {
+    /// Reconnect to all saved peers in parallel, with a per-peer timeout.
+    /// Skips peers that are already connected. Saves the peers file once
+    /// after all reconnects complete rather than on every attempt.
+    pub async fn reconnect_saved_peers(&self, peer_timeout: Duration) {
         let Some(ref data_dir) = self.data_dir else {
             return;
         };
@@ -374,34 +394,88 @@ impl Mesh {
             return;
         }
 
-        // Pre-populate the trusted-keys set so the server verifier admits these peers
-        // before we attempt outbound reconnections.
+        // Pre-populate trusted keys so the server verifier admits these peers
+        // before we attempt outbound connections.
         {
-            let mut trusted = self.trusted_keys.write().unwrap();
+            let mut trusted = self
+                .trusted_keys
+                .write()
+                .expect("trusted_keys lock not poisoned");
             for saved in &file.peers {
                 trusted.insert(saved.public_key);
             }
         }
 
-        tracing::info!("Reconnecting to {} saved peers...", file.peers.len());
-        for saved in &file.peers {
+        // Filter out peers that are already connected.
+        let to_reconnect: Vec<_> = {
+            let peers = self.peers.read().await;
+            file.peers
+                .into_iter()
+                .filter(|saved| {
+                    if peers.contains_key(&saved.public_key) {
+                        tracing::debug!(
+                            "Peer '{}' at {} already connected, skipping",
+                            saved.node_name,
+                            saved.addr
+                        );
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect()
+        };
+
+        if to_reconnect.is_empty() {
+            return;
+        }
+
+        tracing::info!("Reconnecting to {} saved peers...", to_reconnect.len());
+
+        let mut set: JoinSet<(String, SocketAddr, Result<(), transport::TransportError>)> =
+            JoinSet::new();
+
+        for saved in to_reconnect {
+            let mesh_clone = self.clone();
             let invite = InviteData {
                 addr: saved.addr,
                 public_key: saved.public_key,
             };
-            match self.connect_to_peer(&invite).await {
-                Ok(()) => tracing::info!(
-                    "Reconnected to peer '{}' at {}",
-                    saved.node_name,
-                    saved.addr
-                ),
-                Err(e) => tracing::warn!(
-                    "Failed to reconnect to '{}' at {}: {e}",
-                    saved.node_name,
-                    saved.addr
-                ),
+            let name = saved.node_name;
+            let addr = saved.addr;
+
+            set.spawn(async move {
+                let result = match tokio::time::timeout(
+                    peer_timeout,
+                    mesh_clone.connect_to_peer_inner(&invite),
+                )
+                .await
+                {
+                    Ok(inner) => inner,
+                    Err(_) => Err(transport::TransportError::Tls(
+                        "connection timed out".into(),
+                    )),
+                };
+                (name, addr, result)
+            });
+        }
+
+        while let Some(task_result) = set.join_next().await {
+            match task_result {
+                Ok((name, addr, Ok(()))) => {
+                    tracing::info!("Reconnected to peer '{}' at {}", name, addr);
+                }
+                Ok((name, addr, Err(e))) => {
+                    tracing::warn!("Failed to reconnect to '{}' at {}: {}", name, addr, e);
+                }
+                Err(e) => {
+                    tracing::error!("Reconnect task panicked: {e}");
+                }
             }
         }
+
+        // Persist the updated peer list once after all reconnects complete.
+        self.save_peers().await;
     }
 
     /// Get a snapshot of the peers map (for health checking).
