@@ -9,10 +9,10 @@ use meshgpu_crypto::identity::NodeIdentity;
 use meshgpu_crypto::invite::InviteData;
 use quinn::{Connection, Endpoint};
 use rustls::pki_types::CertificateDer;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
 /// A connected peer with its QUIC connection and capabilities.
@@ -34,6 +34,7 @@ pub struct Mesh {
     our_capabilities: Arc<RwLock<CapabilityMessage>>,
     ollama_url: String,
     data_dir: Option<PathBuf>,
+    trusted_keys: Arc<StdRwLock<HashSet<[u8; 32]>>>,
 }
 
 impl Mesh {
@@ -45,7 +46,10 @@ impl Mesh {
         ollama_url: String,
         data_dir: Option<PathBuf>,
     ) -> Result<Self, transport::TransportError> {
-        let server_config = transport::build_server_config(&identity)?;
+        let trusted_keys: Arc<StdRwLock<HashSet<[u8; 32]>>> =
+            Arc::new(StdRwLock::new(HashSet::new()));
+        let server_config =
+            transport::build_server_config(&identity, Arc::clone(&trusted_keys))?;
         let endpoint = transport::create_endpoint(bind_addr, server_config).await?;
 
         let capabilities = CapabilityMessage {
@@ -61,6 +65,7 @@ impl Mesh {
             our_capabilities: Arc::new(RwLock::new(capabilities)),
             ollama_url,
             data_dir,
+            trusted_keys,
         })
     }
 
@@ -82,11 +87,12 @@ impl Mesh {
     ) -> Result<(), transport::TransportError> {
         let client_config = transport::build_client_config(&self.identity, invite.public_key)?;
 
-        let mut endpoint = self.endpoint.clone();
-        endpoint.set_default_client_config(client_config);
-
+        // Use connect_with so each call carries its own config without touching shared state.
         tracing::info!("Connecting to peer at {}...", invite.addr);
-        let connection = endpoint.connect(invite.addr, "meshgpu.local")?.await?;
+        let connection = self
+            .endpoint
+            .connect_with(client_config, invite.addr, "meshgpu.local")?
+            .await?;
         tracing::info!("QUIC connection established with {}", invite.addr);
 
         // Exchange capabilities
@@ -109,6 +115,11 @@ impl Mesh {
             addr: invite.addr,
             metrics: Arc::new(PeerMetrics::new()),
         };
+
+        {
+            let mut trusted = self.trusted_keys.write().unwrap();
+            trusted.insert(invite.public_key);
+        }
 
         self.peers
             .write()
@@ -150,7 +161,6 @@ impl Mesh {
         let conn = connection.clone();
 
         tokio::spawn(async move {
-            // First stream is always capability exchange
             let mut first_stream = true;
 
             loop {
@@ -170,8 +180,8 @@ impl Mesh {
                                             peer_caps.node_name
                                         );
 
-                                        // Extract public key from peer cert
-                                        let peer_key = conn_clone
+                                        // Reject connections where the peer cert cannot be parsed.
+                                        let peer_key = match conn_clone
                                             .peer_identity()
                                             .and_then(|certs: Box<dyn std::any::Any>| {
                                                 let certs = certs
@@ -180,8 +190,27 @@ impl Mesh {
                                                 certs.first().and_then(|c| {
                                                     NodeCert::extract_public_key(c)
                                                 })
-                                            })
-                                            .unwrap_or([0u8; 32]);
+                                            }) {
+                                            Some(k) => k,
+                                            None => {
+                                                tracing::warn!(
+                                                    "Dropping inbound connection from {}: \
+                                                     could not extract peer public key",
+                                                    remote_addr
+                                                );
+                                                conn_clone.close(
+                                                    0u32.into(),
+                                                    b"no verifiable identity",
+                                                );
+                                                return;
+                                            }
+                                        };
+
+                                        {
+                                            let mut trusted =
+                                                mesh_clone.trusted_keys.write().unwrap();
+                                            trusted.insert(peer_key);
+                                        }
 
                                         let connected_peer = ConnectedPeer {
                                             connection: conn_clone,
@@ -322,6 +351,15 @@ impl Mesh {
 
         if file.peers.is_empty() {
             return;
+        }
+
+        // Pre-populate the trusted-keys set so the server verifier admits these peers
+        // before we attempt outbound reconnections (which also go through the same endpoint).
+        {
+            let mut trusted = self.trusted_keys.write().unwrap();
+            for saved in &file.peers {
+                trusted.insert(saved.public_key);
+            }
         }
 
         tracing::info!("Reconnecting to {} saved peers...", file.peers.len());

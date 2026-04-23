@@ -59,6 +59,9 @@ rustls = { version = "0.23", features = ["ring", "std"] }
 rcgen = "0.13"
 rustls-pemfile = "2"
 
+# X.509 parsing
+x509-parser = "0.16"
+
 # System
 home = "0.5"
 hostname = "0.4"
