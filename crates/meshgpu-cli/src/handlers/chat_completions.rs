@@ -3,6 +3,7 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::Json;
+use meshgpu_core::ollama_client::OllamaError;
 use meshgpu_core::ollama_types::OllamaChatResponse;
 use meshgpu_core::openai_types::*;
 use meshgpu_core::translate::{chat_request_to_ollama, ollama_chat_to_openai};
@@ -42,10 +43,16 @@ pub async fn chat_completions(
         return local_result;
     }
 
-    // If we have a mesh, try routing to a peer
+    // Only fall back to mesh when Ollama returned model-not-found (404).
+    // Do not fall back on 5xx or network errors -- those indicate Ollama is up
+    // but unhealthy, and a different node is unlikely to help.
     if let Some(mesh) = &state.mesh {
-        tracing::info!("Local Ollama failed for '{}', trying mesh peers", req.model);
-        return handle_mesh_chat(mesh, &req, stream).await;
+        if let Err((status, _)) = &local_result {
+            if *status == StatusCode::NOT_FOUND {
+                tracing::info!("Local Ollama failed for '{}', trying mesh peers", req.model);
+                return handle_mesh_chat(mesh, &req, stream).await;
+            }
+        }
     }
 
     // Return the original local error
@@ -59,8 +66,12 @@ async fn handle_non_streaming(
     let ollama_req = chat_request_to_ollama(&req, false);
 
     let resp = state.ollama.chat(&ollama_req).await.map_err(|e| {
+        let status = match &e {
+            OllamaError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
+            _ => StatusCode::BAD_GATEWAY,
+        };
         (
-            StatusCode::BAD_GATEWAY,
+            status,
             Json(ErrorResponse {
                 error: ErrorBody {
                     message: format!("Ollama error: {e}"),
@@ -97,8 +108,12 @@ async fn handle_streaming(
     let ollama_req = chat_request_to_ollama(&req, true);
 
     let resp = state.ollama.chat(&ollama_req).await.map_err(|e| {
+        let status = match &e {
+            OllamaError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
+            _ => StatusCode::BAD_GATEWAY,
+        };
         (
-            StatusCode::BAD_GATEWAY,
+            status,
             Json(ErrorResponse {
                 error: ErrorBody {
                     message: format!("Ollama error: {e}"),
@@ -116,8 +131,6 @@ async fn handle_streaming(
     let byte_stream = resp.bytes_stream();
 
     let stream = async_stream::stream! {
-        let mut buffer = String::new();
-
         // Send initial chunk with role
         let initial_chunk = ChatCompletionChunk {
             id: id.clone(),
@@ -137,23 +150,39 @@ async fn handle_streaming(
 
         tokio::pin!(byte_stream);
 
+        // Raw byte buffer to avoid splitting multi-byte UTF-8 sequences across chunks.
+        let mut buffer: Vec<u8> = Vec::new();
+
         while let Some(chunk_result) = byte_stream.next().await {
             let bytes = match chunk_result {
                 Ok(b) => b,
-                Err(_) => break,
+                Err(e) => {
+                    let err_payload = serde_json::json!({
+                        "error": {"message": format!("Stream error: {e}"), "type": "stream_error"}
+                    });
+                    yield Ok::<_, std::convert::Infallible>(
+                        Event::default().event("error").data(serde_json::to_string(&err_payload).unwrap())
+                    );
+                    break;
+                }
             };
-            buffer.push_str(&String::from_utf8_lossy(&bytes));
+            buffer.extend_from_slice(&bytes);
 
-            // Ollama streams newline-delimited JSON
-            while let Some(newline_pos) = buffer.find('\n') {
-                let line = buffer[..newline_pos].trim().to_string();
-                buffer = buffer[newline_pos + 1..].to_string();
+            // Ollama streams newline-delimited JSON; \n is always a single byte in UTF-8.
+            while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+                let line_bytes = buffer[..pos].to_vec();
+                buffer.drain(..=pos);
 
+                let line = match String::from_utf8(line_bytes) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                let line = line.trim();
                 if line.is_empty() {
                     continue;
                 }
 
-                let ollama_chunk: OllamaChatResponse = match serde_json::from_str(&line) {
+                let ollama_chunk: OllamaChatResponse = match serde_json::from_str(line) {
                     Ok(c) => c,
                     Err(_) => continue,
                 };
@@ -249,7 +278,7 @@ async fn handle_mesh_chat(
         }
     }
 
-    // All peers failed — return last error
+    // All peers failed -- return last error
     Err(last_error.unwrap())
 }
 
@@ -306,21 +335,28 @@ async fn try_mesh_chat_peer(
                 Event::default().data(serde_json::to_string(&initial).unwrap())
             );
 
-            let mut buffer = String::new();
-            let mut buf = [0u8; 8192];
+            // Raw byte buffer to avoid splitting multi-byte UTF-8 sequences.
+            let mut buffer: Vec<u8> = Vec::new();
+            let mut raw_buf = vec![0u8; 8192];
 
             loop {
-                match recv.read(&mut buf).await {
+                match recv.read(&mut raw_buf).await {
                     Ok(Some(n)) => {
-                        buffer.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        buffer.extend_from_slice(&raw_buf[..n]);
 
-                        while let Some(newline_pos) = buffer.find('\n') {
-                            let line = buffer[..newline_pos].trim().to_string();
-                            buffer = buffer[newline_pos + 1..].to_string();
+                        while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+                            let line_bytes = buffer[..pos].to_vec();
+                            buffer.drain(..=pos);
+
+                            let line = match String::from_utf8(line_bytes) {
+                                Ok(s) => s,
+                                Err(_) => continue,
+                            };
+                            let line = line.trim();
                             if line.is_empty() { continue; }
 
                             let ollama_chunk: OllamaChatResponse =
-                                match serde_json::from_str(&line) {
+                                match serde_json::from_str(line) {
                                     Ok(c) => c,
                                     Err(_) => continue,
                                 };
@@ -365,7 +401,15 @@ async fn try_mesh_chat_peer(
                         }
                     }
                     Ok(None) => break,
-                    Err(_) => break,
+                    Err(e) => {
+                        let err_payload = serde_json::json!({
+                            "error": {"message": format!("Stream error: {e}"), "type": "stream_error"}
+                        });
+                        yield Ok::<_, std::convert::Infallible>(
+                            Event::default().event("error").data(serde_json::to_string(&err_payload).unwrap())
+                        );
+                        break;
+                    }
                 }
             }
         };

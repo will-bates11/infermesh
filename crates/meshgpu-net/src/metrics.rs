@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Per-peer routing metrics, updated atomically after each request.
@@ -8,7 +9,7 @@ pub struct PeerMetrics {
     /// Total failed requests (connection error, timeout, etc.).
     pub failures: AtomicU64,
     /// Number of requests currently in-flight to this peer.
-    pub active_requests: AtomicUsize,
+    pub active_requests: Arc<AtomicUsize>,
     /// Rolling average latency in milliseconds (exponential moving average).
     /// Stored as integer milliseconds for atomic access.
     pub avg_latency_ms: AtomicU64,
@@ -21,27 +22,28 @@ impl PeerMetrics {
         Self {
             successes: AtomicU64::new(0),
             failures: AtomicU64::new(0),
-            active_requests: AtomicUsize::new(0),
+            active_requests: Arc::new(AtomicUsize::new(0)),
             avg_latency_ms: AtomicU64::new(0),
             last_success_epoch_ms: AtomicU64::new(0),
         }
     }
 
-    /// Record the start of a request. Returns a guard that should be
-    /// passed to `record_success` or `record_failure`.
+    /// Record the start of a request. Returns a guard that decrements
+    /// active_requests on drop, even if the future is cancelled.
     pub fn start_request(&self) -> RequestGuard {
         self.active_requests.fetch_add(1, Ordering::Relaxed);
         RequestGuard {
             start: Instant::now(),
+            counter: Arc::clone(&self.active_requests),
         }
     }
 
     /// Record a successful request completion.
     pub fn record_success(&self, guard: RequestGuard) {
-        self.active_requests.fetch_sub(1, Ordering::Relaxed);
-        self.successes.fetch_add(1, Ordering::Relaxed);
-
         let latency_ms = guard.start.elapsed().as_millis() as u64;
+        // Dropping guard decrements active_requests.
+        drop(guard);
+        self.successes.fetch_add(1, Ordering::Relaxed);
         self.update_avg_latency(latency_ms);
 
         let now_ms = std::time::SystemTime::now()
@@ -52,20 +54,32 @@ impl PeerMetrics {
     }
 
     /// Record a failed request.
-    pub fn record_failure(&self, _guard: RequestGuard) {
-        self.active_requests.fetch_sub(1, Ordering::Relaxed);
+    pub fn record_failure(&self, guard: RequestGuard) {
+        // Dropping guard decrements active_requests.
+        drop(guard);
         self.failures.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Exponential moving average: new_avg = 0.7 * old_avg + 0.3 * sample
+    /// Uses a CAS loop to avoid lost-update races.
     fn update_avg_latency(&self, sample_ms: u64) {
-        let old = self.avg_latency_ms.load(Ordering::Relaxed);
-        let new = if old == 0 {
-            sample_ms
-        } else {
-            (old * 7 + sample_ms * 3) / 10
-        };
-        self.avg_latency_ms.store(new, Ordering::Relaxed);
+        let mut old = self.avg_latency_ms.load(Ordering::Relaxed);
+        loop {
+            let new = if old == 0 {
+                sample_ms
+            } else {
+                (old * 7 + sample_ms * 3) / 10
+            };
+            match self.avg_latency_ms.compare_exchange_weak(
+                old,
+                new,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => old = actual,
+            }
+        }
     }
 
     /// Compute a routing score (lower = better).
@@ -112,8 +126,16 @@ impl Default for PeerMetrics {
 }
 
 /// Tracks the start time of an in-flight request.
+/// Decrements active_requests on drop so cancellation never leaks the counter.
 pub struct RequestGuard {
     pub start: Instant,
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Serializable snapshot of peer metrics for status endpoint.
