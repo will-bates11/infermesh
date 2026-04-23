@@ -35,11 +35,28 @@ impl NodeIdentity {
     }
 
     /// Save identity to a file (raw 32-byte secret key).
+    /// On Unix the file is created with mode 0o600 (owner read/write only).
     pub fn save(&self, path: &Path) -> Result<(), IdentityError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)?;
+            file.write_all(&self.signing_key.to_bytes())?;
+        }
+
+        #[cfg(not(unix))]
         std::fs::write(path, self.signing_key.to_bytes())?;
+
         Ok(())
     }
 
