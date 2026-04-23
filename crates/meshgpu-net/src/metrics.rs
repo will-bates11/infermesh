@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// Per-peer routing metrics, updated atomically after each request.
@@ -145,4 +145,102 @@ pub struct MetricsSnapshot {
     pub failures: u64,
     pub active_requests: usize,
     pub avg_latency_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ema_first_sample() {
+        let m = PeerMetrics::new();
+        m.update_avg_latency(100);
+        assert_eq!(m.avg_latency_ms.load(Ordering::Relaxed), 100);
+    }
+
+    #[test]
+    fn ema_second_sample_formula() {
+        let m = PeerMetrics::new();
+        m.update_avg_latency(100);
+        m.update_avg_latency(200);
+        // (100*7 + 200*3) / 10 = 130
+        assert_eq!(m.avg_latency_ms.load(Ordering::Relaxed), 130);
+    }
+
+    #[test]
+    fn ema_same_value_stays_same() {
+        let m = PeerMetrics::new();
+        m.update_avg_latency(50);
+        m.update_avg_latency(50);
+        assert_eq!(m.avg_latency_ms.load(Ordering::Relaxed), 50);
+    }
+
+    #[test]
+    fn score_zero_on_new_peer() {
+        let m = PeerMetrics::new();
+        assert_eq!(m.score(), 0);
+    }
+
+    #[test]
+    fn score_latency_only() {
+        let m = PeerMetrics::new();
+        m.update_avg_latency(50);
+        assert_eq!(m.score(), 50);
+    }
+
+    #[test]
+    fn score_active_requests_penalty() {
+        let m = PeerMetrics::new();
+        m.update_avg_latency(50);
+        m.active_requests.fetch_add(2, Ordering::Relaxed);
+        // 50 + 2*200 = 450
+        assert_eq!(m.score(), 450);
+        m.active_requests.fetch_sub(2, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn score_fifty_percent_failure_penalty() {
+        let m = PeerMetrics::new();
+        m.update_avg_latency(50);
+        m.successes.store(1, Ordering::Relaxed);
+        m.failures.store(1, Ordering::Relaxed);
+        // 50 + 0 + (1*1000/2) = 50 + 500 = 550
+        assert_eq!(m.score(), 550);
+    }
+
+    #[test]
+    fn score_zero_total_no_penalty() {
+        let m = PeerMetrics::new();
+        // No requests yet, failure_penalty = 0
+        assert_eq!(m.score(), 0);
+    }
+
+    #[test]
+    fn start_request_increments_active() {
+        let m = PeerMetrics::new();
+        let guard = m.start_request();
+        assert_eq!(m.active_requests.load(Ordering::Relaxed), 1);
+        drop(guard);
+        assert_eq!(m.active_requests.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn record_success_updates_counters() {
+        let m = PeerMetrics::new();
+        let guard = m.start_request();
+        m.record_success(guard);
+        assert_eq!(m.successes.load(Ordering::Relaxed), 1);
+        assert_eq!(m.failures.load(Ordering::Relaxed), 0);
+        assert_eq!(m.active_requests.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn record_failure_updates_counters() {
+        let m = PeerMetrics::new();
+        let guard = m.start_request();
+        m.record_failure(guard);
+        assert_eq!(m.failures.load(Ordering::Relaxed), 1);
+        assert_eq!(m.successes.load(Ordering::Relaxed), 0);
+        assert_eq!(m.active_requests.load(Ordering::Relaxed), 0);
+    }
 }

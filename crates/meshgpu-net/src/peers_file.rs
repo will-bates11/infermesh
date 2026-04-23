@@ -64,3 +64,88 @@ impl PeersFile {
         data_dir.join("peers.json")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use tempfile::TempDir;
+
+    fn peer(key_byte: u8, port: u16) -> SavedPeer {
+        SavedPeer {
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            public_key: [key_byte; 32],
+            node_name: format!("node-{key_byte}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn load_missing_returns_empty() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("peers.json");
+        let pf = PeersFile::load(&path).await.unwrap();
+        assert!(pf.peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn save_and_load_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("peers.json");
+        let mut pf = PeersFile::default();
+        pf.add_peer(peer(1, 9001));
+        pf.save(&path).await.unwrap();
+        let loaded = PeersFile::load(&path).await.unwrap();
+        assert_eq!(loaded.peers.len(), 1);
+        assert_eq!(loaded.peers[0].public_key, [1u8; 32]);
+    }
+
+    #[tokio::test]
+    async fn save_creates_parent_directories() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("nested").join("peers.json");
+        let pf = PeersFile::default();
+        pf.save(&path).await.unwrap();
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn add_peer_deduplicates_by_public_key() {
+        let mut pf = PeersFile::default();
+        pf.add_peer(peer(1, 9001));
+        pf.add_peer(peer(1, 9002));
+        assert_eq!(pf.peers.len(), 1);
+        assert_eq!(pf.peers[0].addr.port(), 9002);
+    }
+
+    #[test]
+    fn add_peer_distinct_keys_both_kept() {
+        let mut pf = PeersFile::default();
+        pf.add_peer(peer(1, 9001));
+        pf.add_peer(peer(2, 9002));
+        assert_eq!(pf.peers.len(), 2);
+    }
+
+    #[test]
+    fn remove_peer_by_key() {
+        let mut pf = PeersFile::default();
+        pf.add_peer(peer(1, 9001));
+        pf.add_peer(peer(2, 9002));
+        pf.remove_peer(&[1u8; 32]);
+        assert_eq!(pf.peers.len(), 1);
+        assert_eq!(pf.peers[0].public_key, [2u8; 32]);
+    }
+
+    #[test]
+    fn remove_peer_nonexistent_key_is_noop() {
+        let mut pf = PeersFile::default();
+        pf.add_peer(peer(1, 9001));
+        pf.remove_peer(&[99u8; 32]);
+        assert_eq!(pf.peers.len(), 1);
+    }
+
+    #[test]
+    fn default_path_ends_with_peers_json() {
+        let path = PeersFile::default_path(std::path::Path::new("/home/user/.meshgpu"));
+        assert!(path.ends_with("peers.json"));
+    }
+}

@@ -1,8 +1,8 @@
+use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
-use axum::Json;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use meshgpu_core::ollama_client::OllamaError;
 use meshgpu_core::ollama_types::OllamaGenerateResponse;
 use meshgpu_core::openai_types::*;
@@ -45,13 +45,11 @@ pub async fn completions(
     // Only fall back to mesh when Ollama returned model-not-found (404).
     // Do not fall back on 5xx or network errors -- those indicate Ollama is up
     // but unhealthy, and a different node is unlikely to help.
-    if let Some(mesh) = &state.mesh {
-        if let Err((status, _)) = &local_result {
-            if *status == StatusCode::NOT_FOUND {
-                tracing::info!("Local Ollama failed for '{}', trying mesh peers", req.model);
-                return handle_mesh_completion(mesh, &req, stream).await;
-            }
-        }
+    if let (Some(mesh), Err((status, _))) = (&state.mesh, &local_result)
+        && *status == StatusCode::NOT_FOUND
+    {
+        tracing::info!("Local Ollama failed for '{}', trying mesh peers", req.model);
+        return handle_mesh_completion(mesh, &req, stream).await;
     }
 
     local_result
@@ -181,7 +179,7 @@ async fn handle_streaming(
                         }],
                     };
                     yield Ok::<_, std::convert::Infallible>(Event::default().data(serde_json::to_string(&final_chunk).unwrap()));
-                    yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]".to_string()));
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]"));
                 } else {
                     let chunk = CompletionChunk {
                         id: id.clone(),
@@ -200,7 +198,9 @@ async fn handle_streaming(
         }
     };
 
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response())
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
 }
 
 /// Try to forward a completion request to mesh peers with fallback.
@@ -333,7 +333,7 @@ async fn try_mesh_completion_peer(
                                     Event::default().data(serde_json::to_string(&final_chunk).unwrap())
                                 );
                                 yield Ok::<_, std::convert::Infallible>(
-                                    Event::default().data("[DONE]".to_string())
+                                    Event::default().data("[DONE]")
                                 );
                             } else {
                                 let chunk = CompletionChunk {
@@ -366,7 +366,9 @@ async fn try_mesh_completion_peer(
                 }
             }
         };
-        Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response())
+        Ok(Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response())
     } else {
         let data = recv.read_to_end(10 * 1024 * 1024).await.map_err(|e| {
             (
@@ -381,19 +383,18 @@ async fn try_mesh_completion_peer(
             )
         })?;
 
-        let ollama_resp: OllamaGenerateResponse =
-            serde_json::from_slice(&data).map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(ErrorResponse {
-                        error: ErrorBody {
-                            message: format!("Invalid peer response: {e}"),
-                            r#type: "mesh_error".to_string(),
-                            code: None,
-                        },
-                    }),
-                )
-            })?;
+        let ollama_resp: OllamaGenerateResponse = serde_json::from_slice(&data).map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(ErrorResponse {
+                    error: ErrorBody {
+                        message: format!("Invalid peer response: {e}"),
+                        r#type: "mesh_error".to_string(),
+                        code: None,
+                    },
+                }),
+            )
+        })?;
 
         let response = ollama_generate_to_openai(&ollama_resp, &id, created);
         Ok(Json(response).into_response())
