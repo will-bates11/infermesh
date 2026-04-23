@@ -7,11 +7,11 @@ use meshgpu_core::openai_types::{
     EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, ErrorBody, ErrorResponse,
 };
 
-use crate::proxy::AppState;
+use crate::proxy::{AppState, OaiJson};
 
 pub async fn embeddings(
     State(state): State<AppState>,
-    Json(req): Json<EmbeddingRequest>,
+    OaiJson(req): OaiJson<EmbeddingRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let ollama_req = OllamaEmbedRequest {
         model: req.model.clone(),

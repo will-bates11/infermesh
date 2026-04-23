@@ -62,12 +62,8 @@ pub async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
         (false, 0, Vec::new(), Vec::new())
     };
 
-    let node_name = hostname::get()
-        .map(|h| h.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
-
     Json(StatusResponse {
-        node_name,
+        node_name: state.node_name,
         mesh_active,
         peer_count,
         peers,

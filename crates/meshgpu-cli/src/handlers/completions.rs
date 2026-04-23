@@ -12,7 +12,7 @@ use meshgpu_net::relay::RelayHeader;
 use std::sync::Arc;
 use tokio_stream::StreamExt;
 
-use crate::proxy::AppState;
+use crate::proxy::{AppState, OaiJson};
 
 fn generate_id() -> String {
     format!("cmpl-{}", uuid::Uuid::new_v4().simple())
@@ -27,7 +27,7 @@ fn now_unix() -> i64 {
 
 pub async fn completions(
     State(state): State<AppState>,
-    Json(req): Json<CompletionRequest>,
+    OaiJson(req): OaiJson<CompletionRequest>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
     let stream = req.stream.unwrap_or(false);
 

@@ -2,29 +2,30 @@
 
 **Peer-to-peer mesh network for sharing GPU resources across machines for local LLM inference.**
 
-MeshGPU lets you pool the GPU/compute of multiple machines into a single OpenAI-compatible API. Any application that works with the OpenAI API can point at MeshGPU and transparently access models running on any machine in the mesh — no central server, no cloud, no API keys to external services.
+MeshGPU lets you pool the GPU/compute of multiple machines into a single OpenAI-compatible API. Any application that works with the OpenAI API can point at MeshGPU and transparently access models running on any machine in the mesh - no central server, no cloud, no API keys to external services.
 
 ```
-┌─────────────────────┐         QUIC/mTLS          ┌─────────────────────┐
-│  Machine A          │◄──────────────────────────► │  Machine B          │
-│  meshgpu :8080      │   Ed25519 peer identity     │  meshgpu :8081      │
-│  Ollama → llama3.2  │   encrypted + pinned        │  Ollama → mistral   │
-└─────────────────────┘                             └─────────────────────┘
-        ▲                                                    ▲
-        │  OpenAI-compatible API                             │
-   Your app, IDE plugin,                                Your app
++-----------------------+         QUIC/mTLS          +-----------------------+
+|  Machine A            |<-------------------------->|  Machine B            |
+|  meshgpu :8080        |   Ed25519 peer identity    |  meshgpu :8081        |
+|  Ollama -> llama3.2   |   encrypted + pinned       |  Ollama -> mistral    |
++-----------------------+                            +-----------------------+
+        ^                                                     ^
+        |  OpenAI-compatible API                              |
+   Your app, IDE plugin,                                 Your app
    Open WebUI, Continue, etc.
 ```
 
 ## Features
 
-- **OpenAI-compatible API** — Drop-in replacement. Works with any client that speaks `/v1/chat/completions`, `/v1/completions`, or `/v1/models`.
-- **Peer-to-peer mesh** — No central server. Nodes discover each other via invite codes and communicate directly over QUIC.
-- **End-to-end encrypted** — Mutual TLS with Ed25519 identity keys. Each connection is cryptographically pinned to the peer's public key.
-- **Smart routing** — Requests are scored and routed to the best peer by latency, current load, and failure rate. Failed requests automatically retry on alternative peers.
-- **True streaming** — Token-by-token SSE streaming works through mesh relay, not buffered.
-- **Persistent mesh** — Peers are saved to disk and automatically reconnected on restart.
-- **Local-first** — Always tries local Ollama first. Only routes to the mesh when the model isn't available locally.
+- **OpenAI-compatible API** - Drop-in replacement. Works with any client that speaks `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, or `/v1/models`.
+- **Peer-to-peer mesh** - No central server. Nodes discover each other via invite codes and communicate directly over QUIC.
+- **End-to-end encrypted** - Mutual TLS with Ed25519 identity keys. Each connection is cryptographically pinned to the peer's public key.
+- **Smart routing** - Requests are scored and routed to the best peer by latency, current load, and failure rate. Failed requests automatically retry on alternative peers.
+- **True streaming** - Token-by-token SSE streaming works through mesh relay, not buffered.
+- **Persistent mesh** - Peers are saved to disk and automatically reconnected on restart.
+- **Local-first** - Always tries local Ollama first. Only routes to the mesh when the model is not available locally.
+- **Prometheus metrics** - Request counters, latency histograms, and peer count at `/metrics`.
 
 ## Quick Start
 
@@ -61,16 +62,16 @@ curl http://localhost:8080/v1/chat/completions \
 
 ```bash
 # === Machine A ===
-meshgpu init
+meshgpu init --name "machine-a"
 meshgpu start --port 8080 --mesh-port 9990
 
-# Create an invite code
-meshgpu invite create
-# Output: mesh-Kne5ccS5LdR5FT...
+# Create an invite code (valid for 24 hours by default)
+meshgpu invite create --addr <machine-a-ip>:9990
+# Output: mesh2-Kne5ccS5LdR5FT...
 
 # === Machine B ===
-meshgpu init
-meshgpu start --port 8081 --mesh-port 9991 --connect "mesh-Kne5ccS5LdR5FT..."
+meshgpu init --name "machine-b"
+meshgpu start --port 8081 --mesh-port 9991 --connect "mesh2-Kne5ccS5LdR5FT..."
 
 # Now Machine B can access Machine A's models (and vice versa)
 curl http://localhost:8081/v1/models
@@ -85,12 +86,12 @@ meshgpu status --port 8080
 
 ```json
 {
-  "node_name": "my-machine",
+  "node_name": "machine-a",
   "mesh_active": true,
   "peer_count": 1,
   "peers": [
     {
-      "node_name": "friend-machine",
+      "node_name": "machine-b",
       "addr": "192.168.1.50:9990",
       "model_count": 3,
       "routing_score": 142,
@@ -104,21 +105,28 @@ meshgpu status --port 8080
   ],
   "local_models": ["llama3.2:latest"],
   "mesh_models": [
-    { "model": "mistral:latest", "peer": "friend-machine" },
-    { "model": "codellama:latest", "peer": "friend-machine" }
+    { "model": "mistral:latest", "peer": "machine-b" },
+    { "model": "codellama:latest", "peer": "machine-b" }
   ]
 }
 ```
 
 ## CLI Reference
 
-### `meshgpu init`
-
-Generate a node identity (Ed25519 keypair). Run once before starting.
+Global flags available on all subcommands:
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--data-dir` | `~/.meshgpu` | Directory for identity and peer data |
+| `--debug` | off | Enable debug-level log output |
+
+### `meshgpu init`
+
+Generate a node identity (Ed25519 keypair). Run once before starting.
+
+| Flag | Description |
+|------|-------------|
+| `--name <NAME>` | Display name shown to peers (saved to `node_name.txt`) |
 
 ### `meshgpu start`
 
@@ -131,7 +139,6 @@ Start the full daemon: HTTP proxy + mesh listener.
 | `--mesh-port` | `9990` | QUIC mesh listener port |
 | `--ollama-url` | `http://localhost:11434` | Ollama server URL |
 | `--connect` | *(none)* | Invite code to connect to on startup |
-| `--data-dir` | `~/.meshgpu` | Data directory |
 
 ### `meshgpu proxy`
 
@@ -150,6 +157,7 @@ Generate an invite code for other nodes to connect.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--addr` | `127.0.0.1:9990` | Advertised address in invite |
+| `--expires-hours` | `24` | Hours until the invite expires |
 
 For LAN use, set `--addr` to your machine's LAN IP:
 
@@ -174,6 +182,33 @@ Query a running daemon's mesh state.
 | `--port` | `8080` | Port of the running daemon |
 | `--host` | `127.0.0.1` | Host of the running daemon |
 
+### `meshgpu peers list`
+
+List saved peers from `peers.json`.
+
+### `meshgpu peers remove <FINGERPRINT>`
+
+Remove a saved peer by fingerprint.
+
+### `meshgpu completions <SHELL>`
+
+Print shell completions to stdout. Supported shells: `bash`, `zsh`, `fish`, `powershell`, `elvish`.
+
+```bash
+# Bash
+meshgpu completions bash > /etc/bash_completion.d/meshgpu
+
+# Zsh
+meshgpu completions zsh > "${fpath[1]}/_meshgpu"
+
+# Fish
+meshgpu completions fish > ~/.config/fish/completions/meshgpu.fish
+```
+
+### `meshgpu --version`
+
+Print the version and exit.
+
 ## API Reference
 
 MeshGPU exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for the full reference.
@@ -183,9 +218,11 @@ MeshGPU exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for the
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/health` | Health check (returns `"ok"`) |
+| `GET` | `/metrics` | Prometheus metrics |
 | `GET` | `/v1/models` | List available models (local + mesh) |
-| `POST` | `/v1/chat/completions` | Chat completion (streaming & non-streaming) |
-| `POST` | `/v1/completions` | Text completion (streaming & non-streaming) |
+| `POST` | `/v1/chat/completions` | Chat completion (streaming and non-streaming) |
+| `POST` | `/v1/completions` | Text completion (streaming and non-streaming) |
+| `POST` | `/v1/embeddings` | Generate embeddings (local only) |
 | `GET` | `/v1/status` | Mesh status, peer list, routing metrics |
 
 ### Client compatibility
@@ -195,7 +232,7 @@ Any OpenAI-compatible client works. Examples:
 ```python
 # Python (openai library)
 from openai import OpenAI
-client = OpenAI(base_url="http://localhost:8080/v1", api_key="unused")
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="not-needed")
 response = client.chat.completions.create(
     model="llama3.2:latest",
     messages=[{"role": "user", "content": "Hello!"}]
@@ -230,26 +267,31 @@ crates/
 
 ### How routing works
 
-1. Client sends a request to the local MeshGPU proxy
-2. Proxy tries the local Ollama instance first
-3. If local fails (model not found), it queries the mesh for peers that have the model
-4. Peers are ranked by routing score: `latency + (active_load * 200) + (failure_penalty)`
-5. Request is sent to the best peer via encrypted QUIC relay
-6. If that peer fails, the next-best peer is tried automatically
-7. Response streams back to the client in real-time
+1. Client sends a request to the local MeshGPU proxy.
+2. Proxy tries the local Ollama instance first.
+3. If local fails (model not found), it queries the mesh for peers that have the model.
+4. Peers are ranked by routing score: `latency + (active_load * 200) + (failure_penalty)`.
+5. Request is sent to the best peer via encrypted QUIC relay.
+6. If that peer fails, the next-best peer is tried automatically.
+7. Response streams back to the client in real-time.
 
 ## Configuration
 
-MeshGPU can be configured via CLI flags (recommended) or a TOML config file:
+MeshGPU can be configured via CLI flags (recommended) or a TOML config file at `~/.meshgpu/meshgpu.toml`. See `meshgpu.toml.example` for all options.
 
 ```toml
-# meshgpu.toml
 [proxy]
 host = "127.0.0.1"
 port = 8080
 
 [ollama]
 url = "http://localhost:11434"
+
+[auth]
+# api_key = "your-secret-key"  # Uncomment to require Bearer token auth
+
+[mesh]
+port = 9990
 ```
 
 ### Data directory
@@ -258,19 +300,22 @@ All persistent state is stored in `~/.meshgpu/` (configurable with `--data-dir`)
 
 ```
 ~/.meshgpu/
-  identity.key    # 32-byte Ed25519 secret key
-  peers.json      # Saved peer connections for auto-reconnect
+  identity.key     # 32-byte Ed25519 secret key (mode 0o600 on Unix)
+  node_name.txt    # Display name (written by meshgpu init --name)
+  peers.json       # Saved peer connections for auto-reconnect
+  meshgpu.toml     # Optional config file
 ```
 
 ## Security
 
-- **Ed25519 identity** — Each node has a unique cryptographic identity generated at init time.
-- **Mutual TLS** — Both sides of every QUIC connection present certificates. The server verifies the client and vice versa.
-- **Public key pinning** — Invite codes contain the peer's public key. Connections are rejected if the certificate doesn't match.
-- **No central authority** — No certificate authority, no token server, no cloud dependency.
-- **Transport encryption** — All mesh traffic is encrypted via QUIC (TLS 1.3).
+- **Ed25519 identity** - Each node has a unique cryptographic identity generated at init time.
+- **Mutual TLS** - Both sides of every QUIC connection present certificates. The server verifies the client and vice versa.
+- **Public key pinning** - Invite codes contain the peer's public key. Connections are rejected if the certificate does not match.
+- **No central authority** - No certificate authority, no token server, no cloud dependency.
+- **Transport encryption** - All mesh traffic is encrypted via QUIC (TLS 1.3).
+- **Optional API auth** - Protect the HTTP API with a Bearer token via `[auth] api_key` in config.
 
-> **Note:** MeshGPU is currently designed for trusted networks (home, office, friends). There is no request-level authentication or rate limiting yet — any machine that can reach the HTTP port can make requests.
+See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the full security model including what is and is not in scope.
 
 ## Building from Source
 
@@ -301,6 +346,10 @@ If you get linker errors related to `ring` on Windows:
 export PATH="/path/to/mingw64/bin:$PATH"
 cargo build --release
 ```
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for build setup, code style, and the pull request process.
 
 ## License
 

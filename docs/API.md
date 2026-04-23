@@ -2,13 +2,44 @@
 
 MeshGPU exposes an OpenAI-compatible REST API. Any client library or tool that works with the OpenAI API can be used with MeshGPU by changing the base URL.
 
-**Base URL:** `http://localhost:8080/v1` (default)
+**Base URL:** `http://localhost:8080` (default)
+
+---
+
+## Authentication
+
+By default no authentication is required. To require a Bearer token, set `api_key` in your `meshgpu.toml`:
+
+```toml
+[auth]
+api_key = "your-secret-key"
+```
+
+When configured, all `/v1/*` routes require an `Authorization` header:
+
+```
+Authorization: Bearer your-secret-key
+```
+
+Requests without a valid token receive `401 Unauthorized`:
+
+```json
+{
+  "error": {
+    "message": "Invalid or missing API key",
+    "type": "authentication_error",
+    "code": "invalid_api_key"
+  }
+}
+```
+
+The `/health` and `/metrics` endpoints are always unauthenticated.
 
 ---
 
 ## GET /health
 
-Health check endpoint.
+Health check endpoint. Returns `200 OK` with body `ok` when the server is running. No authentication required.
 
 **Response:** `200 OK`
 ```
@@ -17,9 +48,33 @@ ok
 
 ---
 
+## GET /metrics
+
+Prometheus metrics endpoint. Exposes HTTP request counters, latency histograms, and connected peer counts. No authentication required.
+
+**Response:** `200 OK` with `Content-Type: text/plain; version=0.0.4; charset=utf-8`
+
+```
+# HELP meshgpu_http_requests_total Total HTTP requests by path and status code
+# TYPE meshgpu_http_requests_total counter
+meshgpu_http_requests_total{path="/v1/chat/completions",status="200"} 42
+meshgpu_http_requests_total{path="/v1/models",status="200"} 7
+
+# HELP meshgpu_http_request_duration_seconds HTTP request duration in seconds
+# TYPE meshgpu_http_request_duration_seconds histogram
+meshgpu_http_request_duration_seconds_bucket{path="/v1/chat/completions",le="0.5"} 38
+...
+
+# HELP meshgpu_peers_connected Number of currently connected peers
+# TYPE meshgpu_peers_connected gauge
+meshgpu_peers_connected 2
+```
+
+---
+
 ## GET /v1/models
 
-List all available models — both local (from Ollama) and remote (from mesh peers).
+List all available models - both local (from Ollama) and remote (from mesh peers). Requires authentication if an API key is configured.
 
 **Response:** `200 OK`
 ```json
@@ -43,14 +98,16 @@ List all available models — both local (from Ollama) and remote (from mesh pee
 ```
 
 **Fields:**
-- `owned_by: "ollama"` — Model is available on the local Ollama instance.
-- `owned_by: "mesh:<node_name>"` — Model is available on a mesh peer.
+- `owned_by: "ollama"` - Model is available on the local Ollama instance.
+- `owned_by: "mesh:<node_name>"` - Model is available on a mesh peer.
+
+**Error:** `503 Service Unavailable` if Ollama is unreachable and no mesh models are available.
 
 ---
 
 ## POST /v1/chat/completions
 
-Create a chat completion. Supports both streaming and non-streaming modes.
+Create a chat completion. Supports both streaming and non-streaming modes. Requests route to the local Ollama instance first; if the model is not found locally, the request falls back to mesh peers.
 
 ### Request
 
@@ -73,11 +130,11 @@ Create a chat completion. Supports both streaming and non-streaming modes.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `model` | string | Yes | — | Model name (e.g., `llama3.2:latest`) |
-| `messages` | array | Yes | — | Conversation messages |
-| `messages[].role` | string | Yes | — | `"system"`, `"user"`, or `"assistant"` |
-| `messages[].content` | string | Yes | — | Message content |
-| `temperature` | float | No | *(model default)* | Sampling temperature (0.0–2.0) |
+| `model` | string | Yes | - | Model name (e.g., `llama3.2:latest`) |
+| `messages` | array | Yes | - | Conversation messages |
+| `messages[].role` | string | Yes | - | `"system"`, `"user"`, or `"assistant"` |
+| `messages[].content` | string | Yes | - | Message content |
+| `temperature` | float | No | *(model default)* | Sampling temperature (0.0-2.0) |
 | `top_p` | float | No | *(model default)* | Nucleus sampling threshold |
 | `max_tokens` | int | No | *(model default)* | Maximum tokens to generate |
 | `stream` | bool | No | `false` | Enable SSE streaming |
@@ -86,6 +143,8 @@ Create a chat completion. Supports both streaming and non-streaming modes.
 | `frequency_penalty` | float | No | `0.0` | Penalize frequently used tokens |
 | `n` | int | No | `1` | Number of completions (only `1` supported) |
 | `user` | string | No | *(none)* | End-user identifier (passed through) |
+| `tools` | array | No | *(none)* | Tool/function definitions |
+| `tool_choice` | string or object | No | *(none)* | Tool choice mode |
 
 ### Non-streaming response
 
@@ -120,9 +179,7 @@ When `stream: true`, the response is sent as Server-Sent Events (SSE):
 ```
 data: {"id":"chatcmpl-abc123","object":"chat.completion.chunk","created":1700000000,"model":"llama3.2:latest","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
 
-data: {"id":"chatcmpl-abc123","object":"chat.completion.chunk","created":1700000000,"model":"llama3.2:latest","choices":[{"index":0,"delta":{"content":"2"},"finish_reason":null}]}
-
-data: {"id":"chatcmpl-abc123","object":"chat.completion.chunk","created":1700000000,"model":"llama3.2:latest","choices":[{"index":0,"delta":{"content":" +"},"finish_reason":null}]}
+data: {"id":"chatcmpl-abc123","object":"chat.completion.chunk","created":1700000000,"model":"llama3.2:latest","choices":[{"index":0,"delta":{"content":"2 + 2 = 4."},"finish_reason":null}]}
 
 data: {"id":"chatcmpl-abc123","object":"chat.completion.chunk","created":1700000000,"model":"llama3.2:latest","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
 
@@ -151,8 +208,8 @@ Create a text completion (legacy endpoint). Supports streaming and non-streaming
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `model` | string | Yes | — | Model name |
-| `prompt` | string | Yes | — | Text prompt |
+| `model` | string | Yes | - | Model name |
+| `prompt` | string | Yes | - | Text prompt |
 | `temperature` | float | No | *(model default)* | Sampling temperature |
 | `top_p` | float | No | *(model default)* | Nucleus sampling threshold |
 | `max_tokens` | int | No | *(model default)* | Maximum tokens to generate |
@@ -198,9 +255,58 @@ data: [DONE]
 
 ---
 
+## POST /v1/embeddings
+
+Generate embeddings for one or more inputs. Embeddings are served locally only (no mesh fallback). The embedding model must be available on the local Ollama instance.
+
+### Request
+
+```json
+{
+  "model": "nomic-embed-text:latest",
+  "input": "The quick brown fox"
+}
+```
+
+`input` may be a single string or an array of strings:
+
+```json
+{
+  "model": "nomic-embed-text:latest",
+  "input": ["sentence one", "sentence two"]
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `model` | string | Yes | Embedding model name |
+| `input` | string or array | Yes | Text(s) to embed |
+
+### Response
+
+```json
+{
+  "object": "list",
+  "model": "nomic-embed-text:latest",
+  "data": [
+    {
+      "object": "embedding",
+      "index": 0,
+      "embedding": [0.0023, -0.0047, 0.0156, ...]
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 6,
+    "total_tokens": 6
+  }
+}
+```
+
+---
+
 ## GET /v1/status
 
-MeshGPU-specific endpoint that returns the current mesh state, peer list, and routing metrics.
+MeshGPU-specific endpoint that returns the current mesh state, peer list, and routing metrics. Requires authentication if an API key is configured.
 
 ### Response
 
@@ -247,7 +353,7 @@ MeshGPU-specific endpoint that returns the current mesh state, peer list, and ro
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `node_name` | string | This node's hostname |
+| `node_name` | string | This node's configured name (from `--name` or hostname) |
 | `mesh_active` | bool | Whether mesh networking is enabled |
 | `peer_count` | int | Number of connected peers |
 | `peers` | array | Per-peer details |
@@ -277,10 +383,12 @@ All error responses follow the OpenAI error format:
 
 | HTTP Status | Type | When |
 |-------------|------|------|
-| `400` | `invalid_request` | Malformed request body |
+| `400` | `invalid_request_error` | Malformed or missing request body |
+| `401` | `authentication_error` | Missing or invalid API key |
 | `404` | `model_not_found` | Model not available locally or on any mesh peer |
 | `502` | `upstream_error` | Local Ollama returned an error |
 | `502` | `mesh_error` | Mesh relay failed (all peers tried) |
+| `503` | `service_unavailable` | Ollama unreachable and no mesh models available |
 | `500` | `internal_error` | Failed to parse upstream response |
 
 ---
@@ -289,12 +397,14 @@ All error responses follow the OpenAI error format:
 
 When a request arrives:
 
-1. **Local first** — The request is sent to the local Ollama instance.
-2. **Mesh fallback** — If local fails (model not found, Ollama down), the mesh is queried for peers that have the requested model.
-3. **Scored ranking** — Peers are ranked by routing score (lower is better):
+1. **Local first** - The request is sent to the local Ollama instance.
+2. **Mesh fallback** - If local fails (model not found, Ollama down), the mesh is queried for peers that have the requested model.
+3. **Scored ranking** - Peers are ranked by routing score (lower is better):
    ```
    score = avg_latency_ms + (active_requests * 200) + failure_penalty
    failure_penalty = (failures / total_requests) * 1000
    ```
-4. **Retry on failure** — If the best peer fails, the next-best is tried automatically.
-5. **Transparent** — The client sees a standard OpenAI response regardless of which node served it.
+4. **Retry on failure** - If the best peer fails, the next-best is tried automatically.
+5. **Transparent** - The client sees a standard OpenAI response regardless of which node served it.
+
+Embeddings are always served locally and do not fall back to mesh peers.
