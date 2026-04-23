@@ -161,18 +161,49 @@ impl Mesh {
         let conn = connection.clone();
 
         tokio::spawn(async move {
-            let mut first_stream = true;
-
             loop {
                 match conn.accept_bi().await {
-                    Ok((send, recv)) => {
-                        if first_stream {
-                            first_stream = false;
-                            let mesh_clone = mesh.clone();
-                            let conn_clone = conn.clone();
-                            tokio::spawn(async move {
-                                let our_caps = mesh_clone.our_capabilities.read().await.clone();
-                                match peer::handle_capability_exchange(send, recv, &our_caps).await
+                    Ok((send, mut recv)) => {
+                        let mesh_clone = mesh.clone();
+                        let conn_clone = conn.clone();
+                        let ollama_url = mesh.ollama_url.clone();
+
+                        tokio::spawn(async move {
+                            // Read all stream data upfront to detect the stream type.
+                            // Relay requests can be up to 32 MB; capability messages are tiny.
+                            let data = match recv.read_to_end(32 * 1024 * 1024).await {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    tracing::error!("Failed to read incoming stream: {e}");
+                                    return;
+                                }
+                            };
+
+                            // If the first line deserializes as RelayHeader (has "method" +
+                            // "stream"), this is a relay request. Otherwise it is a capability
+                            // exchange message.
+                            let is_relay = data
+                                .iter()
+                                .position(|&b| b == b'\n')
+                                .and_then(|pos| {
+                                    serde_json::from_slice::<relay::RelayHeader>(&data[..pos]).ok()
+                                })
+                                .is_some();
+
+                            if is_relay {
+                                if let Err(e) =
+                                    relay::handle_relay_request_data(send, &data, &ollama_url)
+                                        .await
+                                {
+                                    tracing::error!("Error handling relay: {e}");
+                                }
+                            } else {
+                                let our_caps =
+                                    mesh_clone.our_capabilities.read().await.clone();
+                                match peer::handle_capability_exchange_data(
+                                    send, &data, &our_caps,
+                                )
+                                .await
                                 {
                                     Ok(peer_caps) => {
                                         tracing::info!(
@@ -230,18 +261,8 @@ impl Mesh {
                                         tracing::error!("Capability exchange failed: {e}");
                                     }
                                 }
-                            });
-                        } else {
-                            // Subsequent streams are relay requests
-                            let ollama_url = mesh.ollama_url.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) =
-                                    relay::handle_relay_request(send, recv, &ollama_url).await
-                                {
-                                    tracing::error!("Error handling relay: {e}");
-                                }
-                            });
-                        }
+                            }
+                        });
                     }
                     Err(quinn::ConnectionError::ApplicationClosed(_)) => {
                         tracing::info!("Peer disconnected");
@@ -292,7 +313,9 @@ impl Mesh {
     }
 
     /// Get a snapshot of connected peers for status display.
-    pub async fn connected_peers(&self) -> Vec<(String, SocketAddr, Vec<String>, MetricsSnapshot, u64)> {
+    pub async fn connected_peers(
+        &self,
+    ) -> Vec<(String, SocketAddr, Vec<String>, MetricsSnapshot, u64)> {
         let peers = self.peers.read().await;
         peers
             .values()
@@ -330,7 +353,8 @@ impl Mesh {
                 node_name: peer.capabilities.node_name.clone(),
             });
         }
-        if let Err(e) = file.save(&path) {
+        drop(peers);
+        if let Err(e) = file.save(&path).await {
             tracing::error!("Failed to save peers: {e}");
         }
     }
@@ -341,7 +365,7 @@ impl Mesh {
             return;
         };
         let path = PeersFile::default_path(data_dir);
-        let file = match PeersFile::load(&path) {
+        let file = match PeersFile::load(&path).await {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!("Failed to load peers file: {e}");
@@ -354,7 +378,7 @@ impl Mesh {
         }
 
         // Pre-populate the trusted-keys set so the server verifier admits these peers
-        // before we attempt outbound reconnections (which also go through the same endpoint).
+        // before we attempt outbound reconnections.
         {
             let mut trusted = self.trusted_keys.write().unwrap();
             for saved in &file.peers {

@@ -27,22 +27,24 @@ pub struct PeersFile {
 
 impl PeersFile {
     /// Load peers from a JSON file. Returns empty list if file doesn't exist.
-    pub fn load(path: &Path) -> Result<Self, PeersFileError> {
+    pub async fn load(path: &Path) -> Result<Self, PeersFileError> {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let data = std::fs::read_to_string(path)?;
+        let data = tokio::fs::read_to_string(path).await?;
         let file: PeersFile = serde_json::from_str(&data)?;
         Ok(file)
     }
 
-    /// Save peers to a JSON file.
-    pub fn save(&self, path: &Path) -> Result<(), PeersFileError> {
+    /// Save peers to a JSON file using an atomic write (temp file + rename).
+    pub async fn save(&self, path: &Path) -> Result<(), PeersFileError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
         let data = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, data)?;
+        let tmp_path = path.with_extension("tmp");
+        tokio::fs::write(&tmp_path, &data).await?;
+        tokio::fs::rename(&tmp_path, path).await?;
         Ok(())
     }
 
