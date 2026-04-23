@@ -1,6 +1,22 @@
 use crate::ollama_types::*;
 use crate::openai_types::*;
 
+// ── Model name normalization ──
+
+/// Normalize a model name for comparison by stripping a trailing `:latest` tag.
+/// `llama3.2` and `llama3.2:latest` compare equal after normalization.
+pub fn normalize_model_name(name: &str) -> &str {
+    name.strip_suffix(":latest").unwrap_or(name)
+}
+
+/// Return true if two model names refer to the same model, accounting for the
+/// implicit `:latest` suffix that Ollama may or may not append.
+pub fn models_match(a: &str, b: &str) -> bool {
+    normalize_model_name(a) == normalize_model_name(b)
+}
+
+// ── Internal helpers ──
+
 /// Convert OpenAI Stop type to Vec<String> for Ollama
 fn stop_to_vec(stop: &Option<Stop>) -> Option<Vec<String>> {
     match stop {
@@ -8,6 +24,29 @@ fn stop_to_vec(stop: &Option<Stop>) -> Option<Vec<String>> {
         Some(Stop::Multiple(v)) => Some(v.clone()),
         None => None,
     }
+}
+
+/// Translate OpenAI presence_penalty / frequency_penalty to Ollama repeat_penalty.
+///
+/// Ollama uses `repeat_penalty` (default 1.1) to control repetition globally.
+/// OpenAI uses two separate fields. We combine them by taking the maximum of
+/// the two values and mapping it into Ollama's scale:
+///   repeat_penalty = 1.0 + max(0, presence_penalty, frequency_penalty)
+/// If both are absent or zero, repeat_penalty is left unset (Ollama default).
+fn compute_repeat_penalty(
+    presence_penalty: Option<f64>,
+    frequency_penalty: Option<f64>,
+) -> Option<f64> {
+    let combined = match (presence_penalty, frequency_penalty) {
+        (None, None) => return None,
+        (Some(p), None) => p,
+        (None, Some(f)) => f,
+        (Some(p), Some(f)) => p.max(f),
+    };
+    if combined <= 0.0 {
+        return None;
+    }
+    Some(1.0 + combined)
 }
 
 /// Build Ollama options from common OpenAI parameters
@@ -19,12 +58,12 @@ fn build_options(
     presence_penalty: Option<f64>,
     frequency_penalty: Option<f64>,
 ) -> Option<OllamaOptions> {
+    let repeat_penalty = compute_repeat_penalty(presence_penalty, frequency_penalty);
     if temperature.is_none()
         && top_p.is_none()
         && max_tokens.is_none()
         && stop.is_none()
-        && presence_penalty.is_none()
-        && frequency_penalty.is_none()
+        && repeat_penalty.is_none()
     {
         return None;
     }
@@ -33,23 +72,46 @@ fn build_options(
         top_p,
         num_predict: max_tokens,
         stop: stop_to_vec(stop),
-        presence_penalty,
-        frequency_penalty,
+        repeat_penalty,
     })
 }
 
-/// Convert OpenAI ChatCompletionRequest -> Ollama ChatRequest
+// ── OpenAI -> Ollama conversion ──
+
+/// Convert OpenAI ChatCompletionRequest -> Ollama ChatRequest.
+/// Handles multimodal content (images) and tool forwarding.
 pub fn chat_request_to_ollama(req: &ChatCompletionRequest, stream: bool) -> OllamaChatRequest {
+    let messages: Vec<OllamaChatMessage> = req
+        .messages
+        .iter()
+        .map(|m| {
+            let (content, images) = match &m.content {
+                None => (String::new(), None),
+                Some(MessageContent::Text(s)) => (s.clone(), None),
+                Some(MessageContent::Parts(_)) => {
+                    let text = m.content.as_ref().unwrap().to_text();
+                    let imgs = m.content.as_ref().unwrap().extract_images();
+                    let images = if imgs.is_empty() { None } else { Some(imgs) };
+                    (text, images)
+                }
+            };
+            OllamaChatMessage {
+                role: m.role.clone(),
+                content,
+                images,
+            }
+        })
+        .collect();
+
+    // Forward tools as raw JSON if present; Ollama accepts the same format.
+    let tools = req
+        .tools
+        .as_ref()
+        .and_then(|t| serde_json::to_value(t).ok());
+
     OllamaChatRequest {
         model: req.model.clone(),
-        messages: req
-            .messages
-            .iter()
-            .map(|m| OllamaChatMessage {
-                role: m.role.clone(),
-                content: m.content.clone().unwrap_or_default(),
-            })
-            .collect(),
+        messages,
         stream,
         options: build_options(
             req.temperature,
@@ -59,6 +121,7 @@ pub fn chat_request_to_ollama(req: &ChatCompletionRequest, stream: bool) -> Olla
             req.presence_penalty,
             req.frequency_penalty,
         ),
+        tools,
     }
 }
 
@@ -82,7 +145,7 @@ pub fn ollama_chat_to_openai(
             index: 0,
             message: ChatMessage {
                 role: "assistant".to_string(),
-                content: Some(ollama.message.content.clone()),
+                content: Some(MessageContent::Text(ollama.message.content.clone())),
             },
             finish_reason: Some(finish_reason.to_string()),
         }],
@@ -182,13 +245,15 @@ mod tests {
             presence_penalty: None,
             frequency_penalty: None,
             user: None,
+            tools: None,
+            tool_choice: None,
         }
     }
 
     fn make_chat_msg(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
             role: role.to_string(),
-            content: Some(content.to_string()),
+            content: Some(MessageContent::Text(content.to_string())),
         }
     }
 
@@ -203,6 +268,7 @@ mod tests {
             message: OllamaChatMessage {
                 role: "assistant".to_string(),
                 content: content.to_string(),
+                images: None,
             },
             done: true,
             done_reason: done_reason.map(|s| s.to_string()),
@@ -246,9 +312,72 @@ mod tests {
             presence_penalty: None,
             frequency_penalty: None,
             user: None,
+            tools: None,
+            tool_choice: None,
         };
         let ollama = chat_request_to_ollama(&req, false);
         assert_eq!(ollama.messages[0].content, "");
+    }
+
+    #[test]
+    fn multimodal_content_parts_text_extracted() {
+        let req = ChatCompletionRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: Some(MessageContent::Parts(vec![ContentPart {
+                    part_type: "text".to_string(),
+                    text: Some("hello world".to_string()),
+                    image_url: None,
+                }])),
+            }],
+            stream: None,
+            temperature: None,
+            top_p: None,
+            n: None,
+            max_tokens: None,
+            stop: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            user: None,
+            tools: None,
+            tool_choice: None,
+        };
+        let ollama = chat_request_to_ollama(&req, false);
+        assert_eq!(ollama.messages[0].content, "hello world");
+        assert!(ollama.messages[0].images.is_none());
+    }
+
+    #[test]
+    fn multimodal_image_extracted_from_data_uri() {
+        let req = ChatCompletionRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: Some(MessageContent::Parts(vec![ContentPart {
+                    part_type: "image_url".to_string(),
+                    text: None,
+                    image_url: Some(ImageUrl {
+                        url: "data:image/png;base64,iVBORw0KGgo=".to_string(),
+                    }),
+                }])),
+            }],
+            stream: None,
+            temperature: None,
+            top_p: None,
+            n: None,
+            max_tokens: None,
+            stop: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            user: None,
+            tools: None,
+            tool_choice: None,
+        };
+        let ollama = chat_request_to_ollama(&req, false);
+        let images = ollama.messages[0].images.as_ref().unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0], "iVBORw0KGgo=");
     }
 
     #[test]
@@ -302,6 +431,8 @@ mod tests {
             presence_penalty: None,
             frequency_penalty: None,
             user: None,
+            tools: None,
+            tool_choice: None,
         };
         let ollama = chat_request_to_ollama(&req, false);
         assert_eq!(ollama.options.unwrap().stop, Some(vec!["</s>".to_string()]));
@@ -324,10 +455,108 @@ mod tests {
             presence_penalty: None,
             frequency_penalty: None,
             user: None,
+            tools: None,
+            tool_choice: None,
         };
         let ollama = chat_request_to_ollama(&req, false);
         let stops = ollama.options.unwrap().stop.unwrap();
         assert_eq!(stops.len(), 2);
+    }
+
+    #[test]
+    fn presence_penalty_translates_to_repeat_penalty() {
+        let req = ChatCompletionRequest {
+            model: "m".to_string(),
+            messages: vec![],
+            stream: None,
+            temperature: None,
+            top_p: None,
+            n: None,
+            max_tokens: None,
+            stop: None,
+            presence_penalty: Some(0.5),
+            frequency_penalty: None,
+            user: None,
+            tools: None,
+            tool_choice: None,
+        };
+        let ollama = chat_request_to_ollama(&req, false);
+        let rp = ollama.options.unwrap().repeat_penalty.unwrap();
+        assert!((rp - 1.5).abs() < 1e-9, "expected 1.5, got {rp}");
+    }
+
+    #[test]
+    fn frequency_penalty_translates_to_repeat_penalty() {
+        let req = ChatCompletionRequest {
+            model: "m".to_string(),
+            messages: vec![],
+            stream: None,
+            temperature: None,
+            top_p: None,
+            n: None,
+            max_tokens: None,
+            stop: None,
+            presence_penalty: None,
+            frequency_penalty: Some(1.0),
+            user: None,
+            tools: None,
+            tool_choice: None,
+        };
+        let ollama = chat_request_to_ollama(&req, false);
+        let rp = ollama.options.unwrap().repeat_penalty.unwrap();
+        assert!((rp - 2.0).abs() < 1e-9, "expected 2.0, got {rp}");
+    }
+
+    #[test]
+    fn both_penalties_uses_max() {
+        let req = ChatCompletionRequest {
+            model: "m".to_string(),
+            messages: vec![],
+            stream: None,
+            temperature: None,
+            top_p: None,
+            n: None,
+            max_tokens: None,
+            stop: None,
+            presence_penalty: Some(0.3),
+            frequency_penalty: Some(0.7),
+            user: None,
+            tools: None,
+            tool_choice: None,
+        };
+        let ollama = chat_request_to_ollama(&req, false);
+        let rp = ollama.options.unwrap().repeat_penalty.unwrap();
+        // max(0.3, 0.7) = 0.7, so repeat_penalty = 1.7
+        assert!((rp - 1.7).abs() < 1e-9, "expected 1.7, got {rp}");
+    }
+
+    #[test]
+    fn zero_penalties_produce_no_repeat_penalty() {
+        let req = ChatCompletionRequest {
+            model: "m".to_string(),
+            messages: vec![],
+            stream: None,
+            temperature: None,
+            top_p: None,
+            n: None,
+            max_tokens: None,
+            stop: None,
+            presence_penalty: Some(0.0),
+            frequency_penalty: Some(0.0),
+            user: None,
+            tools: None,
+            tool_choice: None,
+        };
+        let ollama = chat_request_to_ollama(&req, false);
+        // No options because all params are effectively zero/None
+        assert!(
+            ollama.options.is_none()
+                || ollama
+                    .options
+                    .as_ref()
+                    .and_then(|o| o.repeat_penalty)
+                    .is_none()
+        );
     }
 
     #[test]
@@ -375,5 +604,21 @@ mod tests {
         assert_eq!(resp.data[0].id, "llama3:8b");
         assert_eq!(resp.data[1].id, "mistral");
         assert_eq!(resp.object, "list");
+    }
+
+    #[test]
+    fn normalize_strips_latest_suffix() {
+        assert_eq!(normalize_model_name("llama3.2:latest"), "llama3.2");
+        assert_eq!(normalize_model_name("llama3.2"), "llama3.2");
+        assert_eq!(normalize_model_name("phi3:mini"), "phi3:mini");
+    }
+
+    #[test]
+    fn models_match_with_and_without_latest() {
+        assert!(models_match("llama3.2:latest", "llama3.2"));
+        assert!(models_match("llama3.2", "llama3.2:latest"));
+        assert!(models_match("llama3.2:latest", "llama3.2:latest"));
+        assert!(models_match("llama3.2", "llama3.2"));
+        assert!(!models_match("llama3.2", "llama3.3"));
     }
 }

@@ -7,6 +7,12 @@ pub struct Config {
     pub ollama: OllamaConfig,
     #[serde(default)]
     pub timeouts: TimeoutsConfig,
+    #[serde(default)]
+    pub auth: AuthConfig,
+    #[serde(default)]
+    pub cors: CorsConfig,
+    #[serde(default)]
+    pub mesh: MeshConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -31,6 +37,58 @@ pub struct TimeoutsConfig {
     /// Timeout for the `meshgpu status` CLI request in seconds.
     #[serde(default = "default_status_cli_secs")]
     pub status_cli_secs: u64,
+}
+
+/// Optional API key authentication for the HTTP proxy.
+#[derive(Debug, Deserialize, Default)]
+pub struct AuthConfig {
+    /// If set, all /v1/* requests must include `Authorization: Bearer <api_key>`.
+    pub api_key: Option<String>,
+}
+
+/// CORS configuration for the HTTP proxy.
+#[derive(Debug, Deserialize)]
+pub struct CorsConfig {
+    /// Allowed origins. Defaults to permissive localhost origins.
+    #[serde(default = "default_cors_origins")]
+    pub allowed_origins: Vec<String>,
+}
+
+fn default_cors_origins() -> Vec<String> {
+    vec![
+        "http://localhost".to_string(),
+        "http://127.0.0.1".to_string(),
+        "http://localhost:3000".to_string(),
+        "http://localhost:8080".to_string(),
+    ]
+}
+
+impl Default for CorsConfig {
+    fn default() -> Self {
+        Self {
+            allowed_origins: default_cors_origins(),
+        }
+    }
+}
+
+/// Mesh networking configuration.
+#[derive(Debug, Deserialize)]
+pub struct MeshConfig {
+    /// QUIC listener port for mesh connections.
+    #[serde(default = "default_mesh_port")]
+    pub port: u16,
+}
+
+fn default_mesh_port() -> u16 {
+    9990
+}
+
+impl Default for MeshConfig {
+    fn default() -> Self {
+        Self {
+            port: default_mesh_port(),
+        }
+    }
 }
 
 fn default_ollama_request_secs() -> u64 {
@@ -64,6 +122,9 @@ impl Default for Config {
                 url: "http://localhost:11434".to_string(),
             },
             timeouts: TimeoutsConfig::default(),
+            auth: AuthConfig::default(),
+            cors: CorsConfig::default(),
+            mesh: MeshConfig::default(),
         }
     }
 }
@@ -111,6 +172,22 @@ mod tests {
     }
 
     #[test]
+    fn default_auth_no_key() {
+        assert!(Config::default().auth.api_key.is_none());
+    }
+
+    #[test]
+    fn default_mesh_port_value() {
+        assert_eq!(Config::default().mesh.port, 9990);
+    }
+
+    #[test]
+    fn default_cors_has_localhost() {
+        let origins = Config::default().cors.allowed_origins;
+        assert!(origins.iter().any(|o| o.contains("localhost")));
+    }
+
+    #[test]
     fn load_or_default_returns_defaults_when_no_file() {
         let dir = TempDir::new().unwrap();
         let cfg = Config::load_or_default(dir.path());
@@ -138,5 +215,32 @@ mod tests {
         assert_eq!(cfg.timeouts.ollama_request_secs, 60);
         assert_eq!(cfg.timeouts.peer_connect_secs, 5);
         assert_eq!(cfg.timeouts.status_cli_secs, 3);
+    }
+
+    #[test]
+    fn from_toml_with_auth_key() {
+        let dir = TempDir::new().unwrap();
+        let toml = "[proxy]\nhost = \"127.0.0.1\"\nport = 8080\n\n[ollama]\nurl = \"http://localhost:11434\"\n\n[auth]\napi_key = \"secret123\"\n";
+        std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
+        let cfg = Config::load_or_default(dir.path());
+        assert_eq!(cfg.auth.api_key.as_deref(), Some("secret123"));
+    }
+
+    #[test]
+    fn from_toml_with_cors_origins() {
+        let dir = TempDir::new().unwrap();
+        let toml = "[proxy]\nhost = \"127.0.0.1\"\nport = 8080\n\n[ollama]\nurl = \"http://localhost:11434\"\n\n[cors]\nallowed_origins = [\"https://myapp.example.com\"]\n";
+        std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
+        let cfg = Config::load_or_default(dir.path());
+        assert_eq!(cfg.cors.allowed_origins, vec!["https://myapp.example.com"]);
+    }
+
+    #[test]
+    fn from_toml_with_mesh_port() {
+        let dir = TempDir::new().unwrap();
+        let toml = "[proxy]\nhost = \"127.0.0.1\"\nport = 8080\n\n[ollama]\nurl = \"http://localhost:11434\"\n\n[mesh]\nport = 19990\n";
+        std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
+        let cfg = Config::load_or_default(dir.path());
+        assert_eq!(cfg.mesh.port, 19990);
     }
 }

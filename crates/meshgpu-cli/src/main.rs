@@ -8,7 +8,8 @@ use meshgpu_core::ollama_client::OllamaClient;
 use meshgpu_crypto::identity::NodeIdentity;
 use meshgpu_crypto::invite::InviteData;
 use meshgpu_net::mesh::Mesh;
-use proxy::AppState;
+use meshgpu_net::peers_file::PeersFile;
+use proxy::{AppState, RouterConfig};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,7 +42,7 @@ struct Cli {
 enum Commands {
     /// Initialize a new MeshGPU node (generate identity)
     Init {
-        /// Node name (shown to peers)
+        /// Display name shown to peers (saved for future starts)
         #[arg(long)]
         name: Option<String>,
     },
@@ -53,9 +54,9 @@ enum Commands {
         /// HTTP proxy host (overrides meshgpu.toml)
         #[arg(long)]
         host: Option<String>,
-        /// QUIC mesh port
-        #[arg(long, default_value = "9990")]
-        mesh_port: u16,
+        /// QUIC mesh port (overrides meshgpu.toml [mesh] port)
+        #[arg(long)]
+        mesh_port: Option<u16>,
         /// Ollama server URL (overrides meshgpu.toml)
         #[arg(long)]
         ollama_url: Option<String>,
@@ -94,6 +95,11 @@ enum Commands {
         #[arg(short, long, default_value = "8080")]
         port: u16,
     },
+    /// Manage saved peers
+    Peers {
+        #[command(subcommand)]
+        action: PeersAction,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -111,6 +117,17 @@ enum InviteAction {
     },
 }
 
+#[derive(clap::Subcommand)]
+enum PeersAction {
+    /// List saved peers
+    List,
+    /// Remove a saved peer by fingerprint (first 8 bytes of public key, base58)
+    Remove {
+        /// Peer fingerprint to remove
+        fingerprint: String,
+    },
+}
+
 fn data_dir_of(cli: &Cli) -> PathBuf {
     cli.data_dir.clone().unwrap_or_else(default_data_dir)
 }
@@ -123,6 +140,20 @@ fn load_identity(identity_path: &Path) -> NodeIdentity {
             std::process::exit(1);
         }
     }
+}
+
+/// Read the saved node name from node_name.txt, falling back to hostname.
+fn resolve_node_name(data_dir: &Path) -> String {
+    let name_file = data_dir.join("node_name.txt");
+    if let Ok(name) = std::fs::read_to_string(&name_file) {
+        let trimmed = name.trim().to_string();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    hostname::get()
+        .map(|h| h.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "unknown".to_string())
 }
 
 /// Resolves when SIGINT (Ctrl-C) or SIGTERM is received.
@@ -169,7 +200,7 @@ async fn main() {
     let identity_path = data_dir.join("identity.key");
 
     match cli.command {
-        Commands::Init { name: _ } => {
+        Commands::Init { name } => {
             if identity_path.exists() {
                 let identity = match NodeIdentity::load(&identity_path) {
                     Ok(id) => id,
@@ -196,9 +227,20 @@ async fn main() {
                 std::process::exit(1);
             }
 
+            // Persist the display name if one was provided.
+            if let Some(ref node_name) = name {
+                let name_file = data_dir.join("node_name.txt");
+                if let Err(e) = std::fs::write(&name_file, node_name.trim()) {
+                    eprintln!("Warning: Could not save node name: {e}");
+                }
+            }
+
             eprintln!("MeshGPU node initialized!");
             eprintln!("  Data dir: {}", data_dir.display());
             eprintln!("  Fingerprint: {}", identity.fingerprint());
+            if let Some(ref node_name) = name {
+                eprintln!("  Node name: {node_name}");
+            }
             eprintln!();
             eprintln!("Next: `meshgpu start` to begin serving.");
         }
@@ -215,6 +257,7 @@ async fn main() {
             let port = port.unwrap_or(config.proxy.port);
             let host = host.unwrap_or(config.proxy.host);
             let ollama_url = ollama_url.unwrap_or(config.ollama.url);
+            let mesh_port = mesh_port.unwrap_or(config.mesh.port);
             let peer_timeout = Duration::from_secs(config.timeouts.peer_connect_secs);
 
             let identity = load_identity(&identity_path);
@@ -252,10 +295,8 @@ async fn main() {
                 }
             };
 
-            // Determine node name from hostname
-            let node_name = hostname::get()
-                .map(|h| h.to_string_lossy().to_string())
-                .unwrap_or_else(|_| "unknown".to_string());
+            // Resolve node name: saved name file > hostname
+            let node_name = resolve_node_name(&data_dir);
 
             // Start mesh
             let mesh_bind: SocketAddr = format!("0.0.0.0:{mesh_port}")
@@ -266,7 +307,7 @@ async fn main() {
                 mesh_bind,
                 node_name,
                 ollama_url.clone(),
-                Some(data_dir),
+                Some(data_dir.clone()),
             )
             .await
             {
@@ -312,8 +353,12 @@ async fn main() {
             let state = AppState {
                 ollama: ollama_client,
                 mesh: Some(Arc::clone(&mesh)),
+                api_key: config.auth.api_key.clone(),
             };
-            let app = proxy::create_router(state);
+            let router_config = RouterConfig {
+                allowed_origins: config.cors.allowed_origins.clone(),
+            };
+            let app = proxy::create_router_with_config(state, router_config);
             let addr = format!("{host}:{port}");
 
             eprintln!();
@@ -373,10 +418,7 @@ async fn main() {
                         std::process::exit(1);
                     });
 
-                let invite = InviteData {
-                    addr: advertise_addr,
-                    public_key: identity.public_key_bytes(),
-                };
+                let invite = InviteData::new(advertise_addr, identity.public_key_bytes());
 
                 match invite.encode() {
                     Ok(code) => println!("{code}"),
@@ -399,9 +441,7 @@ async fn main() {
                 // Temporary mesh to do the connection test
                 let mesh_bind: SocketAddr =
                     "0.0.0.0:0".parse().expect("0.0.0.0:0 is a valid address");
-                let node_name = hostname::get()
-                    .map(|h| h.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| "unknown".to_string());
+                let node_name = resolve_node_name(&data_dir);
 
                 let mesh = match Mesh::new(
                     identity,
@@ -465,8 +505,12 @@ async fn main() {
             let state = AppState {
                 ollama: client,
                 mesh: None,
+                api_key: config.auth.api_key.clone(),
             };
-            let app = proxy::create_router(state);
+            let router_config = RouterConfig {
+                allowed_origins: config.cors.allowed_origins.clone(),
+            };
+            let app = proxy::create_router_with_config(state, router_config);
             let addr = format!("{host}:{port}");
             eprintln!("MeshGPU proxy listening on http://{addr}/v1");
 
@@ -562,6 +606,39 @@ async fn main() {
                     eprintln!("Cannot reach MeshGPU daemon: {e}");
                     eprintln!("Is `meshgpu start` running?");
                     std::process::exit(1);
+                }
+            }
+        }
+
+        Commands::Peers { action } => {
+            let peers_path = PeersFile::default_path(&data_dir);
+            match action {
+                PeersAction::List => {
+                    let file = PeersFile::load(&peers_path).await.unwrap_or_default();
+                    if file.peers.is_empty() {
+                        println!("No saved peers.");
+                    } else {
+                        println!("Saved peers ({}):", file.peers.len());
+                        for peer in &file.peers {
+                            let fp = bs58::encode(&peer.public_key[..8]).into_string();
+                            println!("  {} -- {} ({})", fp, peer.node_name, peer.addr);
+                        }
+                    }
+                }
+                PeersAction::Remove { fingerprint } => {
+                    let mut file = PeersFile::load(&peers_path).await.unwrap_or_default();
+                    let before = file.peers.len();
+                    file.peers
+                        .retain(|p| bs58::encode(&p.public_key[..8]).into_string() != fingerprint);
+                    if file.peers.len() == before {
+                        eprintln!("No peer found with fingerprint '{fingerprint}'");
+                        std::process::exit(1);
+                    }
+                    if let Err(e) = file.save(&peers_path).await {
+                        eprintln!("Failed to save peers file: {e}");
+                        std::process::exit(1);
+                    }
+                    println!("Removed peer with fingerprint '{fingerprint}'.");
                 }
             }
         }
