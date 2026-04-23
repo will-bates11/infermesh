@@ -14,6 +14,7 @@ fn no_mesh_state(ollama_url: &str) -> AppState {
         ollama: OllamaClient::new(ollama_url),
         mesh: None,
         api_key: None,
+        node_name: "test-node".to_string(),
     }
 }
 

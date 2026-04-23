@@ -34,6 +34,7 @@ serde_json = "1"
 
 # CLI
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 
 # Config
 toml = "0.8"

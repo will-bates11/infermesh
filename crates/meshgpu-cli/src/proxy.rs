@@ -1,13 +1,14 @@
 use axum::Json;
 use axum::Router;
-use axum::extract::State;
-use axum::http::{HeaderMap, Request, StatusCode};
+use axum::extract::{FromRequest, Request, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use meshgpu_core::ollama_client::OllamaClient;
 use meshgpu_core::openai_types::{ErrorBody, ErrorResponse};
 use meshgpu_net::mesh::Mesh;
+use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use std::time::Instant;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
@@ -21,6 +22,37 @@ pub struct AppState {
     pub mesh: Option<Arc<Mesh>>,
     /// Optional Bearer token that clients must supply for /v1/* routes.
     pub api_key: Option<String>,
+    /// This node's display name (from node_name.txt or hostname).
+    pub node_name: String,
+}
+
+/// JSON extractor that maps parse failures to OpenAI's error format.
+pub struct OaiJson<T>(pub T);
+
+impl<T, S> FromRequest<S> for OaiJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = (StatusCode, Json<ErrorResponse>);
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        Json::<T>::from_request(req, state)
+            .await
+            .map(|Json(v)| OaiJson(v))
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: ErrorBody {
+                            message: format!("{e}"),
+                            r#type: "invalid_request_error".to_string(),
+                            code: Some("invalid_request".to_string()),
+                        },
+                    }),
+                )
+            })
+    }
 }
 
 async fn health() -> &'static str {

@@ -14,7 +14,7 @@ use proxy::{AppState, RouterConfig};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn default_data_dir() -> PathBuf {
     if let Some(home) = home::home_dir() {
@@ -27,13 +27,17 @@ fn default_data_dir() -> PathBuf {
 #[derive(Parser)]
 #[command(
     name = "meshgpu",
-    about = "MeshGPU -- Peer-to-peer inference sharing for local AI",
+    about = "MeshGPU - Peer-to-peer inference sharing for local AI",
     version
 )]
 struct Cli {
     /// Data directory (default: ~/.meshgpu)
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
+
+    /// Enable debug-level log output
+    #[arg(long, global = true)]
+    debug: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -101,6 +105,11 @@ enum Commands {
         #[command(subcommand)]
         action: PeersAction,
     },
+    /// Generate shell completions
+    Completions {
+        /// Shell to generate completions for
+        shell: clap_complete::Shell,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -110,6 +119,9 @@ enum InviteAction {
         /// Override the advertised address (default: 127.0.0.1:9990)
         #[arg(long)]
         addr: Option<String>,
+        /// Hours until the invite expires (default: 24)
+        #[arg(long, default_value = "24")]
+        expires_hours: u64,
     },
     /// Accept a peer's invite code
     Accept {
@@ -188,19 +200,29 @@ async fn main() {
         .install_default()
         .expect("Failed to install rustls crypto provider");
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "meshgpu=info".parse().expect("invalid default filter")),
-        )
-        .init();
-
     let cli = Cli::parse();
+
+    let filter = if cli.debug {
+        tracing_subscriber::EnvFilter::new("debug")
+    } else {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("meshgpu=info"))
+    };
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
     // Compute data_dir before destructuring cli.command to avoid partial-move issues.
     let data_dir = data_dir_of(&cli);
     let identity_path = data_dir.join("identity.key");
 
     match cli.command {
+        Commands::Completions { shell } => {
+            use clap::CommandFactory;
+            use clap_complete::generate;
+            let mut cmd = Cli::command();
+            let bin_name = cmd.get_name().to_string();
+            generate(shell, &mut cmd, bin_name, &mut std::io::stdout());
+        }
+
         Commands::Init { name } => {
             if identity_path.exists() {
                 let identity = match NodeIdentity::load(&identity_path) {
@@ -306,7 +328,7 @@ async fn main() {
             let mesh = match Mesh::new(
                 identity,
                 mesh_bind,
-                node_name,
+                node_name.clone(),
                 ollama_url.clone(),
                 Some(data_dir.clone()),
             )
@@ -355,6 +377,7 @@ async fn main() {
                 ollama: ollama_client,
                 mesh: Some(Arc::clone(&mesh)),
                 api_key: config.auth.api_key.clone(),
+                node_name,
             };
             let router_config = RouterConfig {
                 allowed_origins: config.cors.allowed_origins.clone(),
@@ -408,7 +431,10 @@ async fn main() {
         }
 
         Commands::Invite { action } => match action {
-            InviteAction::Create { addr } => {
+            InviteAction::Create {
+                addr,
+                expires_hours,
+            } => {
                 let identity = load_identity(&identity_path);
 
                 let advertise_addr: SocketAddr = addr
@@ -419,7 +445,15 @@ async fn main() {
                         std::process::exit(1);
                     });
 
-                let invite = InviteData::new(advertise_addr, identity.public_key_bytes());
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let invite = InviteData {
+                    addr: advertise_addr,
+                    public_key: identity.public_key_bytes(),
+                    expires_at: Some(now + expires_hours * 3600),
+                };
 
                 match invite.encode() {
                     Ok(code) => println!("{code}"),
@@ -490,6 +524,7 @@ async fn main() {
             let port = port.unwrap_or(config.proxy.port);
             let host = host.unwrap_or(config.proxy.host);
             let ollama_url = ollama_url.unwrap_or(config.ollama.url);
+            let node_name = resolve_node_name(&data_dir);
 
             let client =
                 OllamaClient::with_timeout(&ollama_url, config.timeouts.ollama_request_secs);
@@ -507,6 +542,7 @@ async fn main() {
                 ollama: client,
                 mesh: None,
                 api_key: config.auth.api_key.clone(),
+                node_name,
             };
             let router_config = RouterConfig {
                 allowed_origins: config.cors.allowed_origins.clone(),
