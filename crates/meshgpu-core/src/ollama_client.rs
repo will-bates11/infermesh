@@ -1,5 +1,6 @@
 use crate::ollama_types::*;
 use reqwest::Client;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -20,8 +21,16 @@ pub struct OllamaClient {
 
 impl OllamaClient {
     pub fn new(base_url: &str) -> Self {
+        Self::with_timeout(base_url, 300)
+    }
+
+    pub fn with_timeout(base_url: &str, timeout_secs: u64) -> Self {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(timeout_secs))
+            .build()
+            .expect("failed to build HTTP client");
         Self {
-            client: Client::new(),
+            client,
             base_url: base_url.trim_end_matches('/').to_string(),
         }
     }

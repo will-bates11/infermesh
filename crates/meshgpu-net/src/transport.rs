@@ -53,7 +53,11 @@ pub fn build_server_config(
 
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
-    transport.max_idle_timeout(Some(Duration::from_secs(300).try_into().unwrap()));
+    transport.max_idle_timeout(Some(
+        Duration::from_secs(300)
+            .try_into()
+            .expect("300 s fits in VarInt"),
+    ));
     server_config.transport_config(Arc::new(transport));
 
     Ok(server_config)
@@ -84,7 +88,11 @@ pub fn build_client_config(
 
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
-    transport.max_idle_timeout(Some(Duration::from_secs(300).try_into().unwrap()));
+    transport.max_idle_timeout(Some(
+        Duration::from_secs(300)
+            .try_into()
+            .expect("300 s fits in VarInt"),
+    ));
     client_config.transport_config(Arc::new(transport));
 
     Ok(client_config)

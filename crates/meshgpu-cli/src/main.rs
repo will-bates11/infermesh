@@ -12,6 +12,7 @@ use proxy::AppState;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 fn default_data_dir() -> PathBuf {
     if let Some(home) = home::home_dir() {
@@ -124,6 +125,29 @@ fn load_identity(identity_path: &Path) -> NodeIdentity {
     }
 }
 
+/// Resolves when SIGINT (Ctrl-C) or SIGTERM is received.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler");
+
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    ctrl_c.await;
+}
+
 #[tokio::main]
 async fn main() {
     // Install rustls crypto provider (ring) explicitly since both ring
@@ -135,7 +159,7 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "meshgpu=info".parse().unwrap()),
+                .unwrap_or_else(|_| "meshgpu=info".parse().expect("invalid default filter")),
         )
         .init();
 
@@ -147,15 +171,30 @@ async fn main() {
     match cli.command {
         Commands::Init { name: _ } => {
             if identity_path.exists() {
-                let identity = NodeIdentity::load(&identity_path).unwrap();
+                let identity = match NodeIdentity::load(&identity_path) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        eprintln!("Failed to read existing identity: {e}");
+                        std::process::exit(1);
+                    }
+                };
                 eprintln!("Identity already exists at {}", identity_path.display());
                 eprintln!("  Fingerprint: {}", identity.fingerprint());
                 return;
             }
 
             let identity = NodeIdentity::generate();
-            std::fs::create_dir_all(&data_dir).unwrap();
-            identity.save(&identity_path).await.unwrap();
+            if let Err(e) = std::fs::create_dir_all(&data_dir) {
+                eprintln!(
+                    "Failed to create data directory {}: {e}",
+                    data_dir.display()
+                );
+                std::process::exit(1);
+            }
+            if let Err(e) = identity.save(&identity_path).await {
+                eprintln!("Failed to save identity: {e}");
+                std::process::exit(1);
+            }
 
             eprintln!("MeshGPU node initialized!");
             eprintln!("  Data dir: {}", data_dir.display());
@@ -176,11 +215,13 @@ async fn main() {
             let port = port.unwrap_or(config.proxy.port);
             let host = host.unwrap_or(config.proxy.host);
             let ollama_url = ollama_url.unwrap_or(config.ollama.url);
+            let peer_timeout = Duration::from_secs(config.timeouts.peer_connect_secs);
 
             let identity = load_identity(&identity_path);
             eprintln!("Node fingerprint: {}", identity.fingerprint());
 
-            let ollama_client = OllamaClient::new(&ollama_url);
+            let ollama_client =
+                OllamaClient::with_timeout(&ollama_url, config.timeouts.ollama_request_secs);
 
             // Query Ollama for local models
             let local_models = match ollama_client.list_models().await {
@@ -217,8 +258,10 @@ async fn main() {
                 .unwrap_or_else(|_| "unknown".to_string());
 
             // Start mesh
-            let mesh_bind: SocketAddr = format!("0.0.0.0:{mesh_port}").parse().unwrap();
-            let mesh = Mesh::new(
+            let mesh_bind: SocketAddr = format!("0.0.0.0:{mesh_port}")
+                .parse()
+                .expect("mesh bind address is valid");
+            let mesh = match Mesh::new(
                 identity,
                 mesh_bind,
                 node_name,
@@ -226,11 +269,17 @@ async fn main() {
                 Some(data_dir),
             )
             .await
-            .unwrap();
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("Failed to start mesh: {e}");
+                    std::process::exit(1);
+                }
+            };
             mesh.update_capabilities(local_models).await;
 
-            // Reconnect to saved peers
-            mesh.reconnect_saved_peers().await;
+            // Reconnect to saved peers (parallel, with per-peer timeout)
+            mesh.reconnect_saved_peers(peer_timeout).await;
 
             // Connect to specified peer if --connect provided
             if let Some(invite_code) = connect {
@@ -246,20 +295,15 @@ async fn main() {
 
             let mesh = Arc::new(mesh);
 
-            // Spawn mesh listener
+            // Spawn background tasks and keep their JoinHandles for supervision.
             let mesh_listener = Arc::clone(&mesh);
-            tokio::spawn(async move {
+            let listener_handle = tokio::spawn(async move {
                 mesh_listener.accept_connections().await;
             });
 
-            // Spawn health monitor
             let mesh_health = Arc::clone(&mesh);
-            tokio::spawn(async move {
-                meshgpu_net::health::run_health_monitor(
-                    mesh_health,
-                    std::time::Duration::from_secs(30),
-                )
-                .await;
+            let health_handle = tokio::spawn(async move {
+                meshgpu_net::health::run_health_monitor(mesh_health, Duration::from_secs(30)).await;
             });
 
             eprintln!("Mesh listening on 0.0.0.0:{mesh_port}");
@@ -277,8 +321,44 @@ async fn main() {
             eprintln!("Generate an invite: meshgpu invite create");
             eprintln!();
 
-            let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-            axum::serve(listener, app).await.unwrap();
+            let listener = match tokio::net::TcpListener::bind(&addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("Failed to bind {addr}: {e}");
+                    std::process::exit(1);
+                }
+            };
+
+            let serve_handle = tokio::spawn(async move { axum::serve(listener, app).await });
+
+            // Wait for shutdown signal or for any task to exit unexpectedly.
+            tokio::select! {
+                result = serve_handle => {
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => eprintln!("Server error: {e}"),
+                        Err(e) => tracing::error!("Server task panicked: {e}"),
+                    }
+                }
+                _ = shutdown_signal() => {
+                    eprintln!("Received shutdown signal.");
+                }
+                result = listener_handle => {
+                    match result {
+                        Ok(()) => tracing::info!("Mesh listener exited"),
+                        Err(e) => tracing::error!("Mesh listener panicked: {e}"),
+                    }
+                }
+                result = health_handle => {
+                    match result {
+                        Ok(()) => tracing::info!("Health monitor exited"),
+                        Err(e) => tracing::error!("Health monitor panicked: {e}"),
+                    }
+                }
+            };
+
+            // Persist peers before exit so they are available on next start.
+            mesh.save_peers().await;
         }
 
         Commands::Invite { action } => match action {
@@ -298,8 +378,13 @@ async fn main() {
                     public_key: identity.public_key_bytes(),
                 };
 
-                let code = invite.encode().unwrap();
-                println!("{code}");
+                match invite.encode() {
+                    Ok(code) => println!("{code}"),
+                    Err(e) => {
+                        eprintln!("Failed to encode invite: {e}");
+                        std::process::exit(1);
+                    }
+                }
             }
             InviteAction::Accept { code } => {
                 let identity = load_identity(&identity_path);
@@ -312,12 +397,13 @@ async fn main() {
                 eprintln!("Connecting to peer at {}...", invite.addr);
 
                 // Temporary mesh to do the connection test
-                let mesh_bind: SocketAddr = "0.0.0.0:0".parse().unwrap();
+                let mesh_bind: SocketAddr =
+                    "0.0.0.0:0".parse().expect("0.0.0.0:0 is a valid address");
                 let node_name = hostname::get()
                     .map(|h| h.to_string_lossy().to_string())
                     .unwrap_or_else(|_| "unknown".to_string());
 
-                let mesh = Mesh::new(
+                let mesh = match Mesh::new(
                     identity,
                     mesh_bind,
                     node_name,
@@ -325,7 +411,13 @@ async fn main() {
                     None,
                 )
                 .await
-                .unwrap();
+                {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("Failed to create mesh endpoint: {e}");
+                        std::process::exit(1);
+                    }
+                };
 
                 match mesh.connect_to_peer(&invite).await {
                     Ok(()) => {
@@ -358,7 +450,8 @@ async fn main() {
             let host = host.unwrap_or(config.proxy.host);
             let ollama_url = ollama_url.unwrap_or(config.ollama.url);
 
-            let client = OllamaClient::new(&ollama_url);
+            let client =
+                OllamaClient::with_timeout(&ollama_url, config.timeouts.ollama_request_secs);
             match client.list_models().await {
                 Ok(tags) => {
                     let count = tags.models.len();
@@ -376,8 +469,29 @@ async fn main() {
             let app = proxy::create_router(state);
             let addr = format!("{host}:{port}");
             eprintln!("MeshGPU proxy listening on http://{addr}/v1");
-            let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-            axum::serve(listener, app).await.unwrap();
+
+            let listener = match tokio::net::TcpListener::bind(&addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("Failed to bind {addr}: {e}");
+                    std::process::exit(1);
+                }
+            };
+
+            let serve_handle = tokio::spawn(async move { axum::serve(listener, app).await });
+
+            tokio::select! {
+                result = serve_handle => {
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => eprintln!("Server error: {e}"),
+                        Err(e) => tracing::error!("Server task panicked: {e}"),
+                    }
+                }
+                _ = shutdown_signal() => {
+                    eprintln!("Received shutdown signal.");
+                }
+            };
         }
 
         Commands::Models { ollama_url } => {
@@ -411,13 +525,34 @@ async fn main() {
         }
 
         Commands::Status { host, port } => {
+            let config = Config::load_or_default(&data_dir);
             let url = format!("http://{host}:{port}/v1/status");
-            let client = reqwest::Client::new();
+            let client = match reqwest::Client::builder()
+                .timeout(Duration::from_secs(config.timeouts.status_cli_secs))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("Failed to build HTTP client: {e}");
+                    std::process::exit(1);
+                }
+            };
             match client.get(&url).send().await {
                 Ok(resp) => {
                     if resp.status().is_success() {
-                        let status: serde_json::Value = resp.json().await.unwrap();
-                        println!("{}", serde_json::to_string_pretty(&status).unwrap());
+                        match resp.json::<serde_json::Value>().await {
+                            Ok(status) => match serde_json::to_string_pretty(&status) {
+                                Ok(s) => println!("{s}"),
+                                Err(e) => {
+                                    eprintln!("Failed to format response: {e}");
+                                    std::process::exit(1);
+                                }
+                            },
+                            Err(e) => {
+                                eprintln!("Failed to parse response: {e}");
+                                std::process::exit(1);
+                            }
+                        }
                     } else {
                         eprintln!("Error: HTTP {}", resp.status());
                         std::process::exit(1);
