@@ -39,37 +39,38 @@ pub async fn send_relay_request(
 ) -> Result<quinn::RecvStream, RelayError> {
     let (mut send, recv) = conn.open_bi().await?;
 
-    // Send header line
-    let mut header_bytes = serde_json::to_vec(header)?;
+    let header_json = serde_json::to_vec(header)?;
+    let mut header_bytes = Vec::with_capacity(header_json.len() + 1);
+    header_bytes.extend_from_slice(&header_json);
     header_bytes.push(b'\n');
     send.write_all(&header_bytes).await?;
 
-    // Send request body
     send.write_all(body).await?;
     send.finish()?;
 
     Ok(recv)
 }
 
-/// Handle an incoming relay request from a peer.
+/// Handle an incoming relay request from a peer using a shared HTTP client.
 /// Reads the header and body, forwards to local Ollama, streams response back.
 pub async fn handle_relay_request(
     send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     ollama_url: &str,
+    client: &reqwest::Client,
 ) -> Result<(), RelayError> {
     let data = recv.read_to_end(32 * 1024 * 1024).await?;
-    handle_relay_request_data(send, &data, ollama_url).await
+    handle_relay_request_data(send, &data, ollama_url, client).await
 }
 
-/// Handle a relay request from pre-read data.
+/// Handle a relay request from pre-read data using a shared HTTP client.
 /// Used when stream type detection has already consumed the data.
 pub async fn handle_relay_request_data(
     mut send: quinn::SendStream,
     data: &[u8],
     ollama_url: &str,
+    client: &reqwest::Client,
 ) -> Result<(), RelayError> {
-    // Split header (first line) from body
     let newline_pos = data
         .iter()
         .position(|&b| b == b'\n')
@@ -83,7 +84,8 @@ pub async fn handle_relay_request_data(
         other => return Err(RelayError::Upstream(format!("Unknown method: {other}"))),
     };
 
-    let client = reqwest::Client::new();
+    tracing::debug!(method = %header.method, stream = header.stream, "relaying request to ollama");
+
     let resp = client
         .post(&endpoint)
         .header("Content-Type", "application/json")
