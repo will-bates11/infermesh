@@ -99,11 +99,7 @@ impl PeerMetrics {
         let failures = self.failures.load(Ordering::Relaxed);
         let total = successes + failures;
 
-        let failure_penalty = if total > 0 {
-            (failures * 1000) / total
-        } else {
-            0
-        };
+        let failure_penalty = (failures * 1000).checked_div(total).unwrap_or(0);
 
         latency + (active * 200) + failure_penalty
     }
