@@ -22,11 +22,11 @@ QUIC runs over UDP, so make sure your firewall allows UDP traffic on the mesh po
 Run two nodes on different ports:
 
 ```bash
-# Terminal 1 — Node A
+# Terminal 1 - Node A
 meshgpu init
 meshgpu start --port 8080 --mesh-port 9990
 
-# Terminal 2 — Node B
+# Terminal 2 - Node B
 meshgpu --data-dir ~/.meshgpu-b init
 meshgpu --data-dir ~/.meshgpu-b start --port 8081 --mesh-port 9991
 
@@ -65,7 +65,7 @@ meshgpu invite create --addr 192.168.1.100:9990
 
 ```bash
 # Machine B
-meshgpu start --port 8080 --mesh-port 9990 --connect "mesh-..."
+meshgpu start --port 8080 --mesh-port 9990 --connect "mesh2-..."
 ```
 
 ### Firewall
@@ -86,6 +86,53 @@ netsh advfirewall firewall add rule name="MeshGPU" dir=in action=allow protocol=
 
 ---
 
+## NAT Traversal and Port Forwarding
+
+MeshGPU uses QUIC over UDP. QUIC is designed to work through many types of NAT, but depending on your network configuration you may need additional steps.
+
+### When NAT traversal works without extra setup
+
+- **Same LAN:** Two machines on the same subnet can always reach each other directly. No port forwarding is needed.
+- **Endpoint-independent NAT (full-cone NAT):** Common on home routers. QUIC typically works through this automatically.
+
+### When you need port forwarding
+
+If one node is behind NAT and you want to accept incoming connections from nodes outside your LAN, you must forward the mesh UDP port to your machine.
+
+**Router configuration (example):**
+
+1. Assign a static local IP to your machine (e.g., 192.168.1.100).
+2. In your router admin panel, add a UDP port forwarding rule:
+   - External port: 9990 (or any port you choose)
+   - Internal IP: 192.168.1.100
+   - Internal port: 9990
+3. Find your public IP (`curl ifconfig.me`) and use it when creating an invite:
+
+```bash
+meshgpu invite create --addr <your-public-ip>:9990
+```
+
+> **Note:** Invite codes encode the address you specify with `--addr`. This is the address remote peers will attempt to connect to. Always use the address reachable from the other machine - LAN IP for local connections, public IP (with port forwarding) for remote connections.
+
+### Symmetric NAT
+
+Symmetric NAT (common on corporate networks and some mobile providers) can block direct QUIC connections. In this case:
+
+- Put both nodes on a VPN (WireGuard, Tailscale, etc.) and use VPN addresses in invites.
+- Use a cloud VM as an intermediary node that both machines can reach.
+
+### QUIC UDP considerations
+
+QUIC uses UDP, which is stateless. Some firewalls and network appliances:
+
+- **Block UDP by default:** Ensure UDP is explicitly allowed on the mesh port.
+- **Apply short idle timeouts to UDP flows:** MeshGPU sends QUIC keep-alive packets every 10 seconds to prevent this.
+- **Throttle or QoS UDP traffic:** QUIC is resilient to packet loss and reordering, so throttling typically degrades performance rather than breaking connectivity.
+
+If UDP is completely blocked on your network, MeshGPU currently has no fallback. TCP-based transport is not supported.
+
+---
+
 ## Multiple Peers
 
 MeshGPU supports connecting to multiple peers. Each node can connect to any number of other nodes.
@@ -102,7 +149,7 @@ meshgpu --data-dir ~/.meshgpu-b start --port 8081 --mesh-port 9991 --connect "$I
 meshgpu --data-dir ~/.meshgpu-c start --port 8082 --mesh-port 9992 --connect "$INVITE_A"
 ```
 
-> **Note:** Currently, peers are connected point-to-point. If Node B connects to Node A, Node B can access Node A's models, and Node A can access Node B's models. But Node C connecting to Node A does not automatically get access to Node B's models — Node C would need to connect to Node B separately.
+> **Note:** Currently, peers are connected point-to-point. If Node B connects to Node A, Node B can access Node A's models, and Node A can access Node B's models. But Node C connecting to Node A does not automatically get access to Node B's models - Node C would need to connect to Node B separately.
 
 ---
 
@@ -111,10 +158,10 @@ meshgpu --data-dir ~/.meshgpu-c start --port 8082 --mesh-port 9992 --connect "$I
 Once two nodes have connected, their addresses are saved to `peers.json`. On restart, each node automatically attempts to reconnect to its saved peers.
 
 ```bash
-# First run — connect via invite
-meshgpu start --connect "mesh-..."
+# First run - connect via invite
+meshgpu start --connect "mesh2-..."
 
-# Subsequent runs — auto-reconnects (no --connect needed)
+# Subsequent runs - auto-reconnects (no --connect needed)
 meshgpu start
 ```
 
@@ -134,17 +181,20 @@ If a peer becomes unreachable, the connection will be detected as closed within 
 
 ## Invite Code Format
 
-Invite codes encode a peer's address and public key:
+Invite codes encode a peer's address, public key, and expiry time:
 
 ```
-mesh-<base58(4-byte IPv4 + 2-byte port + 32-byte Ed25519 pubkey)>
+mesh2-<base58([4-byte IPv4][2-byte port][32-byte Ed25519 pubkey][8-byte expiry][1-byte checksum])>
 ```
 
-Example: `mesh-Kne5ccS5LdR5FTsGDUhgzokt2dKZK2vM8WQ1sx17tq3HvnP4BRaK`
+Example: `mesh2-Kne5ccS5LdR5FTsGDUhgzokt2dKZK2vM8WQ1sx17tq3HvnP4BRaK`
 
-The public key in the invite is used to verify the peer's identity during the QUIC handshake. If someone intercepts the invite and tries to impersonate the peer, the connection will be rejected.
+- **IPv4 only:** Invite codes currently support IPv4 addresses only.
+- **Expiry:** By default, invite codes expire after 24 hours. Use `--expires-hours` to customize.
+- **Checksum:** A single XOR byte at the end allows typo detection.
+- **Identity pinning:** The Ed25519 public key in the invite is used to verify the peer's identity during the QUIC handshake. An intercepted invite cannot be used to impersonate the target peer.
 
-> **Limitation:** Invite codes currently only support IPv4 addresses.
+Legacy `mesh-` prefixed codes (no expiry, no checksum) are still accepted for backward compatibility.
 
 ---
 
@@ -169,3 +219,11 @@ The port is still held by a previous process. Wait a few seconds for the OS to r
 ### Models not routing through mesh
 
 MeshGPU tries local Ollama first. If the model exists locally, it will always be served locally. Mesh routing only activates when the local Ollama doesn't have the requested model (or is unreachable).
+
+### Invite code rejected as expired
+
+Invite codes expire after 24 hours by default. Generate a new one with `meshgpu invite create`. To create a longer-lived invite, use `--expires-hours`:
+
+```bash
+meshgpu invite create --addr 192.168.1.100:9990 --expires-hours 168
+```

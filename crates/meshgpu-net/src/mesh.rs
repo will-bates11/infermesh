@@ -333,11 +333,6 @@ impl Mesh {
         candidates
     }
 
-    /// Find the single best peer for a model (convenience wrapper).
-    pub async fn find_peer_for_model(&self, model: &str) -> Option<ConnectedPeer> {
-        self.find_peers_for_model(model).await.into_iter().next()
-    }
-
     /// Get list of all models available across the mesh.
     pub async fn all_mesh_models(&self) -> Vec<(String, String)> {
         let peers = self.peers.read().await;
@@ -516,19 +511,6 @@ impl Mesh {
         let mut map = (**guard).clone();
         map.remove(key);
         *guard = Arc::new(map);
-    }
-
-    /// Remove peers by public key and save updated peers file.
-    pub async fn remove_peers(&self, keys: &[[u8; 32]]) {
-        {
-            let mut guard = self.peers.write().await;
-            let mut map = (**guard).clone();
-            for key in keys {
-                map.remove(key);
-            }
-            *guard = Arc::new(map);
-        }
-        self.save_peers().await;
     }
 
     /// Attempt to reconnect a single previously-connected peer.

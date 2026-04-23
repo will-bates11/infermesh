@@ -1,0 +1,116 @@
+# MeshGPU Security Model
+
+This document describes the security architecture of MeshGPU: what is protected, how, and what is explicitly out of scope.
+
+---
+
+## Design Goals
+
+MeshGPU is designed for **trusted groups of users who want to share GPU resources** over a local network or the internet without a central server. The security model is built around:
+
+1. **Peer identity verification** - You connect only to the specific peer you invited.
+2. **Encrypted transit** - All mesh traffic is encrypted in transit.
+3. **Explicit allowlisting** - No peer can join your mesh without your explicit action.
+4. **Optional API authentication** - The HTTP API can require a Bearer token.
+
+---
+
+## Transport Security: mTLS over QUIC
+
+All peer-to-peer communication uses **QUIC with mutual TLS (mTLS)**:
+
+- Each node generates an **Ed25519 keypair** at `meshgpu init`. The private key is stored in `~/.meshgpu/identity.key` (mode 0o600 on Unix).
+- For each QUIC connection, both sides present a **self-signed TLS certificate** backed by their Ed25519 key.
+- The certificate is verified by checking the embedded public key against the expected peer key, not by a certificate authority. This is sometimes called **key-pinning**.
+- **Both sides authenticate each other** (mTLS). An unauthenticated client cannot open a QUIC stream to a MeshGPU node.
+
+The ALPN protocol identifier is `meshgpu/1`. Connections using a different ALPN are rejected.
+
+---
+
+## Peer Identity: Ed25519
+
+Every node has a permanent Ed25519 identity:
+
+- `meshgpu init` generates a fresh 32-byte Ed25519 signing key.
+- The public key (32 bytes) is the node's identity. Its fingerprint (first 8 bytes, base58-encoded) is displayed by `meshgpu init` and `meshgpu status`.
+- The public key is embedded in invite codes so connecting nodes know exactly who they are connecting to.
+- If the connecting node's certificate does not match the expected public key, the connection is dropped before any data is exchanged.
+
+**Key rotation** is not currently supported. A new identity requires `meshgpu init` in a fresh data directory and re-establishing connections with all peers.
+
+---
+
+## Peer Allowlist
+
+MeshGPU enforces an **explicit peer allowlist**:
+
+- When a node starts, its allowlist is empty.
+- A peer is added to the allowlist only when you explicitly connect to it via `meshgpu start --connect <invite>` or `meshgpu invite accept <invite>`.
+- On reconnect, only previously-saved peers (whose keys are in `~/.meshgpu/peers.json`) are trusted.
+- When the allowlist is empty (fresh node with no saved peers), the node operates in **bootstrap mode** and accepts the first incoming connection. This is intentional to allow the initial pairing to succeed. Once a peer connects, the allowlist is populated.
+
+> **In practice:** An attacker who learns your mesh port but does not have an invite code cannot connect to your node. They cannot impersonate a trusted peer without the peer's private key.
+
+---
+
+## Invite Codes
+
+Invite codes are short-lived, single-use tokens that encode:
+
+- The inviting node's IPv4 address and mesh port.
+- The inviting node's 32-byte Ed25519 public key.
+- An expiry timestamp (default: 24 hours from creation).
+- An XOR checksum byte for typo detection.
+
+Format: `mesh2-<base58(4-byte IP + 2-byte port + 32-byte pubkey + 8-byte expiry + 1-byte checksum)>`
+
+**Security properties:**
+- An invite code that has expired is rejected on decode.
+- An intercepted code can be used to connect to the inviting node (the network location is public information), but the connecting node must then pass the mTLS handshake with a matching keypair - which the attacker does not have.
+- An invite code does not grant access to the inviting node's models without a successful mTLS handshake.
+
+**Limitation:** Invite codes are not single-use in the current implementation. A code can be used multiple times until it expires.
+
+---
+
+## API Authentication
+
+The HTTP API (`/v1/*`) can require a Bearer token:
+
+```toml
+[auth]
+api_key = "your-secret-key"
+```
+
+When set:
+- All `/v1/*` requests must include `Authorization: Bearer <key>`.
+- Requests without a valid key receive `401 Unauthorized` with an OpenAI-format error body.
+- The `/health` and `/metrics` endpoints are always unauthenticated (they expose no sensitive data).
+
+**Without an API key configured**, anyone who can reach the HTTP port can call the API. By default, MeshGPU binds to `127.0.0.1`, so only local processes can reach it. If you bind to `0.0.0.0`, set an API key.
+
+---
+
+## What Is In Scope
+
+- **Peer impersonation:** A node without the correct private key cannot impersonate a trusted peer.
+- **Man-in-the-middle on mesh traffic:** All mesh traffic is encrypted with QUIC/TLS. A passive observer cannot read request or response content.
+- **Unauthorized peer joining:** Without an invite code, an external node cannot join the mesh.
+- **Prompt content privacy:** Inference requests relayed over the mesh are encrypted in transit. The relay node sees the plaintext (it needs to run inference), but the network path does not.
+
+## What Is Out of Scope
+
+- **Compromised peer node:** If a peer node is compromised, it can observe all inference requests it handles. MeshGPU does not provide end-to-end encryption at the application layer beyond the transport.
+- **Denial of service:** A malicious peer with a valid invite can exhaust your GPU or send junk data. MeshGPU does not currently implement rate limiting per peer.
+- **Invite code confidentiality:** Treat invite codes like passwords. Anyone who has the code can connect to your node during its validity window. Do not share invite codes in public channels.
+- **Key storage security:** The private key at `~/.meshgpu/identity.key` is protected by filesystem permissions (0o600 on Unix). If an attacker has read access to your filesystem, they can steal the key. Full-disk encryption is recommended for production deployments.
+- **API key strength:** MeshGPU does not enforce a minimum API key length or complexity. Use a strong random key (e.g., `openssl rand -hex 32`).
+- **Replay attacks on API requests:** The HTTP API does not use request signing or nonces. A captured API request can be replayed if the API key is still valid.
+- **IPv6 mesh connections:** Invite codes only support IPv4. IPv6 addresses in `--addr` are not supported.
+
+---
+
+## Reporting Security Issues
+
+See [SECURITY.md](../SECURITY.md) for the vulnerability disclosure process.

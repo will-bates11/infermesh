@@ -20,6 +20,18 @@ pub enum PeerError {
     StreamClosed,
 }
 
+/// Sanitize a peer-supplied name for safe use in logs and display.
+/// Strips control characters (including ANSI escape sequences) and limits
+/// the name to 64 characters so untrusted peer data cannot corrupt logs.
+pub fn sanitize_peer_name(name: &str) -> String {
+    let s: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+    if s.trim().is_empty() {
+        "unknown".to_string()
+    } else {
+        s
+    }
+}
+
 /// Exchange capabilities with a peer over a QUIC connection.
 /// Opens a bidirectional stream, sends our capabilities, reads theirs.
 pub async fn exchange_capabilities(
@@ -36,7 +48,9 @@ pub async fn exchange_capabilities(
 
     // Read peer's capabilities
     let data = recv.read_to_end(64 * 1024).await?;
-    let peer_caps: CapabilityMessage = serde_json::from_slice(&data)?;
+    let mut peer_caps: CapabilityMessage = serde_json::from_slice(&data)?;
+
+    peer_caps.node_name = sanitize_peer_name(&peer_caps.node_name);
 
     if peer_caps.version != PROTOCOL_VERSION {
         tracing::warn!(
@@ -68,7 +82,9 @@ pub async fn handle_capability_exchange_data(
     data: &[u8],
     our_capabilities: &CapabilityMessage,
 ) -> Result<CapabilityMessage, PeerError> {
-    let peer_caps: CapabilityMessage = serde_json::from_slice(data)?;
+    let mut peer_caps: CapabilityMessage = serde_json::from_slice(data)?;
+
+    peer_caps.node_name = sanitize_peer_name(&peer_caps.node_name);
 
     if peer_caps.version != PROTOCOL_VERSION {
         tracing::warn!(
@@ -86,4 +102,34 @@ pub async fn handle_capability_exchange_data(
     send.finish()?;
 
     Ok(peer_caps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strips_control_chars() {
+        // ESC (\x1b) is a control char and is stripped; printable chars like [31m remain
+        assert_eq!(sanitize_peer_name("hello\x1b[31mworld"), "hello[31mworld");
+        assert_eq!(sanitize_peer_name("node\n1"), "node1");
+        assert_eq!(sanitize_peer_name("node\r\n"), "node");
+    }
+
+    #[test]
+    fn sanitize_truncates_at_64_chars() {
+        let long = "a".repeat(100);
+        assert_eq!(sanitize_peer_name(&long).len(), 64);
+    }
+
+    #[test]
+    fn sanitize_empty_or_whitespace_returns_unknown() {
+        assert_eq!(sanitize_peer_name(""), "unknown");
+        assert_eq!(sanitize_peer_name("   "), "unknown");
+    }
+
+    #[test]
+    fn sanitize_normal_name_unchanged() {
+        assert_eq!(sanitize_peer_name("my-gpu-box"), "my-gpu-box");
+    }
 }
