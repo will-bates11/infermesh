@@ -24,10 +24,7 @@ pub fn create_router(state: AppState) -> Router {
             "/v1/chat/completions",
             post(handlers::chat_completions::chat_completions),
         )
-        .route(
-            "/v1/completions",
-            post(handlers::completions::completions),
-        )
+        .route("/v1/completions", post(handlers::completions::completions))
         .route("/v1/status", get(handlers::status::status))
         .with_state(state)
 }

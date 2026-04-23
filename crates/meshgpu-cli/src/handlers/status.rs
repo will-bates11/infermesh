@@ -1,5 +1,5 @@
-use axum::extract::State;
 use axum::Json;
+use axum::extract::State;
 use meshgpu_net::metrics::MetricsSnapshot;
 use serde::Serialize;
 

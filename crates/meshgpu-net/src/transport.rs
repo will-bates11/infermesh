@@ -35,8 +35,8 @@ pub fn build_server_config(
     identity: &NodeIdentity,
     trusted_keys: Arc<StdRwLock<HashSet<[u8; 32]>>>,
 ) -> Result<quinn::ServerConfig, TransportError> {
-    let node_cert = NodeCert::generate(identity)
-        .map_err(|e| TransportError::Cert(e.to_string()))?;
+    let node_cert =
+        NodeCert::generate(identity).map_err(|e| TransportError::Cert(e.to_string()))?;
 
     let client_verifier = Arc::new(TrustedClientsVerifier { trusted_keys });
     let mut tls_config = rustls::ServerConfig::builder()
@@ -46,8 +46,8 @@ pub fn build_server_config(
 
     tls_config.alpn_protocols = vec![b"meshgpu/1".to_vec()];
 
-    let quic_config = QuicServerConfig::try_from(tls_config)
-        .map_err(|e| TransportError::Tls(e.to_string()))?;
+    let quic_config =
+        QuicServerConfig::try_from(tls_config).map_err(|e| TransportError::Tls(e.to_string()))?;
 
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_config));
 
@@ -64,8 +64,8 @@ pub fn build_client_config(
     identity: &NodeIdentity,
     expected_peer_key: [u8; 32],
 ) -> Result<quinn::ClientConfig, TransportError> {
-    let node_cert = NodeCert::generate(identity)
-        .map_err(|e| TransportError::Cert(e.to_string()))?;
+    let node_cert =
+        NodeCert::generate(identity).map_err(|e| TransportError::Cert(e.to_string()))?;
 
     let verifier = Arc::new(PeerKeyVerifier { expected_peer_key });
 
@@ -77,8 +77,8 @@ pub fn build_client_config(
 
     tls_config.alpn_protocols = vec![b"meshgpu/1".to_vec()];
 
-    let quic_config = QuicClientConfig::try_from(tls_config)
-        .map_err(|e| TransportError::Tls(e.to_string()))?;
+    let quic_config =
+        QuicClientConfig::try_from(tls_config).map_err(|e| TransportError::Tls(e.to_string()))?;
 
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic_config));
 
@@ -195,8 +195,9 @@ impl ClientCertVerifier for TrustedClientsVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, TlsError> {
-        let peer_key = NodeCert::extract_public_key(end_entity)
-            .ok_or_else(|| TlsError::General("cannot extract public key from client cert".into()))?;
+        let peer_key = NodeCert::extract_public_key(end_entity).ok_or_else(|| {
+            TlsError::General("cannot extract public key from client cert".into())
+        })?;
 
         let trusted = self
             .trusted_keys
@@ -226,8 +227,9 @@ impl ClientCertVerifier for TrustedClientsVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        let peer_key = NodeCert::extract_public_key(cert)
-            .ok_or_else(|| TlsError::General("cannot extract public key from client cert".into()))?;
+        let peer_key = NodeCert::extract_public_key(cert).ok_or_else(|| {
+            TlsError::General("cannot extract public key from client cert".into())
+        })?;
         verify_ed25519(&peer_key, message, dss)
     }
 

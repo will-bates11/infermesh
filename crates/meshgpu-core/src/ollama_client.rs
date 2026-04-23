@@ -40,10 +40,7 @@ impl OllamaClient {
         Ok(resp.json().await?)
     }
 
-    pub async fn chat(
-        &self,
-        req: &OllamaChatRequest,
-    ) -> Result<reqwest::Response, OllamaError> {
+    pub async fn chat(&self, req: &OllamaChatRequest) -> Result<reqwest::Response, OllamaError> {
         let resp = self
             .client
             .post(format!("{}/api/chat", self.base_url))
