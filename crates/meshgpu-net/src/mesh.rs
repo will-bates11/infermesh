@@ -48,8 +48,7 @@ impl Mesh {
     ) -> Result<Self, transport::TransportError> {
         let trusted_keys: Arc<StdRwLock<HashSet<[u8; 32]>>> =
             Arc::new(StdRwLock::new(HashSet::new()));
-        let server_config =
-            transport::build_server_config(&identity, Arc::clone(&trusted_keys))?;
+        let server_config = transport::build_server_config(&identity, Arc::clone(&trusted_keys))?;
         let endpoint = transport::create_endpoint(bind_addr, server_config).await?;
 
         let capabilities = CapabilityMessage {
@@ -192,18 +191,14 @@ impl Mesh {
 
                             if is_relay {
                                 if let Err(e) =
-                                    relay::handle_relay_request_data(send, &data, &ollama_url)
-                                        .await
+                                    relay::handle_relay_request_data(send, &data, &ollama_url).await
                                 {
                                     tracing::error!("Error handling relay: {e}");
                                 }
                             } else {
-                                let our_caps =
-                                    mesh_clone.our_capabilities.read().await.clone();
-                                match peer::handle_capability_exchange_data(
-                                    send, &data, &our_caps,
-                                )
-                                .await
+                                let our_caps = mesh_clone.our_capabilities.read().await.clone();
+                                match peer::handle_capability_exchange_data(send, &data, &our_caps)
+                                    .await
                                 {
                                     Ok(peer_caps) => {
                                         tracing::info!(
@@ -212,16 +207,16 @@ impl Mesh {
                                         );
 
                                         // Reject connections where the peer cert cannot be parsed.
-                                        let peer_key = match conn_clone
-                                            .peer_identity()
-                                            .and_then(|certs: Box<dyn std::any::Any>| {
+                                        let peer_key = match conn_clone.peer_identity().and_then(
+                                            |certs: Box<dyn std::any::Any>| {
                                                 let certs = certs
                                                     .downcast::<Vec<CertificateDer<'static>>>()
                                                     .ok()?;
-                                                certs.first().and_then(|c| {
-                                                    NodeCert::extract_public_key(c)
-                                                })
-                                            }) {
+                                                certs
+                                                    .first()
+                                                    .and_then(|c| NodeCert::extract_public_key(c))
+                                            },
+                                        ) {
                                             Some(k) => k,
                                             None => {
                                                 tracing::warn!(
@@ -229,10 +224,8 @@ impl Mesh {
                                                      could not extract peer public key",
                                                     remote_addr
                                                 );
-                                                conn_clone.close(
-                                                    0u32.into(),
-                                                    b"no verifiable identity",
-                                                );
+                                                conn_clone
+                                                    .close(0u32.into(), b"no verifiable identity");
                                                 return;
                                             }
                                         };
@@ -320,8 +313,12 @@ impl Mesh {
         peers
             .values()
             .map(|p| {
-                let models: Vec<String> =
-                    p.capabilities.models.iter().map(|m| m.name.clone()).collect();
+                let models: Vec<String> = p
+                    .capabilities
+                    .models
+                    .iter()
+                    .map(|m| m.name.clone())
+                    .collect();
                 (
                     p.capabilities.node_name.clone(),
                     p.addr,
