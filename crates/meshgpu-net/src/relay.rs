@@ -110,3 +110,77 @@ pub async fn handle_relay_request_data(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_request(method: &str, stream: bool, body: &[u8]) -> Vec<u8> {
+        let header = RelayHeader {
+            method: method.to_string(),
+            stream,
+        };
+        let mut data = serde_json::to_vec(&header).unwrap();
+        data.push(b'\n');
+        data.extend_from_slice(body);
+        data
+    }
+
+    #[test]
+    fn relay_header_chat_roundtrip() {
+        let data = make_request("chat", false, b"{}");
+        let newline = data.iter().position(|&b| b == b'\n').unwrap();
+        let header: RelayHeader = serde_json::from_slice(&data[..newline]).unwrap();
+        assert_eq!(header.method, "chat");
+        assert!(!header.stream);
+    }
+
+    #[test]
+    fn relay_header_generate_stream_roundtrip() {
+        let data = make_request("generate", true, b"{}");
+        let newline = data.iter().position(|&b| b == b'\n').unwrap();
+        let header: RelayHeader = serde_json::from_slice(&data[..newline]).unwrap();
+        assert_eq!(header.method, "generate");
+        assert!(header.stream);
+    }
+
+    #[test]
+    fn invalid_json_header_rejected() {
+        let data = b"not json\n{}";
+        let newline = data.iter().position(|&b| b == b'\n').unwrap();
+        let result: Result<RelayHeader, _> = serde_json::from_slice(&data[..newline]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn missing_stream_field_rejected() {
+        let data = b"{\"method\":\"chat\"}\n{}";
+        let newline = data.iter().position(|&b| b == b'\n').unwrap();
+        let result: Result<RelayHeader, _> = serde_json::from_slice(&data[..newline]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn missing_method_field_rejected() {
+        let data = b"{\"stream\":false}\n{}";
+        let newline = data.iter().position(|&b| b == b'\n').unwrap();
+        let result: Result<RelayHeader, _> = serde_json::from_slice(&data[..newline]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn empty_json_rejected() {
+        let data = b"{}\n{}";
+        let newline = data.iter().position(|&b| b == b'\n').unwrap();
+        let result: Result<RelayHeader, _> = serde_json::from_slice(&data[..newline]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn wrong_types_rejected() {
+        let data = b"{\"method\":123,\"stream\":\"yes\"}\n{}";
+        let newline = data.iter().position(|&b| b == b'\n').unwrap();
+        let result: Result<RelayHeader, _> = serde_json::from_slice(&data[..newline]);
+        assert!(result.is_err());
+    }
+}

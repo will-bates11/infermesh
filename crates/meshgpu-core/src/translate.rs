@@ -89,8 +89,7 @@ pub fn ollama_chat_to_openai(
         usage: Usage {
             prompt_tokens: ollama.prompt_eval_count.unwrap_or(0),
             completion_tokens: ollama.eval_count.unwrap_or(0),
-            total_tokens: ollama.prompt_eval_count.unwrap_or(0)
-                + ollama.eval_count.unwrap_or(0),
+            total_tokens: ollama.prompt_eval_count.unwrap_or(0) + ollama.eval_count.unwrap_or(0),
         },
     }
 }
@@ -140,8 +139,7 @@ pub fn ollama_generate_to_openai(
         usage: Usage {
             prompt_tokens: ollama.prompt_eval_count.unwrap_or(0),
             completion_tokens: ollama.eval_count.unwrap_or(0),
-            total_tokens: ollama.prompt_eval_count.unwrap_or(0)
-                + ollama.eval_count.unwrap_or(0),
+            total_tokens: ollama.prompt_eval_count.unwrap_or(0) + ollama.eval_count.unwrap_or(0),
         },
     }
 }
@@ -160,5 +158,222 @@ pub fn ollama_models_to_openai(tags: &OllamaTagsResponse) -> ModelsResponse {
                 owned_by: "ollama".to_string(),
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_chat_req(
+        model: &str,
+        messages: Vec<ChatMessage>,
+        stream: bool,
+    ) -> ChatCompletionRequest {
+        ChatCompletionRequest {
+            model: model.to_string(),
+            messages,
+            stream: Some(stream),
+            temperature: None,
+            top_p: None,
+            n: None,
+            max_tokens: None,
+            stop: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            user: None,
+        }
+    }
+
+    fn make_chat_msg(role: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            role: role.to_string(),
+            content: Some(content.to_string()),
+        }
+    }
+
+    fn make_ollama_chat_resp(
+        content: &str,
+        done_reason: Option<&str>,
+        prompt_tokens: u32,
+        eval_tokens: u32,
+    ) -> OllamaChatResponse {
+        OllamaChatResponse {
+            model: "llama3:8b".to_string(),
+            message: OllamaChatMessage {
+                role: "assistant".to_string(),
+                content: content.to_string(),
+            },
+            done: true,
+            done_reason: done_reason.map(|s| s.to_string()),
+            prompt_eval_count: Some(prompt_tokens),
+            eval_count: Some(eval_tokens),
+        }
+    }
+
+    #[test]
+    fn chat_request_maps_model_and_messages() {
+        let req = make_chat_req("llama3:8b", vec![make_chat_msg("user", "hello")], false);
+        let ollama = chat_request_to_ollama(&req, false);
+        assert_eq!(ollama.model, "llama3:8b");
+        assert_eq!(ollama.messages.len(), 1);
+        assert_eq!(ollama.messages[0].role, "user");
+        assert_eq!(ollama.messages[0].content, "hello");
+        assert!(!ollama.stream);
+    }
+
+    #[test]
+    fn chat_request_stream_flag_propagated() {
+        let req = make_chat_req("m", vec![make_chat_msg("user", "hi")], true);
+        let ollama = chat_request_to_ollama(&req, true);
+        assert!(ollama.stream);
+    }
+
+    #[test]
+    fn chat_request_null_content_becomes_empty_string() {
+        let req = ChatCompletionRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: None,
+            }],
+            stream: None,
+            temperature: None,
+            top_p: None,
+            n: None,
+            max_tokens: None,
+            stop: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            user: None,
+        };
+        let ollama = chat_request_to_ollama(&req, false);
+        assert_eq!(ollama.messages[0].content, "");
+    }
+
+    #[test]
+    fn ollama_chat_finish_reason_stop() {
+        let ollama_resp = make_ollama_chat_resp("hi", Some("stop"), 10, 5);
+        let resp = ollama_chat_to_openai(&ollama_resp, "id1", 0);
+        assert_eq!(resp.choices[0].finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn ollama_chat_finish_reason_length() {
+        let ollama_resp = make_ollama_chat_resp("hi", Some("length"), 10, 5);
+        let resp = ollama_chat_to_openai(&ollama_resp, "id1", 0);
+        assert_eq!(resp.choices[0].finish_reason.as_deref(), Some("length"));
+    }
+
+    #[test]
+    fn ollama_chat_finish_reason_none_defaults_to_stop() {
+        let ollama_resp = make_ollama_chat_resp("hi", None, 10, 5);
+        let resp = ollama_chat_to_openai(&ollama_resp, "id1", 0);
+        assert_eq!(resp.choices[0].finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn ollama_chat_finish_reason_unknown_defaults_to_stop() {
+        let ollama_resp = make_ollama_chat_resp("hi", Some("timeout"), 10, 5);
+        let resp = ollama_chat_to_openai(&ollama_resp, "id1", 0);
+        assert_eq!(resp.choices[0].finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn ollama_chat_usage_tokens_sum() {
+        let ollama_resp = make_ollama_chat_resp("hi", Some("stop"), 100, 50);
+        let resp = ollama_chat_to_openai(&ollama_resp, "id1", 0);
+        assert_eq!(resp.usage.prompt_tokens, 100);
+        assert_eq!(resp.usage.completion_tokens, 50);
+        assert_eq!(resp.usage.total_tokens, 150);
+    }
+
+    #[test]
+    fn stop_single_converts_to_vec() {
+        let req = ChatCompletionRequest {
+            model: "m".to_string(),
+            messages: vec![],
+            stream: None,
+            temperature: None,
+            top_p: None,
+            n: None,
+            max_tokens: None,
+            stop: Some(Stop::Single("</s>".to_string())),
+            presence_penalty: None,
+            frequency_penalty: None,
+            user: None,
+        };
+        let ollama = chat_request_to_ollama(&req, false);
+        assert_eq!(ollama.options.unwrap().stop, Some(vec!["</s>".to_string()]));
+    }
+
+    #[test]
+    fn stop_multiple_converts_to_vec() {
+        let req = ChatCompletionRequest {
+            model: "m".to_string(),
+            messages: vec![],
+            stream: None,
+            temperature: None,
+            top_p: None,
+            n: None,
+            max_tokens: None,
+            stop: Some(Stop::Multiple(vec![
+                "<|end|>".to_string(),
+                "</s>".to_string(),
+            ])),
+            presence_penalty: None,
+            frequency_penalty: None,
+            user: None,
+        };
+        let ollama = chat_request_to_ollama(&req, false);
+        let stops = ollama.options.unwrap().stop.unwrap();
+        assert_eq!(stops.len(), 2);
+    }
+
+    #[test]
+    fn completion_request_maps_model_and_prompt() {
+        let req = CompletionRequest {
+            model: "codellama".to_string(),
+            prompt: "fn main".to_string(),
+            stream: Some(false),
+            temperature: None,
+            top_p: None,
+            n: None,
+            max_tokens: None,
+            stop: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            user: None,
+        };
+        let ollama = completion_request_to_ollama(&req, false);
+        assert_eq!(ollama.model, "codellama");
+        assert_eq!(ollama.prompt, "fn main");
+    }
+
+    #[test]
+    fn models_list_conversion() {
+        let tags = OllamaTagsResponse {
+            models: vec![
+                OllamaModel {
+                    name: "llama3:8b".to_string(),
+                    model: None,
+                    modified_at: None,
+                    size: None,
+                    details: None,
+                },
+                OllamaModel {
+                    name: "mistral".to_string(),
+                    model: None,
+                    modified_at: None,
+                    size: None,
+                    details: None,
+                },
+            ],
+        };
+        let resp = ollama_models_to_openai(&tags);
+        assert_eq!(resp.data.len(), 2);
+        assert_eq!(resp.data[0].id, "llama3:8b");
+        assert_eq!(resp.data[1].id, "mistral");
+        assert_eq!(resp.object, "list");
     }
 }
