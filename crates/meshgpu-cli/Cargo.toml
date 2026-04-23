@@ -32,3 +32,4 @@ reqwest = { workspace = true }
 uuid = { workspace = true }
 rustls = { workspace = true }
 bs58 = { workspace = true }
+prometheus = { workspace = true }

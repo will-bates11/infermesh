@@ -49,7 +49,7 @@ pub async fn chat_completions(
     if let (Some(mesh), Err((status, _))) = (&state.mesh, &local_result)
         && *status == StatusCode::NOT_FOUND
     {
-        tracing::info!("Local Ollama failed for '{}', trying mesh peers", req.model);
+        tracing::info!(model = %req.model, "local Ollama failed, trying mesh peers");
         return handle_mesh_chat(mesh, &req, stream).await;
     }
 
@@ -154,8 +154,8 @@ async fn handle_streaming(
 
         tokio::pin!(byte_stream);
 
-        // Raw byte buffer to avoid splitting multi-byte UTF-8 sequences across chunks.
-        let mut buffer: Vec<u8> = Vec::new();
+        // Pre-allocated byte buffer to avoid splitting multi-byte UTF-8 sequences across chunks.
+        let mut buffer: Vec<u8> = Vec::with_capacity(8192);
 
         while let Some(chunk_result) = byte_stream.next().await {
             let bytes = match chunk_result {
@@ -274,10 +274,10 @@ async fn handle_mesh_chat(
 
     for peer in &peers {
         tracing::info!(
-            "Trying '{}' on peer '{}' (score={})",
-            req.model,
-            peer.capabilities.node_name,
-            peer.metrics.score()
+            model = %req.model,
+            peer = %peer.capabilities.node_name,
+            score = peer.metrics.score(),
+            "trying model on peer"
         );
 
         let guard = peer.metrics.start_request();
@@ -290,9 +290,9 @@ async fn handle_mesh_chat(
             Err(e) => {
                 peer.metrics.record_failure(guard);
                 tracing::warn!(
-                    "Peer '{}' failed: {}",
-                    peer.capabilities.node_name,
-                    e.1.error.message
+                    peer = %peer.capabilities.node_name,
+                    error = %e.1.error.message,
+                    "peer failed"
                 );
                 last_error = Some(e);
             }
@@ -349,8 +349,8 @@ async fn try_mesh_chat_peer(
 
     if stream {
         let stream = async_stream::stream! {
-            // Raw byte buffer to avoid splitting multi-byte UTF-8 sequences.
-            let mut buffer: Vec<u8> = Vec::new();
+            // Pre-allocated buffers to avoid reallocation on first use.
+            let mut buffer: Vec<u8> = Vec::with_capacity(8192);
             let mut raw_buf = vec![0u8; 8192];
             // Delay the role chunk until the peer starts responding so we do
             // not commit output before confirming the peer is actually alive.
