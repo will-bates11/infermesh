@@ -3,13 +3,14 @@ mod proxy;
 
 use clap::Parser;
 use meshgpu_core::capability::ModelCapability;
+use meshgpu_core::config::Config;
 use meshgpu_core::ollama_client::OllamaClient;
 use meshgpu_crypto::identity::NodeIdentity;
 use meshgpu_crypto::invite::InviteData;
 use meshgpu_net::mesh::Mesh;
 use proxy::AppState;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn default_data_dir() -> PathBuf {
@@ -23,7 +24,7 @@ fn default_data_dir() -> PathBuf {
 #[derive(Parser)]
 #[command(
     name = "meshgpu",
-    about = "MeshGPU — Peer-to-peer inference sharing for local AI",
+    about = "MeshGPU -- Peer-to-peer inference sharing for local AI",
     version
 )]
 struct Cli {
@@ -45,18 +46,18 @@ enum Commands {
     },
     /// Start the MeshGPU daemon (proxy + mesh listener)
     Start {
-        /// HTTP proxy port
-        #[arg(short, long, default_value = "8080")]
-        port: u16,
-        /// HTTP proxy host
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
+        /// HTTP proxy port (overrides meshgpu.toml)
+        #[arg(short, long)]
+        port: Option<u16>,
+        /// HTTP proxy host (overrides meshgpu.toml)
+        #[arg(long)]
+        host: Option<String>,
         /// QUIC mesh port
         #[arg(long, default_value = "9990")]
         mesh_port: u16,
-        /// Ollama server URL
-        #[arg(long, default_value = "http://localhost:11434")]
-        ollama_url: String,
+        /// Ollama server URL (overrides meshgpu.toml)
+        #[arg(long)]
+        ollama_url: Option<String>,
         /// Connect to a peer on start (invite code)
         #[arg(long)]
         connect: Option<String>,
@@ -68,12 +69,15 @@ enum Commands {
     },
     /// Start only the OpenAI-compatible proxy (no mesh)
     Proxy {
-        #[arg(short, long, default_value = "8080")]
-        port: u16,
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        #[arg(long, default_value = "http://localhost:11434")]
-        ollama_url: String,
+        /// HTTP proxy port (overrides meshgpu.toml)
+        #[arg(short, long)]
+        port: Option<u16>,
+        /// HTTP proxy host (overrides meshgpu.toml)
+        #[arg(long)]
+        host: Option<String>,
+        /// Ollama server URL (overrides meshgpu.toml)
+        #[arg(long)]
+        ollama_url: Option<String>,
     },
     /// Check available models (local + mesh)
     Models {
@@ -106,23 +110,16 @@ enum InviteAction {
     },
 }
 
-impl Cli {
-    fn data_dir(&self) -> PathBuf {
-        self.data_dir.clone().unwrap_or_else(default_data_dir)
-    }
+fn data_dir_of(cli: &Cli) -> PathBuf {
+    cli.data_dir.clone().unwrap_or_else(default_data_dir)
+}
 
-    fn identity_path(&self) -> PathBuf {
-        self.data_dir().join("identity.key")
-    }
-
-    fn load_identity(&self) -> NodeIdentity {
-        let path = self.identity_path();
-        match NodeIdentity::load(&path) {
-            Ok(id) => id,
-            Err(_) => {
-                eprintln!("Error: No identity found. Run `meshgpu init` first.");
-                std::process::exit(1);
-            }
+fn load_identity(identity_path: &Path) -> NodeIdentity {
+    match NodeIdentity::load(identity_path) {
+        Ok(id) => id,
+        Err(_) => {
+            eprintln!("Error: No identity found. Run `meshgpu init` first.");
+            std::process::exit(1);
         }
     }
 }
@@ -143,12 +140,12 @@ async fn main() {
         .init();
 
     let cli = Cli::parse();
+    // Compute data_dir before destructuring cli.command to avoid partial-move issues.
+    let data_dir = data_dir_of(&cli);
+    let identity_path = data_dir.join("identity.key");
 
     match cli.command {
         Commands::Init { name: _ } => {
-            let data_dir = cli.data_dir();
-            let identity_path = cli.identity_path();
-
             if identity_path.exists() {
                 let identity = NodeIdentity::load(&identity_path).unwrap();
                 eprintln!("Identity already exists at {}", identity_path.display());
@@ -158,7 +155,7 @@ async fn main() {
 
             let identity = NodeIdentity::generate();
             std::fs::create_dir_all(&data_dir).unwrap();
-            identity.save(&identity_path).unwrap();
+            identity.save(&identity_path).await.unwrap();
 
             eprintln!("MeshGPU node initialized!");
             eprintln!("  Data dir: {}", data_dir.display());
@@ -169,12 +166,18 @@ async fn main() {
 
         Commands::Start {
             port,
-            ref host,
+            host,
             mesh_port,
-            ref ollama_url,
-            ref connect,
+            ollama_url,
+            connect,
         } => {
-            let identity = cli.load_identity();
+            let config = Config::load_or_default(&data_dir);
+
+            let port = port.unwrap_or(config.proxy.port);
+            let host = host.unwrap_or(config.proxy.host);
+            let ollama_url = ollama_url.unwrap_or(config.ollama.url);
+
+            let identity = load_identity(&identity_path);
             eprintln!("Node fingerprint: {}", identity.fingerprint());
 
             let ollama_client = OllamaClient::new(&ollama_url);
@@ -215,10 +218,15 @@ async fn main() {
 
             // Start mesh
             let mesh_bind: SocketAddr = format!("0.0.0.0:{mesh_port}").parse().unwrap();
-            let mesh =
-                Mesh::new(identity, mesh_bind, node_name, ollama_url.clone(), Some(cli.data_dir()))
-                    .await
-                    .unwrap();
+            let mesh = Mesh::new(
+                identity,
+                mesh_bind,
+                node_name,
+                ollama_url.clone(),
+                Some(data_dir),
+            )
+            .await
+            .unwrap();
             mesh.update_capabilities(local_models).await;
 
             // Reconnect to saved peers
@@ -226,7 +234,7 @@ async fn main() {
 
             // Connect to specified peer if --connect provided
             if let Some(invite_code) = connect {
-                let invite = InviteData::decode(invite_code).unwrap_or_else(|e| {
+                let invite = InviteData::decode(&invite_code).unwrap_or_else(|e| {
                     eprintln!("Invalid invite code: {e}");
                     std::process::exit(1);
                 });
@@ -273,12 +281,11 @@ async fn main() {
             axum::serve(listener, app).await.unwrap();
         }
 
-        Commands::Invite { ref action } => match action {
+        Commands::Invite { action } => match action {
             InviteAction::Create { addr } => {
-                let identity = cli.load_identity();
+                let identity = load_identity(&identity_path);
 
                 let advertise_addr: SocketAddr = addr
-                    .clone()
                     .unwrap_or_else(|| "127.0.0.1:9990".to_string())
                     .parse()
                     .unwrap_or_else(|_| {
@@ -295,7 +302,7 @@ async fn main() {
                 println!("{code}");
             }
             InviteAction::Accept { code } => {
-                let identity = cli.load_identity();
+                let identity = load_identity(&identity_path);
 
                 let invite = InviteData::decode(&code).unwrap_or_else(|e| {
                     eprintln!("Invalid invite code: {e}");
@@ -345,6 +352,12 @@ async fn main() {
             host,
             ollama_url,
         } => {
+            let config = Config::load_or_default(&data_dir);
+
+            let port = port.unwrap_or(config.proxy.port);
+            let host = host.unwrap_or(config.proxy.host);
+            let ollama_url = ollama_url.unwrap_or(config.ollama.url);
+
             let client = OllamaClient::new(&ollama_url);
             match client.list_models().await {
                 Ok(tags) => {
@@ -397,7 +410,7 @@ async fn main() {
             }
         }
 
-        Commands::Status { ref host, port } => {
+        Commands::Status { host, port } => {
             let url = format!("http://{host}:{port}/v1/status");
             let client = reqwest::Client::new();
             match client.get(&url).send().await {

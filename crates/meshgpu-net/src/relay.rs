@@ -54,13 +54,21 @@ pub async fn send_relay_request(
 /// Handle an incoming relay request from a peer.
 /// Reads the header and body, forwards to local Ollama, streams response back.
 pub async fn handle_relay_request(
-    mut send: quinn::SendStream,
+    send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     ollama_url: &str,
 ) -> Result<(), RelayError> {
-    // Read the full request
-    let data = recv.read_to_end(1024 * 1024).await?;
+    let data = recv.read_to_end(32 * 1024 * 1024).await?;
+    handle_relay_request_data(send, &data, ollama_url).await
+}
 
+/// Handle a relay request from pre-read data.
+/// Used when stream type detection has already consumed the data.
+pub async fn handle_relay_request_data(
+    mut send: quinn::SendStream,
+    data: &[u8],
+    ollama_url: &str,
+) -> Result<(), RelayError> {
     // Split header (first line) from body
     let newline_pos = data
         .iter()

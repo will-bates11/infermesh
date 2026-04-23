@@ -48,14 +48,22 @@ pub async fn handle_capability_exchange(
     mut recv: quinn::RecvStream,
     our_capabilities: &CapabilityMessage,
 ) -> Result<CapabilityMessage, PeerError> {
-    // Read peer's capabilities
     let data = recv.read_to_end(64 * 1024).await?;
-    let peer_caps: CapabilityMessage = serde_json::from_slice(&data)?;
+    handle_capability_exchange_data(send, &data, our_capabilities).await
+}
+
+/// Handle capability exchange from pre-read data.
+/// Used when stream type detection has already consumed the data.
+pub async fn handle_capability_exchange_data(
+    mut send: quinn::SendStream,
+    data: &[u8],
+    our_capabilities: &CapabilityMessage,
+) -> Result<CapabilityMessage, PeerError> {
+    let peer_caps: CapabilityMessage = serde_json::from_slice(data)?;
 
     // Send ours back
     let mut msg = serde_json::to_vec(our_capabilities)?;
     msg.push(b'\n');
-    let mut send = send;
     send.write_all(&msg).await?;
     send.finish()?;
 
