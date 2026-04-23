@@ -81,4 +81,22 @@ impl OllamaClient {
         }
         Ok(resp)
     }
+
+    pub async fn embed(
+        &self,
+        req: &OllamaEmbedRequest,
+    ) -> Result<OllamaEmbedResponse, OllamaError> {
+        let resp = self
+            .client
+            .post(format!("{}/api/embed", self.base_url))
+            .json(req)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(OllamaError::Api { status, body });
+        }
+        Ok(resp.json().await?)
+    }
 }

@@ -4,6 +4,7 @@ use crate::peers_file::{PeersFile, SavedPeer};
 use crate::relay;
 use crate::transport;
 use meshgpu_core::capability::{CapabilityMessage, ModelCapability};
+use meshgpu_core::translate::models_match;
 use meshgpu_crypto::certs::NodeCert;
 use meshgpu_crypto::identity::NodeIdentity;
 use meshgpu_crypto::invite::InviteData;
@@ -57,6 +58,7 @@ impl Mesh {
             node_name,
             models: Vec::new(),
             accepting_requests: true,
+            version: meshgpu_core::capability::PROTOCOL_VERSION,
         };
 
         Ok(Self {
@@ -291,13 +293,17 @@ impl Mesh {
     }
 
     /// Find peers that have the given model, sorted by routing score (best first).
+    /// Model names are normalized so `llama3.2` and `llama3.2:latest` match.
     pub async fn find_peers_for_model(&self, model: &str) -> Vec<ConnectedPeer> {
         let peers = self.peers.read().await;
         let mut candidates: Vec<ConnectedPeer> = peers
             .values()
             .filter(|p| {
                 p.capabilities.accepting_requests
-                    && p.capabilities.models.iter().any(|m| m.name == model)
+                    && p.capabilities
+                        .models
+                        .iter()
+                        .any(|m| models_match(&m.name, model))
             })
             .cloned()
             .collect();
@@ -437,10 +443,7 @@ impl Mesh {
 
         for saved in to_reconnect {
             let mesh_clone = self.clone();
-            let invite = InviteData {
-                addr: saved.addr,
-                public_key: saved.public_key,
-            };
+            let invite = InviteData::new(saved.addr, saved.public_key);
             let name = saved.node_name;
             let addr = saved.addr;
 
@@ -483,6 +486,13 @@ impl Mesh {
         self.peers.read().await.clone()
     }
 
+    /// Remove a peer from the active peers map without touching the peers file.
+    /// Used by the health monitor when scheduling a reconnect attempt; the
+    /// peers file is updated separately depending on reconnect outcome.
+    pub async fn remove_peer_active_only(&self, key: &[u8; 32]) {
+        self.peers.write().await.remove(key);
+    }
+
     /// Remove peers by public key and save updated peers file.
     pub async fn remove_peers(&self, keys: &[[u8; 32]]) {
         let mut peers = self.peers.write().await;
@@ -491,6 +501,57 @@ impl Mesh {
         }
         drop(peers);
         self.save_peers().await;
+    }
+
+    /// Attempt to reconnect a single previously-connected peer.
+    /// Returns true if the reconnect succeeded.
+    pub async fn try_reconnect(
+        &self,
+        addr: std::net::SocketAddr,
+        public_key: [u8; 32],
+        timeout: std::time::Duration,
+    ) -> bool {
+        let invite = InviteData::new(addr, public_key);
+        match tokio::time::timeout(timeout, self.connect_to_peer_inner(&invite)).await {
+            Ok(Ok(())) => {
+                self.save_peers().await;
+                true
+            }
+            Ok(Err(e)) => {
+                tracing::debug!("Reconnect attempt failed: {e}");
+                false
+            }
+            Err(_) => {
+                tracing::debug!("Reconnect attempt timed out");
+                false
+            }
+        }
+    }
+
+    /// Persist a peer's info to the saved peers file even if the peer is not
+    /// currently active. Used by the health monitor to keep disconnected peers
+    /// in the file so they are retried on the next cycle.
+    pub async fn retain_peer_in_file(
+        &self,
+        addr: std::net::SocketAddr,
+        public_key: [u8; 32],
+        node_name: &str,
+    ) {
+        let Some(ref data_dir) = self.data_dir else {
+            return;
+        };
+        let path = PeersFile::default_path(data_dir);
+
+        // Load, merge (deduplicated), then save.
+        let mut file = PeersFile::load(&path).await.unwrap_or_default();
+        file.add_peer(SavedPeer {
+            addr,
+            public_key,
+            node_name: node_name.to_string(),
+        });
+        if let Err(e) = file.save(&path).await {
+            tracing::error!("Failed to persist disconnected peer: {e}");
+        }
     }
 
     /// Get the count of connected peers.

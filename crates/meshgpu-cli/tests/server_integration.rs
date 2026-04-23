@@ -1,6 +1,6 @@
 use axum::Router;
 use axum::routing::get;
-use meshgpu::proxy::{AppState, create_router};
+use meshgpu::proxy::{AppState, RouterConfig, create_router_with_config};
 use meshgpu_core::ollama_client::OllamaClient;
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
@@ -13,6 +13,7 @@ fn no_mesh_state(ollama_url: &str) -> AppState {
     AppState {
         ollama: OllamaClient::new(ollama_url),
         mesh: None,
+        api_key: None,
     }
 }
 
@@ -20,7 +21,12 @@ fn no_mesh_state(ollama_url: &str) -> AppState {
 async fn test_health_endpoint_returns_200_ok() {
     init_crypto();
     let state = no_mesh_state("http://localhost:11434");
-    let app = create_router(state);
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -36,7 +42,12 @@ async fn test_health_endpoint_returns_200_ok() {
 async fn test_chat_completions_ollama_unreachable_returns_openai_error_schema() {
     init_crypto();
     let state = no_mesh_state("http://127.0.0.1:1");
-    let app = create_router(state);
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -69,7 +80,12 @@ async fn test_chat_completions_ollama_unreachable_returns_openai_error_schema() 
 async fn test_completions_ollama_unreachable_returns_openai_error_schema() {
     init_crypto();
     let state = no_mesh_state("http://127.0.0.1:1");
-    let app = create_router(state);
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -118,7 +134,12 @@ async fn test_models_aggregates_from_mock_ollama() {
     });
 
     let state = no_mesh_state(&format!("http://{mock_addr}"));
-    let app = create_router(state);
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
