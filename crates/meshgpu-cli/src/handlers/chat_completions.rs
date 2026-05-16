@@ -527,14 +527,17 @@ async fn try_mesh_chat_peer(
             .keep_alive(KeepAlive::default())
             .into_response())
     } else {
-        let data = recv.read_to_end(MAX_RELAY_RESPONSE_BYTES).await.map_err(|e| {
-            oai_error(
-                StatusCode::BAD_GATEWAY,
-                format!("Error reading peer response: {e}"),
-                "mesh_error",
-                None,
-            )
-        })?;
+        let data = recv
+            .read_to_end(MAX_RELAY_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                oai_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Error reading peer response: {e}"),
+                    "mesh_error",
+                    None,
+                )
+            })?;
 
         let ollama_resp: OllamaChatResponse = serde_json::from_slice(&data).map_err(|e| {
             oai_error(

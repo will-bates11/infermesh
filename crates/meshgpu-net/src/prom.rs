@@ -25,9 +25,7 @@ pub static RELAY_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
             "meshgpu_mesh_relay_duration_seconds",
             "Time spent forwarding a relay request to local Ollama",
         )
-        .buckets(vec![
-            0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
-        ]),
+        .buckets(vec![0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,]),
         &["method"]
     )
     .expect("register meshgpu_mesh_relay_duration_seconds")

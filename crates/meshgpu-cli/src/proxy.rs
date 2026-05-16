@@ -107,16 +107,16 @@ async fn request_id_middleware(mut request: Request<axum::body::Body>, next: Nex
     // header in case downstream code (e.g. relay header construction) wants it.
     request.headers_mut().insert(
         REQUEST_ID_HEADER,
-        HeaderValue::from_str(&request_id)
-            .unwrap_or_else(|_| HeaderValue::from_static("invalid")),
+        HeaderValue::from_str(&request_id).unwrap_or_else(|_| HeaderValue::from_static("invalid")),
     );
     let path = request.uri().path().to_string();
     let method = request.method().clone();
 
-    let span =
-        tracing::info_span!("http_request", request_id = %request_id, %method, path = %path);
+    let span = tracing::info_span!("http_request", request_id = %request_id, %method, path = %path);
     let response_id = request_id.clone();
-    let mut response = async move { next.run(request).await }.instrument(span).await;
+    let mut response = async move { next.run(request).await }
+        .instrument(span)
+        .await;
 
     if let Ok(value) = HeaderValue::from_str(&response_id) {
         response.headers_mut().insert(REQUEST_ID_HEADER, value);

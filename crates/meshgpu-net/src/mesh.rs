@@ -8,10 +8,10 @@ use meshgpu_core::translate::models_match;
 use meshgpu_crypto::certs::NodeCert;
 use meshgpu_crypto::identity::NodeIdentity;
 use meshgpu_crypto::invite::InviteData;
+use parking_lot::RwLock as PlRwLock;
 use quinn::{Connection, Endpoint};
 use rand::seq::SliceRandom;
 use rustls::pki_types::CertificateDer;
-use parking_lot::RwLock as PlRwLock;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -92,7 +92,10 @@ fn classify_incoming_stream(data: &[u8]) -> Option<StreamKind> {
         Some(relay::KIND_RELAY) => Some(StreamKind::Relay),
         Some(relay::KIND_CAPABILITY) => Some(StreamKind::Capability),
         Some(other) => {
-            tracing::warn!(unknown_kind = other, "rejecting incoming stream with unknown kind");
+            tracing::warn!(
+                unknown_kind = other,
+                "rejecting incoming stream with unknown kind"
+            );
             None
         }
         None => {
@@ -419,9 +422,7 @@ impl Mesh {
                                         // ephemeral source port so the address we save is
                                         // reachable on reconnect.
                                         let saved_addr = match peer_caps.listen_port {
-                                            Some(port) => {
-                                                SocketAddr::new(remote_addr.ip(), port)
-                                            }
+                                            Some(port) => SocketAddr::new(remote_addr.ip(), port),
                                             None => remote_addr,
                                         };
 
@@ -755,8 +756,12 @@ mod stream_classification_tests {
 
     #[test]
     fn explicit_capability_kind_classifies_as_capability() {
-        let data = line(r#"{"kind":"capability","node_name":"n","models":[],"accepting_requests":true}"#);
-        assert_eq!(classify_incoming_stream(&data), Some(StreamKind::Capability));
+        let data =
+            line(r#"{"kind":"capability","node_name":"n","models":[],"accepting_requests":true}"#);
+        assert_eq!(
+            classify_incoming_stream(&data),
+            Some(StreamKind::Capability)
+        );
     }
 
     #[test]
@@ -768,7 +773,10 @@ mod stream_classification_tests {
     #[test]
     fn legacy_capability_without_kind_uses_structural_detection() {
         let data = line(r#"{"node_name":"n","models":[],"accepting_requests":true}"#);
-        assert_eq!(classify_incoming_stream(&data), Some(StreamKind::Capability));
+        assert_eq!(
+            classify_incoming_stream(&data),
+            Some(StreamKind::Capability)
+        );
     }
 
     #[test]

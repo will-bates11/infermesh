@@ -126,14 +126,17 @@ pub async fn handle_relay_request_data(
     let method_label = header.method.clone();
     let body = &data[newline_pos + 1..];
 
-    let result =
-        relay_to_ollama(send, &header.method, header.stream, body, ollama_url, client).await;
+    let result = relay_to_ollama(
+        send,
+        &header.method,
+        header.stream,
+        body,
+        ollama_url,
+        client,
+    )
+    .await;
 
-    record_relay(
-        &method_label,
-        result.is_ok(),
-        start.elapsed().as_secs_f64(),
-    );
+    record_relay(&method_label, result.is_ok(), start.elapsed().as_secs_f64());
     result
 }
 
