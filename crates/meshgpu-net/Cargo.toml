@@ -26,3 +26,8 @@ prometheus = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "routing_score"
+harness = false

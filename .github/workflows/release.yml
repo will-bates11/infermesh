@@ -1,0 +1,96 @@
+name: Release
+
+# Builds the meshgpu CLI for Linux, macOS, and Windows whenever a tag of
+# the form vX.Y.Z is pushed, then attaches the binaries to the GitHub
+# Release that the tag creates. To cut a release:
+#
+#   git tag v0.1.0
+#   git push origin v0.1.0
+#
+# The workflow takes ~10 minutes (no caching across triggers) and is the
+# only path that produces downloadable binaries; users who want a build
+# off main can still `cargo install --path crates/meshgpu-cli`.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: meshgpu
+            asset: meshgpu-linux-x86_64.tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: meshgpu
+            asset: meshgpu-macos-aarch64.tar.gz
+          - os: macos-13
+            target: x86_64-apple-darwin
+            artifact: meshgpu
+            asset: meshgpu-macos-x86_64.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: meshgpu.exe
+            asset: meshgpu-windows-x86_64.zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-release-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} --bin meshgpu
+
+      - name: Package (Unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/${{ matrix.artifact }} dist/meshgpu
+          cp README.md LICENSE dist/
+          tar -czf ${{ matrix.asset }} -C dist .
+          shasum -a 256 ${{ matrix.asset }} > ${{ matrix.asset }}.sha256
+
+      - name: Package (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/${{ matrix.artifact }} dist/meshgpu.exe
+          Copy-Item README.md, LICENSE dist/
+          Compress-Archive -Path dist/* -DestinationPath ${{ matrix.asset }}
+          (Get-FileHash -Algorithm SHA256 ${{ matrix.asset }}).Hash + "  " + "${{ matrix.asset }}" `
+            | Out-File -Encoding ascii ${{ matrix.asset }}.sha256
+
+      - name: Upload to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ matrix.asset }}
+            ${{ matrix.asset }}.sha256
+          generate_release_notes: true
+          draft: false
+          prerelease: false

@@ -375,6 +375,38 @@ export PATH="/path/to/mingw64/bin:$PATH"
 cargo build --release
 ```
 
+## Prebuilt Binaries
+
+Each tagged release produces signed binaries for Linux (x86_64), macOS (x86_64 and aarch64), and Windows (x86_64). Pull the latest from the [Releases page](https://github.com/will-bates11/meshgpu/releases) or grab a specific version:
+
+```bash
+curl -L -o meshgpu.tar.gz \
+  https://github.com/will-bates11/meshgpu/releases/latest/download/meshgpu-linux-x86_64.tar.gz
+tar -xzf meshgpu.tar.gz
+./meshgpu --version
+```
+
+A `.sha256` companion file is uploaded alongside each archive for verification.
+
+To cut a new release, push a `v*.*.*` tag and the `release.yml` workflow does the rest.
+
+## Benchmarks
+
+The repo carries `criterion` benchmarks for the hot paths the recent perf work targeted:
+
+```bash
+# Routing scorer (called per-peer per-request)
+cargo bench -p meshgpu-net --bench routing_score
+
+# NDJSON line splitter (4x duplicated streaming inner loop)
+cargo bench -p meshgpu --bench ndjson_lines
+
+# Self-signed cert reconstruction (per-connection cost before the cache)
+cargo bench -p meshgpu-crypto --bench node_cert
+```
+
+The `node_cert` bench specifically demonstrates the gap between regenerating the cert via rcgen (the old per-connection cost) and reading it from the cached DER bytes (the current path).
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for build setup, code style, and the pull request process.
