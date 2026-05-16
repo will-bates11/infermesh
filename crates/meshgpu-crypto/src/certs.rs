@@ -10,9 +10,14 @@ pub enum CertError {
 }
 
 /// A self-signed TLS certificate derived from a node's Ed25519 identity.
+///
+/// The certificate and key DER bytes are kept around so callers can rebuild
+/// fresh rustls value types without re-running the rcgen pipeline. rcgen
+/// signing dominates the cost of generate(); cheaply cloning the bytes makes
+/// per-connection client config construction effectively free.
 pub struct NodeCert {
-    pub cert_der: CertificateDer<'static>,
-    pub key_der: PrivateKeyDer<'static>,
+    cert_bytes: Vec<u8>,
+    key_pkcs8_bytes: Vec<u8>,
 }
 
 /// Build a PKCS8 v2 DER encoding for an Ed25519 key (RFC 8410).
@@ -57,10 +62,23 @@ impl NodeCert {
         );
 
         let cert = params.self_signed(&key_pair)?;
-        let cert_der = CertificateDer::from(cert.der().to_vec());
-        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_bytes));
+        Ok(Self {
+            cert_bytes: cert.der().to_vec(),
+            key_pkcs8_bytes: pkcs8_bytes,
+        })
+    }
 
-        Ok(Self { cert_der, key_der })
+    /// Borrow a fresh rustls `CertificateDer` view over the cached cert bytes.
+    pub fn cert_der(&self) -> CertificateDer<'static> {
+        CertificateDer::from(self.cert_bytes.clone())
+    }
+
+    /// Build a fresh rustls `PrivateKeyDer` over the cached PKCS8 bytes.
+    /// Rustls APIs take ownership of the key, so a new instance is built
+    /// per call. The clone is just a Vec memcpy and is far cheaper than
+    /// regenerating the cert through rcgen.
+    pub fn private_key_der(&self) -> PrivateKeyDer<'static> {
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_pkcs8_bytes.clone()))
     }
 
     /// Extract the Ed25519 public key bytes from a DER-encoded certificate.

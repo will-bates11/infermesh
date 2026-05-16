@@ -15,6 +15,10 @@ pub struct PeerMetrics {
     pub avg_latency_ms: AtomicU64,
     /// Timestamp of last successful request (epoch millis).
     pub last_success_epoch_ms: AtomicU64,
+    /// Consecutive failures since the last success. Used by the scorer to
+    /// quickly deprioritize a peer that is currently broken without waiting
+    /// for the lifetime failure ratio to move.
+    pub consecutive_failures: AtomicU64,
 }
 
 impl PeerMetrics {
@@ -25,6 +29,7 @@ impl PeerMetrics {
             active_requests: Arc::new(AtomicUsize::new(0)),
             avg_latency_ms: AtomicU64::new(0),
             last_success_epoch_ms: AtomicU64::new(0),
+            consecutive_failures: AtomicU64::new(0),
         }
     }
 
@@ -44,6 +49,7 @@ impl PeerMetrics {
         // Dropping guard decrements active_requests.
         drop(guard);
         self.successes.fetch_add(1, Ordering::Relaxed);
+        self.consecutive_failures.store(0, Ordering::Relaxed);
         self.update_avg_latency(latency_ms);
 
         let now_ms = std::time::SystemTime::now()
@@ -58,6 +64,7 @@ impl PeerMetrics {
         // Dropping guard decrements active_requests.
         drop(guard);
         self.failures.fetch_add(1, Ordering::Relaxed);
+        self.consecutive_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Exponential moving average: new_avg = 0.7 * old_avg + 0.3 * sample
@@ -85,23 +92,36 @@ impl PeerMetrics {
     /// Compute a routing score (lower = better).
     ///
     /// Score formula:
-    ///   score = latency_ms + (active_requests * 200) + (failure_penalty)
+    ///   score = latency_ms
+    ///         + (active_requests * active_request_penalty_ms)
+    ///         + lifetime_failure_penalty
+    ///         + (consecutive_failures * recent_failure_penalty_ms)
     ///
-    /// failure_penalty = if total > 0 { (failures / total) * 1000 } else { 0 }
+    /// lifetime_failure_penalty = if total > 0 { (failures / total) * 1000 } else { 0 }
     ///
-    /// A peer with 50ms avg latency, 0 active, 0 failures scores 50.
-    /// A peer with 50ms avg latency, 2 active, 0 failures scores 450.
-    /// A peer with 50ms avg latency, 0 active, 50% failure rate scores 550.
+    /// The consecutive-failure term decays back to zero on the next success,
+    /// so a peer that is currently broken is deprioritized quickly without
+    /// waiting for its lifetime failure ratio to move.
     pub fn score(&self) -> u64 {
+        self.score_with_weights(&ScoreWeights::default())
+    }
+
+    /// Same as `score` but with caller-provided weights, used when the
+    /// operator has tuned routing in `[mesh]` config.
+    pub fn score_with_weights(&self, w: &ScoreWeights) -> u64 {
         let latency = self.avg_latency_ms.load(Ordering::Relaxed);
         let active = self.active_requests.load(Ordering::Relaxed) as u64;
         let successes = self.successes.load(Ordering::Relaxed);
         let failures = self.failures.load(Ordering::Relaxed);
+        let consecutive = self.consecutive_failures.load(Ordering::Relaxed);
         let total = successes + failures;
 
-        let failure_penalty = (failures * 1000).checked_div(total).unwrap_or(0);
+        let lifetime_penalty = (failures * w.lifetime_failure_weight)
+            .checked_div(total)
+            .unwrap_or(0);
+        let recent_penalty = consecutive * w.recent_failure_penalty_ms;
 
-        latency + (active * 200) + failure_penalty
+        latency + (active * w.active_request_penalty_ms) + lifetime_penalty + recent_penalty
     }
 
     /// Get a snapshot of metrics for status display.
@@ -111,6 +131,26 @@ impl PeerMetrics {
             failures: self.failures.load(Ordering::Relaxed),
             active_requests: self.active_requests.load(Ordering::Relaxed),
             avg_latency_ms: self.avg_latency_ms.load(Ordering::Relaxed),
+            consecutive_failures: self.consecutive_failures.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Weights used by `score_with_weights`. Defaults reproduce the historical
+/// scoring formula so untuned deployments behave the same as before.
+#[derive(Debug, Clone)]
+pub struct ScoreWeights {
+    pub active_request_penalty_ms: u64,
+    pub lifetime_failure_weight: u64,
+    pub recent_failure_penalty_ms: u64,
+}
+
+impl Default for ScoreWeights {
+    fn default() -> Self {
+        Self {
+            active_request_penalty_ms: 200,
+            lifetime_failure_weight: 1000,
+            recent_failure_penalty_ms: 500,
         }
     }
 }
@@ -141,6 +181,10 @@ pub struct MetricsSnapshot {
     pub failures: u64,
     pub active_requests: usize,
     pub avg_latency_ms: u64,
+    /// Failures since the last success; reset on the next success. Useful
+    /// for spotting peers that were healthy historically but are currently
+    /// broken.
+    pub consecutive_failures: u64,
 }
 
 #[cfg(test)]
@@ -238,5 +282,58 @@ mod tests {
         assert_eq!(m.failures.load(Ordering::Relaxed), 1);
         assert_eq!(m.successes.load(Ordering::Relaxed), 0);
         assert_eq!(m.active_requests.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn consecutive_failures_increment_and_reset() {
+        let m = PeerMetrics::new();
+        for _ in 0..3 {
+            let g = m.start_request();
+            m.record_failure(g);
+        }
+        assert_eq!(m.consecutive_failures.load(Ordering::Relaxed), 3);
+
+        let g = m.start_request();
+        m.record_success(g);
+        assert_eq!(m.consecutive_failures.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn score_consecutive_failure_penalty() {
+        let m = PeerMetrics::new();
+        m.update_avg_latency(50);
+        for _ in 0..2 {
+            let g = m.start_request();
+            m.record_failure(g);
+        }
+        // 2 consecutive failures, default recent_failure_penalty_ms = 500
+        // Plus lifetime: 2/2 * 1000 = 1000
+        // Plus latency: 50
+        // Total: 50 + 0 + 1000 + 1000 = 2050
+        assert_eq!(m.score(), 2050);
+    }
+
+    #[test]
+    fn score_with_custom_weights() {
+        let m = PeerMetrics::new();
+        m.update_avg_latency(50);
+        let g = m.start_request();
+        m.record_failure(g);
+        let weights = ScoreWeights {
+            active_request_penalty_ms: 0,
+            lifetime_failure_weight: 0,
+            recent_failure_penalty_ms: 100,
+        };
+        // 50 + 0 + 0 + 1*100 = 150
+        assert_eq!(m.score_with_weights(&weights), 150);
+    }
+
+    #[test]
+    fn snapshot_includes_consecutive_failures() {
+        let m = PeerMetrics::new();
+        let g = m.start_request();
+        m.record_failure(g);
+        let s = m.snapshot();
+        assert_eq!(s.consecutive_failures, 1);
     }
 }

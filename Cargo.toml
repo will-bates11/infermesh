@@ -54,6 +54,9 @@ thiserror = "2"
 # Sync primitives
 parking_lot = "0.12"
 
+# Byte buffers
+bytes = "1"
+
 # UUID
 uuid = { version = "1", features = ["v4"] }
 
