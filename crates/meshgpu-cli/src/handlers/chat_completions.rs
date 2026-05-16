@@ -10,41 +10,25 @@ use meshgpu_core::translate::{
     chat_request_to_ollama, map_finish_reason, ollama_chat_to_openai, ollama_tool_calls_to_openai,
 };
 use meshgpu_net::mesh::Mesh;
-use meshgpu_net::relay::{MAX_RELAY_RESPONSE_BYTES, RelayHeader};
+use meshgpu_net::relay::{MAX_RELAY_RESPONSE_BYTES, RelayHeader, RelayMethod};
 use std::sync::Arc;
 use tokio_stream::StreamExt;
 
+use crate::handlers::common::{OaiErrorResponse, chat_completion_id, now_unix, oai_error};
 use crate::proxy::{AppState, OaiJson};
-
-fn generate_id() -> String {
-    format!("chatcmpl-{}", uuid::Uuid::new_v4().simple())
-}
-
-fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
-}
 
 pub async fn chat_completions(
     State(state): State<AppState>,
     OaiJson(req): OaiJson<ChatCompletionRequest>,
-) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<axum::response::Response, OaiErrorResponse> {
     if let Some(n) = req.n
         && n > 1
     {
-        return Err((
+        return Err(oai_error(
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: ErrorBody {
-                    message: format!(
-                        "n={n} is not supported; only n=1 is implemented for chat completions"
-                    ),
-                    r#type: "invalid_request_error".to_string(),
-                    code: Some("unsupported_parameter".to_string()),
-                },
-            }),
+            format!("n={n} is not supported; only n=1 is implemented for chat completions"),
+            "invalid_request_error",
+            Some("unsupported_parameter"),
         ));
     }
 
@@ -83,7 +67,7 @@ pub async fn chat_completions(
 async fn handle_non_streaming(
     state: AppState,
     req: ChatCompletionRequest,
-) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<axum::response::Response, OaiErrorResponse> {
     let ollama_req = chat_request_to_ollama(&req, false);
 
     let resp = state.ollama.chat(&ollama_req).await.map_err(|e| {
@@ -91,32 +75,19 @@ async fn handle_non_streaming(
             OllamaError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
             _ => StatusCode::BAD_GATEWAY,
         };
-        (
-            status,
-            Json(ErrorResponse {
-                error: ErrorBody {
-                    message: format!("Ollama error: {e}"),
-                    r#type: "upstream_error".to_string(),
-                    code: None,
-                },
-            }),
-        )
+        oai_error(status, format!("Ollama error: {e}"), "upstream_error", None)
     })?;
 
     let ollama_resp: OllamaChatResponse = resp.json().await.map_err(|e| {
-        (
+        oai_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: ErrorBody {
-                    message: format!("Failed to parse Ollama response: {e}"),
-                    r#type: "internal_error".to_string(),
-                    code: None,
-                },
-            }),
+            format!("Failed to parse Ollama response: {e}"),
+            "internal_error",
+            None,
         )
     })?;
 
-    let id = generate_id();
+    let id = chat_completion_id();
     let created = now_unix();
     let response = ollama_chat_to_openai(&ollama_resp, &id, created);
     Ok(Json(response).into_response())
@@ -125,7 +96,7 @@ async fn handle_non_streaming(
 async fn handle_streaming(
     state: AppState,
     req: ChatCompletionRequest,
-) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<axum::response::Response, OaiErrorResponse> {
     let ollama_req = chat_request_to_ollama(&req, true);
 
     let resp = state.ollama.chat(&ollama_req).await.map_err(|e| {
@@ -133,19 +104,10 @@ async fn handle_streaming(
             OllamaError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
             _ => StatusCode::BAD_GATEWAY,
         };
-        (
-            status,
-            Json(ErrorResponse {
-                error: ErrorBody {
-                    message: format!("Ollama error: {e}"),
-                    r#type: "upstream_error".to_string(),
-                    code: None,
-                },
-            }),
-        )
+        oai_error(status, format!("Ollama error: {e}"), "upstream_error", None)
     })?;
 
-    let id = generate_id();
+    let id = chat_completion_id();
     let created = now_unix();
     let model = req.model.clone();
     let include_usage = req
@@ -317,19 +279,15 @@ async fn handle_mesh_chat(
     mesh: &Arc<Mesh>,
     req: &ChatCompletionRequest,
     stream: bool,
-) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<axum::response::Response, OaiErrorResponse> {
     let peers = mesh.find_peers_for_model(&req.model).await;
 
     if peers.is_empty() {
-        return Err((
+        return Err(oai_error(
             StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                error: ErrorBody {
-                    message: format!("Model '{}' not available locally or on mesh", req.model),
-                    r#type: "model_not_found".to_string(),
-                    code: None,
-                },
-            }),
+            format!("Model '{}' not available locally or on mesh", req.model),
+            "model_not_found",
+            None,
         ));
     }
 
@@ -371,42 +329,31 @@ async fn try_mesh_chat_peer(
     peer: &meshgpu_net::mesh::ConnectedPeer,
     req: &ChatCompletionRequest,
     stream: bool,
-) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<axum::response::Response, OaiErrorResponse> {
     let ollama_req = chat_request_to_ollama(req, stream);
     let body = serde_json::to_vec(&ollama_req).map_err(|e| {
-        (
+        oai_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: ErrorBody {
-                    message: format!("Failed to serialize request: {e}"),
-                    r#type: "internal_error".to_string(),
-                    code: None,
-                },
-            }),
+            format!("Failed to serialize request: {e}"),
+            "internal_error",
+            None,
         )
     })?;
 
-    let header = RelayHeader {
-        method: "chat".to_string(),
-        stream,
-    };
+    let header = RelayHeader::new(RelayMethod::Chat, stream);
 
     let mut recv = meshgpu_net::relay::send_relay_request(&peer.connection, &header, &body)
         .await
         .map_err(|e| {
-            (
+            oai_error(
                 StatusCode::BAD_GATEWAY,
-                Json(ErrorResponse {
-                    error: ErrorBody {
-                        message: format!("Mesh relay error: {e}"),
-                        r#type: "mesh_error".to_string(),
-                        code: None,
-                    },
-                }),
+                format!("Mesh relay error: {e}"),
+                "mesh_error",
+                None,
             )
         })?;
 
-    let id = generate_id();
+    let id = chat_completion_id();
     let created = now_unix();
     let model = req.model.clone();
     let include_usage = req
@@ -586,28 +533,20 @@ async fn try_mesh_chat_peer(
             .into_response())
     } else {
         let data = recv.read_to_end(MAX_RELAY_RESPONSE_BYTES).await.map_err(|e| {
-            (
+            oai_error(
                 StatusCode::BAD_GATEWAY,
-                Json(ErrorResponse {
-                    error: ErrorBody {
-                        message: format!("Error reading peer response: {e}"),
-                        r#type: "mesh_error".to_string(),
-                        code: None,
-                    },
-                }),
+                format!("Error reading peer response: {e}"),
+                "mesh_error",
+                None,
             )
         })?;
 
         let ollama_resp: OllamaChatResponse = serde_json::from_slice(&data).map_err(|e| {
-            (
+            oai_error(
                 StatusCode::BAD_GATEWAY,
-                Json(ErrorResponse {
-                    error: ErrorBody {
-                        message: format!("Invalid peer response: {e}"),
-                        r#type: "mesh_error".to_string(),
-                        code: None,
-                    },
-                }),
+                format!("Invalid peer response: {e}"),
+                "mesh_error",
+                None,
             )
         })?;
 
