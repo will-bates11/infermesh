@@ -1,6 +1,6 @@
 use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use meshgpu_core::ollama_client::OllamaError;
 use meshgpu_core::ollama_types::{OllamaEmbedRequest, OllamaEmbedResponse};
@@ -11,17 +11,19 @@ use meshgpu_net::mesh::Mesh;
 use meshgpu_net::relay::{MAX_RELAY_RESPONSE_BYTES, RelayHeader, RelayMethod};
 use std::sync::Arc;
 
-use crate::handlers::common::{OaiErrorResponse, oai_error};
+use crate::handlers::common::{OaiErrorResponse, extract_request_id, oai_error};
 use crate::proxy::{AppState, OaiJson};
 
 pub async fn embeddings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     OaiJson(req): OaiJson<EmbeddingRequest>,
 ) -> Result<impl IntoResponse, OaiErrorResponse> {
     let ollama_req = OllamaEmbedRequest {
         model: req.model.clone(),
         input: req.input,
     };
+    let request_id = extract_request_id(&headers);
 
     match state.ollama.embed(&ollama_req).await {
         Ok(result) => Ok(Json(embed_response_from_ollama(result))),
@@ -39,7 +41,9 @@ pub async fn embeddings(
                     status = %status,
                     "local Ollama failed for embeddings, trying mesh peers",
                 );
-                return mesh_embeddings(mesh, &ollama_req).await.map(Json);
+                return mesh_embeddings(mesh, &ollama_req, request_id.as_deref())
+                    .await
+                    .map(Json);
             }
 
             Err(oai_error(
@@ -79,6 +83,7 @@ fn embed_response_from_ollama(result: OllamaEmbedResponse) -> EmbeddingResponse 
 async fn mesh_embeddings(
     mesh: &Arc<Mesh>,
     ollama_req: &OllamaEmbedRequest,
+    request_id: Option<&str>,
 ) -> Result<EmbeddingResponse, OaiErrorResponse> {
     let peers = mesh.find_peers_for_model(&ollama_req.model).await;
     if peers.is_empty() {
@@ -102,7 +107,10 @@ async fn mesh_embeddings(
         )
     })?;
 
-    let header = RelayHeader::new(RelayMethod::Embed, false);
+    let mut header = RelayHeader::new(RelayMethod::Embed, false);
+    if let Some(id) = request_id {
+        header = header.with_request_id(id);
+    }
 
     let mut last_error: Option<OaiErrorResponse> = None;
     for peer in &peers {

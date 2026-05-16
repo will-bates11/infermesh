@@ -1,5 +1,6 @@
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+use bytes::BytesMut;
 use meshgpu_core::openai_types::{ErrorBody, ErrorResponse};
 
 pub type OaiErrorResponse = (StatusCode, Json<ErrorResponse>);
@@ -42,4 +43,73 @@ pub fn now_unix() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+/// Pull the per-request id out of the inbound HTTP headers (set by the
+/// request_id middleware). Handlers use this to stamp the id onto relay
+/// requests so the responder logs join the same trace context.
+pub fn extract_request_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+}
+
+/// Drain the next complete NDJSON line from `buffer`, skipping empty lines
+/// and lines that are not valid UTF-8. Returns None when the buffer does
+/// not yet contain a full line (`\n` not found).
+///
+/// All four streaming SSE paths (local chat, mesh chat, local completions,
+/// mesh completions) used to inline this exact loop; centralizing it keeps
+/// the per-line cost at the BytesMut::split_to fast path and removes the
+/// risk of one path drifting out of sync with the others on edge cases.
+pub fn pop_ndjson_line(buffer: &mut BytesMut) -> Option<String> {
+    loop {
+        let pos = buffer.iter().position(|&b| b == b'\n')?;
+        let line_bytes = buffer.split_to(pos + 1);
+        match std::str::from_utf8(&line_bytes[..pos]) {
+            Ok(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pop_ndjson_line_yields_one_line_at_a_time() {
+        let mut buf = BytesMut::from(&b"first\nsecond\n"[..]);
+        assert_eq!(pop_ndjson_line(&mut buf).as_deref(), Some("first"));
+        assert_eq!(pop_ndjson_line(&mut buf).as_deref(), Some("second"));
+        assert_eq!(pop_ndjson_line(&mut buf), None);
+    }
+
+    #[test]
+    fn pop_ndjson_line_returns_none_without_terminator() {
+        let mut buf = BytesMut::from(&b"partial"[..]);
+        assert_eq!(pop_ndjson_line(&mut buf), None);
+        // Buffer is not consumed when no full line is present.
+        assert_eq!(buf.as_ref(), b"partial");
+    }
+
+    #[test]
+    fn pop_ndjson_line_skips_empty_and_whitespace_lines() {
+        let mut buf = BytesMut::from(&b"\n   \nuseful\n"[..]);
+        assert_eq!(pop_ndjson_line(&mut buf).as_deref(), Some("useful"));
+        assert_eq!(pop_ndjson_line(&mut buf), None);
+    }
+
+    #[test]
+    fn pop_ndjson_line_drops_invalid_utf8_lines() {
+        // \xFF is not valid UTF-8 anywhere.
+        let mut buf = BytesMut::from(&b"\xFFbad\nok\n"[..]);
+        assert_eq!(pop_ndjson_line(&mut buf).as_deref(), Some("ok"));
+    }
 }
