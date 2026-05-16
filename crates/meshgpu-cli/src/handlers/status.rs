@@ -10,6 +10,9 @@ pub struct StatusResponse {
     pub node_name: String,
     pub mesh_active: bool,
     pub peer_count: usize,
+    /// Sum of successful + failed mesh requests across every connected peer.
+    /// Easier to consume than scraping per-peer metrics for a top-line number.
+    pub total_mesh_requests: u64,
     pub peers: Vec<PeerStatusEntry>,
     pub local_models: Vec<String>,
     pub mesh_models: Vec<MeshModelEntry>,
@@ -36,36 +39,42 @@ pub async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
         Err(_) => Vec::new(),
     };
 
-    let (mesh_active, peer_count, peers, mesh_models) = if let Some(mesh) = &state.mesh {
-        let connected = mesh.connected_peers().await;
-        let peer_count = connected.len();
-        let peers: Vec<PeerStatusEntry> = connected
-            .iter()
-            .map(|(name, addr, models, metrics, score)| PeerStatusEntry {
-                node_name: name.clone(),
-                addr: addr.to_string(),
-                model_count: models.len(),
-                routing_score: *score,
-                metrics: metrics.clone(),
-            })
-            .collect();
+    let (mesh_active, peer_count, peers, mesh_models, total_mesh_requests) =
+        if let Some(mesh) = &state.mesh {
+            let connected = mesh.connected_peers().await;
+            let peer_count = connected.len();
+            let total_mesh_requests: u64 = connected
+                .iter()
+                .map(|(_, _, _, m, _)| m.successes + m.failures)
+                .sum();
+            let peers: Vec<PeerStatusEntry> = connected
+                .iter()
+                .map(|(name, addr, models, metrics, score)| PeerStatusEntry {
+                    node_name: name.clone(),
+                    addr: addr.to_string(),
+                    model_count: models.len(),
+                    routing_score: *score,
+                    metrics: metrics.clone(),
+                })
+                .collect();
 
-        let mesh_models: Vec<MeshModelEntry> = mesh
-            .all_mesh_models()
-            .await
-            .into_iter()
-            .map(|(model, peer)| MeshModelEntry { model, peer })
-            .collect();
+            let mesh_models: Vec<MeshModelEntry> = mesh
+                .all_mesh_models()
+                .await
+                .into_iter()
+                .map(|(model, peer)| MeshModelEntry { model, peer })
+                .collect();
 
-        (true, peer_count, peers, mesh_models)
-    } else {
-        (false, 0, Vec::new(), Vec::new())
-    };
+            (true, peer_count, peers, mesh_models, total_mesh_requests)
+        } else {
+            (false, 0, Vec::new(), Vec::new(), 0)
+        };
 
     Json(StatusResponse {
         node_name: state.node_name,
         mesh_active,
         peer_count,
+        total_mesh_requests,
         peers,
         local_models,
         mesh_models,

@@ -89,6 +89,7 @@ meshgpu status --port 8080
   "node_name": "machine-a",
   "mesh_active": true,
   "peer_count": 1,
+  "total_mesh_requests": 47,
   "peers": [
     {
       "node_name": "machine-b",
@@ -127,6 +128,8 @@ Generate a node identity (Ed25519 keypair). Run once before starting.
 | Flag | Description |
 |------|-------------|
 | `--name <NAME>` | Display name shown to peers (saved to `node_name.txt`) |
+| `--rotate` | Replace the existing identity with a new one. The previous key is renamed to `identity.key.bak`. Requires `--yes`. Every peer that already trusts this node will need to re-add the new fingerprint. |
+| `--yes` | Confirms a destructive operation. Required with `--rotate`. |
 
 ### `meshgpu start`
 
@@ -174,6 +177,10 @@ Test-connect to a peer using an invite code (one-shot, not persistent).
 
 List locally available Ollama models.
 
+| Flag | Description |
+|------|-------------|
+| `--json` | Emit machine-readable JSON instead of a human-formatted list |
+
 ### `meshgpu status`
 
 Query a running daemon's mesh state.
@@ -186,6 +193,10 @@ Query a running daemon's mesh state.
 ### `meshgpu peers list`
 
 List saved peers from `peers.json`.
+
+| Flag | Description |
+|------|-------------|
+| `--json` | Emit machine-readable JSON instead of a human-formatted list |
 
 ### `meshgpu peers remove <FINGERPRINT>`
 
