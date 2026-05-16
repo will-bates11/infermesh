@@ -1,6 +1,6 @@
 use axum::Json;
 use axum::Router;
-use axum::extract::{FromRequest, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -11,7 +11,12 @@ use meshgpu_net::mesh::Mesh;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use std::time::Instant;
+use subtle::ConstantTimeEq;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
+
+/// Maximum HTTP request body size accepted by the proxy. Matches the relay
+/// stream cap so we never accept a request we cannot forward to a peer.
+pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 use crate::handlers;
 use crate::prom_metrics;
@@ -94,9 +99,14 @@ async fn auth_middleware(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
 
-    match provided {
-        Some(token) if token == expected => next.run(request).await,
-        _ => (
+    let authorized = provided
+        .map(|token| token.as_bytes().ct_eq(expected.as_bytes()).into())
+        .unwrap_or(false);
+
+    if authorized {
+        next.run(request).await
+    } else {
+        (
             StatusCode::UNAUTHORIZED,
             Json(ErrorResponse {
                 error: ErrorBody {
@@ -106,14 +116,20 @@ async fn auth_middleware(
                 },
             }),
         )
-            .into_response(),
+            .into_response()
     }
 }
 
 /// Build a CORS layer from a list of allowed origin strings.
-/// If the list is empty, all origins are allowed.
+///
+/// Semantics:
+///   - List contains exactly `["*"]`: permissive (all origins allowed).
+///   - List is empty: no origins allowed (an explicit lockout). Use this in
+///     environments that talk to the API directly (curl, server-side clients)
+///     and want browser callers blocked.
+///   - Otherwise: only listed origins allowed.
 fn build_cors(allowed_origins: &[String]) -> CorsLayer {
-    if allowed_origins.is_empty() {
+    if allowed_origins.iter().any(|o| o == "*") {
         return CorsLayer::permissive();
     }
 
@@ -151,6 +167,7 @@ pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Route
         .route("/health", get(health))
         .route("/metrics", get(handlers::metrics::metrics))
         .merge(api_routes)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn(metrics_middleware))
         .layer(build_cors(&config.allowed_origins))
         .with_state(state)

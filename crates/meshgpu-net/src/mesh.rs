@@ -14,6 +14,7 @@ use rustls::pki_types::CertificateDer;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
@@ -53,16 +54,26 @@ pub struct Mesh {
 
 impl Mesh {
     /// Create a new mesh manager and start the QUIC endpoint.
+    ///
+    /// `accept_any` controls trust-on-first-use admission for inbound peers
+    /// whose key is not yet in the trust set. Set to true for invite-issuing
+    /// nodes; set to false for hardened deployments.
     pub async fn new(
         identity: NodeIdentity,
         bind_addr: SocketAddr,
         node_name: String,
         ollama_url: String,
         data_dir: Option<PathBuf>,
+        accept_any: bool,
     ) -> Result<Self, transport::TransportError> {
         let trusted_keys: Arc<StdRwLock<HashSet<[u8; 32]>>> =
             Arc::new(StdRwLock::new(HashSet::new()));
-        let server_config = transport::build_server_config(&identity, Arc::clone(&trusted_keys))?;
+        let accept_any_flag = Arc::new(AtomicBool::new(accept_any));
+        let server_config = transport::build_server_config(
+            &identity,
+            Arc::clone(&trusted_keys),
+            Arc::clone(&accept_any_flag),
+        )?;
         let endpoint = transport::create_endpoint(bind_addr, server_config).await?;
 
         let listen_port = endpoint.local_addr().ok().map(|a| a.port());
@@ -206,8 +217,8 @@ impl Mesh {
 
                         tokio::spawn(async move {
                             // Read all stream data upfront to detect the stream type.
-                            // Relay requests can be up to 32 MB; capability messages are tiny.
-                            let data = match recv.read_to_end(32 * 1024 * 1024).await {
+                            // Relay requests can be up to MAX_RELAY_BYTES; capability messages are tiny.
+                            let data = match recv.read_to_end(relay::MAX_RELAY_BYTES).await {
                                 Ok(d) => d,
                                 Err(e) => {
                                     tracing::error!(error = %e, "failed to read incoming stream");

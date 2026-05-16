@@ -17,6 +17,7 @@ async fn make_mesh(name: &str) -> Mesh {
         name.to_string(),
         "http://localhost:11434".to_string(),
         None,
+        true,
     )
     .await
     .unwrap()
