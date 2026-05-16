@@ -181,15 +181,22 @@ If a peer becomes unreachable, the connection will be detected as closed within 
 
 ## Invite Code Format
 
-Invite codes encode a peer's address, public key, and expiry time:
+Invite codes encode a peer's address, public key, and expiry time. The
+current `mesh3-` format carries either an IPv4 or IPv6 endpoint:
 
 ```
-mesh2-<base58([4-byte IPv4][2-byte port][32-byte Ed25519 pubkey][8-byte expiry][1-byte checksum])>
+mesh3-<base58([1 family][ip bytes][2-byte port][32-byte Ed25519 pubkey][8-byte expiry][1-byte checksum])>
 ```
 
-Example: `mesh2-Kne5ccS5LdR5FTsGDUhgzokt2dKZK2vM8WQ1sx17tq3HvnP4BRaK`
+* family = 4 -> ip is 4 bytes  (IPv4)
+* family = 6 -> ip is 16 bytes (IPv6)
 
-- **IPv4 only:** Invite codes currently support IPv4 addresses only.
+Example (IPv4): `mesh3-...` (48-byte payload encoded as base58)
+Example (IPv6): `mesh3-...` (60-byte payload encoded as base58)
+
+`mesh2-` (IPv4 only) and the very first `mesh-` codes are still accepted
+on decode so invites issued before the format change keep working.
+
 - **Expiry:** By default, invite codes expire after **1 hour**. Use `--expires-hours` to lengthen if you need a wider redemption window, but treat each hour of validity as added exposure if the code leaks.
 - **Checksum:** A single XOR byte at the end allows typo detection.
 - **Identity pinning:** The Ed25519 public key in the invite is used to verify the peer's identity during the QUIC handshake. An intercepted invite cannot be used to impersonate the target peer.

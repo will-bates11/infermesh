@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -6,19 +6,26 @@ use thiserror::Error;
 pub enum InviteError {
     #[error("Invalid invite code")]
     InvalidCode,
-    #[error("Only IPv4 addresses are supported in invite codes")]
-    Ipv6NotSupported,
     #[error("Invite code has expired")]
     Expired,
     #[error("Invite code checksum mismatch (possible typo)")]
     BadChecksum,
+    #[error("Unknown invite address family: {0}")]
+    UnknownFamily(u8),
 }
 
 /// Data encoded in an invite code.
 ///
-/// New codes use the `mesh2-` prefix and include an optional expiry timestamp
-/// and a checksum byte for typo detection. Old `mesh-` codes are still
-/// accepted for backward compatibility (no expiry, no checksum).
+/// Three on-wire formats are supported.
+///
+///   * `mesh3-<base58>` — current. Carries either IPv4 or IPv6 endpoints,
+///     plus expiry and a checksum.
+///   * `mesh2-<base58>` — previous. IPv4 only, expiry + checksum.
+///   * `mesh-<base58>` and bare base58 — legacy. IPv4 only, no expiry, no
+///     checksum.
+///
+/// All three are still accepted on decode so existing invites that have
+/// already been shared do not stop working.
 #[derive(Debug, Clone)]
 pub struct InviteData {
     pub addr: SocketAddr,
@@ -26,6 +33,16 @@ pub struct InviteData {
     /// Unix timestamp after which this invite is invalid (None = no expiry).
     pub expires_at: Option<u64>,
 }
+
+const FAMILY_V4: u8 = 4;
+const FAMILY_V6: u8 = 6;
+
+/// Length of the v3 payload for an IPv4 invite: family(1) + ip(4) +
+/// port(2) + key(32) + expiry(8) + checksum(1).
+const V3_V4_LEN: usize = 48;
+/// Length of the v3 payload for an IPv6 invite: family(1) + ip(16) +
+/// port(2) + key(32) + expiry(8) + checksum(1).
+const V3_V6_LEN: usize = 60;
 
 impl InviteData {
     /// Create an invite with no expiry.
@@ -37,42 +54,134 @@ impl InviteData {
         }
     }
 
-    /// Encode invite data into a `mesh2-` invite code.
+    /// Encode invite data into a `mesh3-` invite code.
     ///
-    /// Format: `mesh2-<base58([4 ip][2 port][32 pubkey][8 expiry][1 checksum])>`
-    /// Total payload: 47 bytes before base58 encoding.
-    /// Checksum = XOR of the preceding 46 bytes.
+    /// Format: `mesh3-<base58([1 family][ip...][2 port][32 pubkey][8 expiry][1 checksum])>`
+    ///   * family = 4 -> ip is 4 bytes  (48-byte payload total)
+    ///   * family = 6 -> ip is 16 bytes (60-byte payload total)
+    ///   * checksum = XOR of every preceding byte
     pub fn encode(&self) -> Result<String, InviteError> {
-        let ip = match self.addr.ip() {
-            IpAddr::V4(v4) => v4,
-            IpAddr::V6(_) => return Err(InviteError::Ipv6NotSupported),
-        };
-
         let expiry: u64 = self.expires_at.unwrap_or(0);
-
-        let mut buf = Vec::with_capacity(47);
-        buf.extend_from_slice(&ip.octets());
+        let mut buf: Vec<u8> = match self.addr.ip() {
+            IpAddr::V4(v4) => {
+                let mut b = Vec::with_capacity(V3_V4_LEN);
+                b.push(FAMILY_V4);
+                b.extend_from_slice(&v4.octets());
+                b
+            }
+            IpAddr::V6(v6) => {
+                let mut b = Vec::with_capacity(V3_V6_LEN);
+                b.push(FAMILY_V6);
+                b.extend_from_slice(&v6.octets());
+                b
+            }
+        };
         buf.extend_from_slice(&self.addr.port().to_be_bytes());
         buf.extend_from_slice(&self.public_key);
         buf.extend_from_slice(&expiry.to_be_bytes());
-
-        // XOR checksum of the 46 payload bytes
         let checksum = buf.iter().fold(0u8, |acc, &b| acc ^ b);
         buf.push(checksum);
 
-        Ok(format!("mesh2-{}", bs58::encode(&buf).into_string()))
+        Ok(format!("mesh3-{}", bs58::encode(&buf).into_string()))
     }
 
-    /// Decode a `mesh2-` or legacy `mesh-` invite code.
+    /// Decode a `mesh3-`, `mesh2-`, or legacy `mesh-` invite code. Bare
+    /// base58 with no prefix is also accepted as a last-resort legacy path.
     pub fn decode(code: &str) -> Result<Self, InviteError> {
+        if let Some(b58) = code.strip_prefix("mesh3-") {
+            return decode_v3(b58);
+        }
         if let Some(b58) = code.strip_prefix("mesh2-") {
-            decode_v2(b58)
-        } else {
-            // Legacy mesh- prefix (no checksum, no expiry) or bare base58
-            let b58 = code.strip_prefix("mesh-").unwrap_or(code);
-            decode_v1(b58)
+            return decode_v2(b58);
+        }
+        let b58 = code.strip_prefix("mesh-").unwrap_or(code);
+        decode_v1(b58)
+    }
+}
+
+fn decode_v3(b58: &str) -> Result<InviteData, InviteError> {
+    let bytes = bs58::decode(b58)
+        .into_vec()
+        .map_err(|_| InviteError::InvalidCode)?;
+
+    if bytes.is_empty() {
+        return Err(InviteError::InvalidCode);
+    }
+
+    match bytes[0] {
+        FAMILY_V4 => decode_v3_v4(&bytes),
+        FAMILY_V6 => decode_v3_v6(&bytes),
+        other => Err(InviteError::UnknownFamily(other)),
+    }
+}
+
+fn decode_v3_v4(bytes: &[u8]) -> Result<InviteData, InviteError> {
+    if bytes.len() != V3_V4_LEN {
+        return Err(InviteError::InvalidCode);
+    }
+    verify_checksum(bytes)?;
+
+    let ip = Ipv4Addr::new(bytes[1], bytes[2], bytes[3], bytes[4]);
+    let port = u16::from_be_bytes([bytes[5], bytes[6]]);
+    let mut public_key = [0u8; 32];
+    public_key.copy_from_slice(&bytes[7..39]);
+    let expiry = u64::from_be_bytes(
+        bytes[39..47]
+            .try_into()
+            .map_err(|_| InviteError::InvalidCode)?,
+    );
+    Ok(InviteData {
+        addr: SocketAddr::new(IpAddr::V4(ip), port),
+        public_key,
+        expires_at: validate_expiry(expiry)?,
+    })
+}
+
+fn decode_v3_v6(bytes: &[u8]) -> Result<InviteData, InviteError> {
+    if bytes.len() != V3_V6_LEN {
+        return Err(InviteError::InvalidCode);
+    }
+    verify_checksum(bytes)?;
+
+    let mut ip_bytes = [0u8; 16];
+    ip_bytes.copy_from_slice(&bytes[1..17]);
+    let ip = Ipv6Addr::from(ip_bytes);
+    let port = u16::from_be_bytes([bytes[17], bytes[18]]);
+    let mut public_key = [0u8; 32];
+    public_key.copy_from_slice(&bytes[19..51]);
+    let expiry = u64::from_be_bytes(
+        bytes[51..59]
+            .try_into()
+            .map_err(|_| InviteError::InvalidCode)?,
+    );
+    Ok(InviteData {
+        addr: SocketAddr::new(IpAddr::V6(ip), port),
+        public_key,
+        expires_at: validate_expiry(expiry)?,
+    })
+}
+
+fn verify_checksum(bytes: &[u8]) -> Result<(), InviteError> {
+    let last = bytes.len() - 1;
+    let expected = bytes[..last].iter().fold(0u8, |acc, &b| acc ^ b);
+    if bytes[last] != expected {
+        return Err(InviteError::BadChecksum);
+    }
+    Ok(())
+}
+
+fn validate_expiry(raw: u64) -> Result<Option<u64>, InviteError> {
+    let expires_at = if raw == 0 { None } else { Some(raw) };
+    if let Some(exp) = expires_at {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now > exp {
+            return Err(InviteError::Expired);
         }
     }
+    Ok(expires_at)
 }
 
 fn decode_v2(b58: &str) -> Result<InviteData, InviteError> {
@@ -83,12 +192,7 @@ fn decode_v2(b58: &str) -> Result<InviteData, InviteError> {
     if bytes.len() != 47 {
         return Err(InviteError::InvalidCode);
     }
-
-    // Verify XOR checksum
-    let expected = bytes[..46].iter().fold(0u8, |acc, &b| acc ^ b);
-    if bytes[46] != expected {
-        return Err(InviteError::BadChecksum);
-    }
+    verify_checksum(&bytes)?;
 
     let ip = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
     let port = u16::from_be_bytes([bytes[4], bytes[5]]);
@@ -99,22 +203,11 @@ fn decode_v2(b58: &str) -> Result<InviteData, InviteError> {
             .try_into()
             .map_err(|_| InviteError::InvalidCode)?,
     );
-    let expires_at = if expiry == 0 { None } else { Some(expiry) };
-
-    if let Some(exp) = expires_at {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if now > exp {
-            return Err(InviteError::Expired);
-        }
-    }
 
     Ok(InviteData {
         addr: SocketAddr::new(IpAddr::V4(ip), port),
         public_key,
-        expires_at,
+        expires_at: validate_expiry(expiry)?,
     })
 }
 
@@ -148,16 +241,56 @@ mod tests {
         InviteData::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), port), key)
     }
 
+    fn make_invite_v6(ip: Ipv6Addr, port: u16, key: [u8; 32]) -> InviteData {
+        InviteData::new(SocketAddr::new(IpAddr::V6(ip), port), key)
+    }
+
     #[test]
-    fn roundtrip_basic() {
+    fn roundtrip_basic_v4() {
         let key = [42u8; 32];
         let invite = make_invite([192, 168, 1, 1], 9990, key);
         let code = invite.encode().unwrap();
-        assert!(code.starts_with("mesh2-"), "new invites use mesh2- prefix");
+        assert!(code.starts_with("mesh3-"), "new invites use mesh3- prefix");
         let decoded = InviteData::decode(&code).unwrap();
         assert_eq!(decoded.addr, invite.addr);
         assert_eq!(decoded.public_key, key);
         assert!(decoded.expires_at.is_none());
+    }
+
+    #[test]
+    fn roundtrip_ipv6_localhost() {
+        let key = [11u8; 32];
+        let invite = make_invite_v6(Ipv6Addr::LOCALHOST, 9990, key);
+        let code = invite.encode().unwrap();
+        assert!(code.starts_with("mesh3-"));
+        let decoded = InviteData::decode(&code).unwrap();
+        assert_eq!(decoded.addr.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+        assert_eq!(decoded.addr.port(), 9990);
+        assert_eq!(decoded.public_key, key);
+    }
+
+    #[test]
+    fn roundtrip_ipv6_global_address() {
+        // 2001:db8::1 is the documentation range; safe to encode.
+        let v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let key = [7u8; 32];
+        let invite = make_invite_v6(v6, 9990, key);
+        let code = invite.encode().unwrap();
+        let decoded = InviteData::decode(&code).unwrap();
+        assert_eq!(decoded.addr.ip(), IpAddr::V6(v6));
+    }
+
+    #[test]
+    fn ipv6_invite_payload_is_longer_than_ipv4() {
+        // Sanity-check the on-wire sizes so a future change to the
+        // payload layout that breaks one family without the other gets
+        // caught by tests rather than at decode time.
+        let key = [0u8; 32];
+        let v4 = make_invite([1, 2, 3, 4], 1234, key).encode().unwrap();
+        let v6 = make_invite_v6(Ipv6Addr::LOCALHOST, 1234, key)
+            .encode()
+            .unwrap();
+        assert!(v6.len() > v4.len());
     }
 
     #[test]
@@ -195,18 +328,64 @@ mod tests {
     }
 
     #[test]
-    fn bad_checksum_detected() {
+    fn expired_ipv6_invite_is_rejected() {
+        let invite = InviteData {
+            addr: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9990),
+            public_key: [1u8; 32],
+            expires_at: Some(1_000_000),
+        };
+        let code = invite.encode().unwrap();
+        assert!(matches!(
+            InviteData::decode(&code),
+            Err(InviteError::Expired)
+        ));
+    }
+
+    #[test]
+    fn bad_checksum_detected_v4() {
         let invite = make_invite([127, 0, 0, 1], 9990, [5u8; 32]);
         let code = invite.encode().unwrap();
-        let b58 = code.strip_prefix("mesh2-").unwrap();
+        let b58 = code.strip_prefix("mesh3-").unwrap();
         let mut bytes = bs58::decode(b58).into_vec().unwrap();
-        // Flip the checksum byte
         let last = bytes.len() - 1;
         bytes[last] ^= 0xFF;
-        let corrupted = format!("mesh2-{}", bs58::encode(&bytes).into_string());
+        let corrupted = format!("mesh3-{}", bs58::encode(&bytes).into_string());
         assert!(matches!(
             InviteData::decode(&corrupted),
             Err(InviteError::BadChecksum)
+        ));
+    }
+
+    #[test]
+    fn bad_checksum_detected_v6() {
+        let invite = make_invite_v6(Ipv6Addr::LOCALHOST, 9990, [5u8; 32]);
+        let code = invite.encode().unwrap();
+        let b58 = code.strip_prefix("mesh3-").unwrap();
+        let mut bytes = bs58::decode(b58).into_vec().unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        let corrupted = format!("mesh3-{}", bs58::encode(&bytes).into_string());
+        assert!(matches!(
+            InviteData::decode(&corrupted),
+            Err(InviteError::BadChecksum)
+        ));
+    }
+
+    #[test]
+    fn unknown_family_byte_rejected() {
+        // Build a payload whose family byte is neither 4 nor 6.
+        let mut buf: Vec<u8> = Vec::new();
+        buf.push(7);
+        buf.extend_from_slice(&[0u8; 4]);
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&[0u8; 32]);
+        buf.extend_from_slice(&0u64.to_be_bytes());
+        let checksum = buf.iter().fold(0u8, |acc, &b| acc ^ b);
+        buf.push(checksum);
+        let code = format!("mesh3-{}", bs58::encode(&buf).into_string());
+        assert!(matches!(
+            InviteData::decode(&code),
+            Err(InviteError::UnknownFamily(7))
         ));
     }
 
@@ -230,8 +409,27 @@ mod tests {
     }
 
     #[test]
+    fn legacy_mesh2_prefix_still_works() {
+        // Build a mesh2- code by hand so old shared invites keep working.
+        let key = [11u8; 32];
+        let ip = Ipv4Addr::new(10, 0, 0, 1);
+        let mut buf = Vec::with_capacity(47);
+        buf.extend_from_slice(&ip.octets());
+        buf.extend_from_slice(&1234u16.to_be_bytes());
+        buf.extend_from_slice(&key);
+        buf.extend_from_slice(&0u64.to_be_bytes());
+        let checksum = buf.iter().fold(0u8, |acc, &b| acc ^ b);
+        buf.push(checksum);
+        let code = format!("mesh2-{}", bs58::encode(&buf).into_string());
+
+        let decoded = InviteData::decode(&code).unwrap();
+        assert_eq!(decoded.public_key, key);
+        assert_eq!(decoded.addr.port(), 1234);
+        assert!(decoded.expires_at.is_none());
+    }
+
+    #[test]
     fn legacy_mesh_prefix_still_works() {
-        // Build a legacy v1 code (mesh- prefix, 38-byte payload)
         let key = [7u8; 32];
         let ip = Ipv4Addr::new(1, 2, 3, 4);
         let mut buf = Vec::with_capacity(38);
@@ -248,10 +446,6 @@ mod tests {
     #[test]
     fn decode_without_prefix_uses_legacy_path() {
         let key = [7u8; 32];
-        let _invite = make_invite([1, 2, 3, 4], 1234, key);
-        // Encode to v2, strip prefix -- bare base58 falls through to v1 path
-        // and will fail because 47 != 38, which is expected.
-        // Instead, build a bare v1 payload.
         let ip = Ipv4Addr::new(1, 2, 3, 4);
         let mut buf = Vec::with_capacity(38);
         buf.extend_from_slice(&ip.octets());
@@ -260,19 +454,6 @@ mod tests {
         let bare = bs58::encode(&buf).into_string();
         let decoded = InviteData::decode(&bare).unwrap();
         assert_eq!(decoded.public_key, key);
-    }
-
-    #[test]
-    fn ipv6_returns_error() {
-        let invite = InviteData {
-            addr: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9000),
-            public_key: [0u8; 32],
-            expires_at: None,
-        };
-        assert!(matches!(
-            invite.encode(),
-            Err(InviteError::Ipv6NotSupported)
-        ));
     }
 
     #[test]
@@ -320,8 +501,6 @@ mod tests {
             .unwrap()
             .as_secs();
 
-        // expires exactly at now: rejected (the check is `now > exp`, so
-        // anything <= now should refuse). Use now-1 to be unambiguous.
         let just_past = InviteData {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9990),
             public_key: [3u8; 32],
@@ -333,7 +512,6 @@ mod tests {
             Err(InviteError::Expired)
         ));
 
-        // expires a few seconds from now: still valid.
         let near_future = InviteData {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9990),
             public_key: [3u8; 32],
