@@ -3,6 +3,7 @@ use quinn::Connection;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 use thiserror::Error;
+use tracing::Instrument;
 
 /// The Ollama API call this relay request targets. Centralizing the wire
 /// strings here means callers cannot misspell "chat" / "generate" / "embed".
@@ -62,6 +63,11 @@ pub struct RelayHeader {
     pub method: String,
     /// Whether to stream the response
     pub stream: bool,
+    /// Originator's request id, carried so the responder can join its log
+    /// lines to the same trace context. Optional for backward compatibility
+    /// with peers that predate cross-node tracing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 fn default_relay_kind() -> String {
@@ -74,7 +80,15 @@ impl RelayHeader {
             kind: KIND_RELAY.to_string(),
             method: method.as_wire_str().to_string(),
             stream,
+            request_id: None,
         }
+    }
+
+    /// Attach the originator's request id to this header so the responder
+    /// can pick it up and log against the same trace.
+    pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
+        self.request_id = Some(request_id.into());
+        self
     }
 }
 
@@ -126,6 +140,18 @@ pub async fn handle_relay_request_data(
     let method_label = header.method.clone();
     let body = &data[newline_pos + 1..];
 
+    // Enter a span keyed on the originator's request id (if it supplied one)
+    // so the responder's relay logs join the same trace as the originator.
+    // Peers that predate cross-node tracing omit request_id; we fall back to
+    // "local" so the field is always present in structured logs.
+    let request_id = header.request_id.as_deref().unwrap_or("local").to_string();
+    let span = tracing::info_span!(
+        "mesh_relay",
+        request_id = %request_id,
+        method = %header.method,
+        stream = header.stream,
+    );
+
     let result = relay_to_ollama(
         send,
         &header.method,
@@ -134,6 +160,7 @@ pub async fn handle_relay_request_data(
         ollama_url,
         client,
     )
+    .instrument(span)
     .await;
 
     record_relay(&method_label, result.is_ok(), start.elapsed().as_secs_f64());
@@ -193,11 +220,33 @@ mod tests {
             kind: KIND_RELAY.to_string(),
             method: method.to_string(),
             stream,
+            request_id: None,
         };
         let mut data = serde_json::to_vec(&header).unwrap();
         data.push(b'\n');
         data.extend_from_slice(body);
         data
+    }
+
+    #[test]
+    fn relay_header_with_request_id_serializes_field() {
+        let header = RelayHeader::new(RelayMethod::Chat, false).with_request_id("req_abc");
+        let json = serde_json::to_string(&header).unwrap();
+        assert!(json.contains("\"request_id\":\"req_abc\""));
+    }
+
+    #[test]
+    fn relay_header_without_request_id_omits_field_on_wire() {
+        let header = RelayHeader::new(RelayMethod::Chat, false);
+        let json = serde_json::to_string(&header).unwrap();
+        assert!(!json.contains("request_id"));
+    }
+
+    #[test]
+    fn relay_header_legacy_decode_treats_missing_request_id_as_none() {
+        let json = r#"{"method":"chat","stream":false}"#;
+        let decoded: RelayHeader = serde_json::from_str(json).unwrap();
+        assert!(decoded.request_id.is_none());
     }
 
     #[test]

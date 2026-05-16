@@ -1,6 +1,6 @@
 use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use bytes::BytesMut;
@@ -15,11 +15,14 @@ use meshgpu_net::relay::{MAX_RELAY_RESPONSE_BYTES, RelayHeader, RelayMethod};
 use std::sync::Arc;
 use tokio_stream::StreamExt;
 
-use crate::handlers::common::{OaiErrorResponse, now_unix, oai_error, text_completion_id};
+use crate::handlers::common::{
+    OaiErrorResponse, extract_request_id, now_unix, oai_error, pop_ndjson_line, text_completion_id,
+};
 use crate::proxy::{AppState, OaiJson};
 
 pub async fn completions(
     State(state): State<AppState>,
+    headers: HeaderMap,
     OaiJson(req): OaiJson<CompletionRequest>,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     if let Some(n) = req.n
@@ -34,6 +37,7 @@ pub async fn completions(
     }
 
     let stream = req.stream.unwrap_or(false);
+    let request_id = extract_request_id(&headers);
 
     // Try local first
     let local_result = if stream {
@@ -54,7 +58,7 @@ pub async fn completions(
         && (*status == StatusCode::NOT_FOUND || *status == StatusCode::BAD_GATEWAY)
     {
         tracing::info!(model = %req.model, status = %status, "local Ollama failed, trying mesh peers");
-        return handle_mesh_completion(mesh, &req, stream).await;
+        return handle_mesh_completion(mesh, &req, stream, request_id.as_deref()).await;
     }
 
     local_result
@@ -137,18 +141,9 @@ async fn handle_streaming(
             };
             buffer.extend_from_slice(&bytes);
 
-            // Ollama streams newline-delimited JSON; \n is always a single byte in UTF-8.
-            while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
-                let line_bytes = buffer.split_to(pos + 1);
-                let line = match std::str::from_utf8(&line_bytes[..pos]) {
-                    Ok(s) => s.trim(),
-                    Err(_) => continue,
-                };
-                if line.is_empty() {
-                    continue;
-                }
-
-                let ollama_chunk: OllamaGenerateResponse = match serde_json::from_str(line) {
+            // Ollama streams newline-delimited JSON.
+            while let Some(line) = pop_ndjson_line(&mut buffer) {
+                let ollama_chunk: OllamaGenerateResponse = match serde_json::from_str(&line) {
                     Ok(c) => c,
                     Err(_) => continue,
                 };
@@ -230,6 +225,7 @@ async fn handle_mesh_completion(
     mesh: &Arc<Mesh>,
     req: &CompletionRequest,
     stream: bool,
+    request_id: Option<&str>,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let peers = mesh.find_peers_for_model(&req.model).await;
 
@@ -254,7 +250,7 @@ async fn handle_mesh_completion(
 
         let guard = peer.metrics.start_request();
 
-        match try_mesh_completion_peer(peer, req, stream).await {
+        match try_mesh_completion_peer(peer, req, stream, request_id).await {
             Ok(response) => {
                 peer.metrics.record_success(guard);
                 return Ok(response);
@@ -280,6 +276,7 @@ async fn try_mesh_completion_peer(
     peer: &meshgpu_net::mesh::ConnectedPeer,
     req: &CompletionRequest,
     stream: bool,
+    request_id: Option<&str>,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let ollama_req = completion_request_to_ollama(req, stream);
     let body = serde_json::to_vec(&ollama_req).map_err(|e| {
@@ -291,7 +288,10 @@ async fn try_mesh_completion_peer(
         )
     })?;
 
-    let header = RelayHeader::new(RelayMethod::Generate, stream);
+    let mut header = RelayHeader::new(RelayMethod::Generate, stream);
+    if let Some(id) = request_id {
+        header = header.with_request_id(id);
+    }
 
     let mut recv = meshgpu_net::relay::send_relay_request(&peer.connection, &header, &body)
         .await
@@ -323,16 +323,9 @@ async fn try_mesh_completion_peer(
                     Ok(Some(n)) => {
                         buffer.extend_from_slice(&raw_buf[..n]);
 
-                        while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
-                            let line_bytes = buffer.split_to(pos + 1);
-                            let line = match std::str::from_utf8(&line_bytes[..pos]) {
-                                Ok(s) => s.trim(),
-                                Err(_) => continue,
-                            };
-                            if line.is_empty() { continue; }
-
+                        while let Some(line) = pop_ndjson_line(&mut buffer) {
                             let ollama_chunk: OllamaGenerateResponse =
-                                match serde_json::from_str(line) {
+                                match serde_json::from_str(&line) {
                                     Ok(c) => c,
                                     Err(_) => continue,
                                 };
