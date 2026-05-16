@@ -158,7 +158,6 @@ async fn test_models_aggregates_from_mock_ollama() {
     assert_eq!(data[0]["id"], "llama3:8b");
 }
 
-
 /// Spin up a mock Ollama server that:
 ///   - lists `models` on /api/tags
 ///   - returns 404 for any /api/chat call whose request model is not in `models`
@@ -223,7 +222,10 @@ async fn mock_ollama(models: Vec<&'static str>, reply: &'static str) -> SocketAd
 
 /// Spin up a Mesh node bound to an ephemeral port and return it (already
 /// wrapped in Arc) along with its listening socket address.
-async fn make_mesh_node(name: &'static str, ollama_url: String) -> (Arc<meshgpu_net::mesh::Mesh>, SocketAddr) {
+async fn make_mesh_node(
+    name: &'static str,
+    ollama_url: String,
+) -> (Arc<meshgpu_net::mesh::Mesh>, SocketAddr) {
     let identity = meshgpu_crypto::identity::NodeIdentity::generate();
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let mesh = meshgpu_net::mesh::Mesh::new(
@@ -279,7 +281,8 @@ async fn test_chat_falls_back_to_mesh_peer_when_local_lacks_model() {
         .await;
 
     // A connects to B using B's invite.
-    let invite = meshgpu_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    let invite =
+        meshgpu_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
     mesh_a.connect_to_peer(&invite).await.unwrap();
     // Allow capability exchange to complete on both sides.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -333,8 +336,7 @@ async fn test_chat_falls_back_to_mesh_when_local_ollama_down() {
     // Only B has a working Ollama.
     let ollama_b = mock_ollama(vec!["shared-model"], "from-b").await;
 
-    let (mesh_a, _addr_a) =
-        make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
     let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{ollama_b}")).await;
 
     mesh_b
@@ -474,7 +476,12 @@ async fn test_request_id_is_honored_when_caller_provides_safe_value() {
         .send()
         .await
         .unwrap();
-    let echoed = resp.headers().get("x-request-id").unwrap().to_str().unwrap();
+    let echoed = resp
+        .headers()
+        .get("x-request-id")
+        .unwrap()
+        .to_str()
+        .unwrap();
     assert_eq!(echoed, "caller-trace-abc");
 }
 
@@ -503,7 +510,12 @@ async fn test_request_id_unsafe_input_replaced_with_generated_id() {
         .send()
         .await
         .unwrap();
-    let echoed = resp.headers().get("x-request-id").unwrap().to_str().unwrap();
+    let echoed = resp
+        .headers()
+        .get("x-request-id")
+        .unwrap()
+        .to_str()
+        .unwrap();
     assert_ne!(echoed, "has spaces");
     assert!(echoed.starts_with("req_"));
 }

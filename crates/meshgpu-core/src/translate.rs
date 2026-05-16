@@ -29,9 +29,7 @@ pub fn map_finish_reason(done_reason: Option<&str>) -> &'static str {
 /// Returns None when the input is empty or every entry fails to parse.
 /// IDs are generated from a UUID since Ollama does not emit one. Argument
 /// objects are stringified because OpenAI's tool-call format requires it.
-pub fn ollama_tool_calls_to_openai(
-    raw: Option<&Vec<serde_json::Value>>,
-) -> Option<Vec<ToolCall>> {
+pub fn ollama_tool_calls_to_openai(raw: Option<&Vec<serde_json::Value>>) -> Option<Vec<ToolCall>> {
     let raw = raw?;
     if raw.is_empty() {
         return None;
@@ -884,7 +882,10 @@ mod tests {
             eval_count: Some(5),
         };
         let openai = ollama_chat_to_openai(&resp, "id1", 0);
-        assert_eq!(openai.choices[0].finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(
+            openai.choices[0].finish_reason.as_deref(),
+            Some("tool_calls")
+        );
         let tool_calls = openai.choices[0].message.tool_calls.as_ref().unwrap();
         assert_eq!(tool_calls.len(), 1);
         // Content should be omitted when only tool calls are returned.
