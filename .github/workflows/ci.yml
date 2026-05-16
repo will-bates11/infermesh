@@ -45,3 +45,16 @@ jobs:
 
       - name: Build release
         run: cargo build --release
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    # Run independently so a transient advisory database hiccup or a new
+    # advisory does not block formatting/clippy/test feedback.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit
+      - name: Audit dependency advisories
+        run: cargo audit
