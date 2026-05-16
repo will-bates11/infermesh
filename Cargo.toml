@@ -16,10 +16,11 @@ strip = true
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-# Minimum supported Rust version. The 2024 edition and resolver v3 require
-# at least 1.85. Bump in lockstep with any feature that needs a newer
-# rustc, and update CI matrix when changing.
-rust-version = "1.85"
+# Minimum supported Rust version. The 2024 edition + resolver v3 set the
+# baseline at 1.85; the time 0.3.47 transitive dep (pulled in to clear
+# RUSTSEC-2026-0009) raises it to 1.88. Bump in lockstep with any feature
+# that needs a newer rustc, and update CI matrix when changing.
+rust-version = "1.88"
 
 [workspace.dependencies]
 # Async runtime
@@ -75,7 +76,6 @@ subtle = "2"
 quinn = "0.11"
 rustls = { version = "0.23", features = ["ring", "std"] }
 rcgen = "0.13"
-rustls-pemfile = "2"
 
 # X.509 parsing
 x509-parser = "0.16"
