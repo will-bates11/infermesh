@@ -68,6 +68,23 @@ meshgpu_http_request_duration_seconds_bucket{path="/v1/chat/completions",le="0.5
 # HELP meshgpu_peers_connected Number of currently connected peers
 # TYPE meshgpu_peers_connected gauge
 meshgpu_peers_connected 2
+
+# HELP meshgpu_mesh_relay_requests_total Mesh relay requests served by this node
+# TYPE meshgpu_mesh_relay_requests_total counter
+meshgpu_mesh_relay_requests_total{method="chat",outcome="success"} 18
+
+# HELP meshgpu_mesh_relay_duration_seconds Time spent forwarding a relay request
+# TYPE meshgpu_mesh_relay_duration_seconds histogram
+meshgpu_mesh_relay_duration_seconds_bucket{method="chat",le="1"} 12
+
+# HELP meshgpu_mesh_capability_exchange_failures_total Capability exchange failures
+# TYPE meshgpu_mesh_capability_exchange_failures_total counter
+meshgpu_mesh_capability_exchange_failures_total 0
+
+# HELP meshgpu_mesh_reconnect_attempts_total Reconnect attempts to known peers
+# TYPE meshgpu_mesh_reconnect_attempts_total counter
+meshgpu_mesh_reconnect_attempts_total{outcome="success"} 4
+meshgpu_mesh_reconnect_attempts_total{outcome="failure"} 1
 ```
 
 ---
