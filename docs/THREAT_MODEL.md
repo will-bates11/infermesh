@@ -63,7 +63,7 @@ MeshGPU enforces an **explicit peer allowlist**:
 
 Invite codes are short-lived, single-use tokens that encode:
 
-- The inviting node's IPv4 address and mesh port.
+- The inviting node's IP address (IPv4 or IPv6) and mesh port.
 - The inviting node's 32-byte Ed25519 public key.
 - An expiry timestamp (default: **1 hour** from creation; configurable with `--expires-hours`).
 - An XOR checksum byte for typo detection.
@@ -118,7 +118,6 @@ When set:
 - **Key storage security:** The private key at `~/.meshgpu/identity.key` is protected by filesystem permissions (0o600 on Unix). If an attacker has read access to your filesystem, they can steal the key. Full-disk encryption is recommended for production deployments.
 - **API key strength:** MeshGPU does not enforce a minimum API key length or complexity. Use a strong random key (e.g., `openssl rand -hex 32`).
 - **Replay attacks on API requests:** The HTTP API does not use request signing or nonces. A captured API request can be replayed if the API key is still valid.
-- **IPv6 mesh connections:** Invite codes only support IPv4. IPv6 addresses in `--addr` are not supported.
 
 ---
 

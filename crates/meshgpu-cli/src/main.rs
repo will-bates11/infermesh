@@ -574,7 +574,13 @@ async fn run() -> Result<()> {
                 let advertise_addr: SocketAddr = addr
                     .unwrap_or_else(|| "127.0.0.1:9990".to_string())
                     .parse()
-                    .map_err(|_| anyhow!("invalid address format. Use ip:port"))?;
+                    .map_err(|_| {
+                        anyhow!(
+                            "invalid address format. Use ip:port for IPv4 \
+                             (`192.168.1.10:9990`) or [ip]:port for IPv6 \
+                             (`[2001:db8::1]:9990`)."
+                        )
+                    })?;
 
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
