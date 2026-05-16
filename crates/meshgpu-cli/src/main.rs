@@ -85,6 +85,13 @@ enum Commands {
         /// New invites cannot be redeemed until --no-tofu is removed.
         #[arg(long)]
         no_tofu: bool,
+        /// Accept directory REGISTER and LOOKUP traffic from connected
+        /// peers. Off by default. The node still runs as a normal mesh
+        /// participant when this is set; this just lets it answer peer
+        /// discovery queries. See docs/DEPLOYMENT.md for the topology
+        /// this enables.
+        #[arg(long)]
+        enable_directory: bool,
     },
     /// Manage invite codes
     Invite {
@@ -143,7 +150,10 @@ enum Commands {
 enum InviteAction {
     /// Create an invite code for a peer
     Create {
-        /// Override the advertised address (default: 127.0.0.1:9990)
+        /// Override the advertised address (default: 127.0.0.1:9990). In
+        /// the default direct mode this is the local mesh endpoint. With
+        /// --via-rendezvous, it is the rendezvous peer's endpoint
+        /// instead; the redeemer will look up the actual target there.
         #[arg(long)]
         addr: Option<String>,
         /// Hours until the invite expires (default: 1). Anyone who captures the
@@ -151,6 +161,12 @@ enum InviteAction {
         /// is the cheapest defense.
         #[arg(long, default_value = "1")]
         expires_hours: u64,
+        /// Emit a `mesh3r-` invite. The redeemer connects to the
+        /// rendezvous address first, looks up this node's current
+        /// reachable address there, then dials the target directly.
+        /// Requires the rendezvous peer to be running with --enable-directory.
+        #[arg(long)]
+        via_rendezvous: bool,
     },
     /// Accept a peer's invite code
     Accept {
@@ -414,6 +430,7 @@ async fn run() -> Result<()> {
             ollama_url,
             connect,
             no_tofu,
+            enable_directory,
         } => {
             let config = Config::load_or_default(&data_dir);
 
@@ -473,7 +490,7 @@ async fn run() -> Result<()> {
                 lifetime_failure_weight: config.mesh.routing.lifetime_failure_weight,
                 recent_failure_penalty_ms: config.mesh.routing.recent_failure_penalty_ms,
             };
-            let mesh = Mesh::new(
+            let mut mesh = Mesh::new(
                 identity,
                 mesh_bind,
                 node_name.clone(),
@@ -486,6 +503,12 @@ async fn run() -> Result<()> {
             .context("failed to start mesh")?;
             if no_tofu {
                 eprintln!("Trust-on-first-use is DISABLED. Inbound peers must already be trusted.");
+            }
+            if enable_directory {
+                let _registry = mesh.enable_directory();
+                eprintln!(
+                    "Directory mode ENABLED. Peers may REGISTER and LOOKUP through this node."
+                );
             }
             mesh.update_capabilities(local_models).await;
 
@@ -580,6 +603,7 @@ async fn run() -> Result<()> {
             InviteAction::Create {
                 addr,
                 expires_hours,
+                via_rendezvous,
             } => {
                 let identity = load_identity(&identity_path)?;
 
@@ -602,6 +626,7 @@ async fn run() -> Result<()> {
                     addr: advertise_addr,
                     public_key: identity.public_key_bytes(),
                     expires_at: Some(now + expires_hours * 3600),
+                    via_rendezvous,
                 };
 
                 let code = invite.encode().context("failed to encode invite")?;
