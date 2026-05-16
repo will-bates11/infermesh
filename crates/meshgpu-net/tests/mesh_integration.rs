@@ -39,6 +39,7 @@ async fn test_two_node_capability_exchange() {
         mesh1_listener.accept_connections().await;
     });
 
+    let mesh2 = Arc::new(mesh2);
     mesh2.connect_to_peer(&invite).await.unwrap();
 
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -307,4 +308,90 @@ async fn test_mesh3r_redemption_fails_cleanly_when_rendezvous_not_already_open()
     let invite = InviteData::new_via_rendezvous("127.0.0.1:1".parse().unwrap(), [0u8; 32]);
     let result = mesh_redeemer.connect_to_peer(&invite).await;
     assert!(result.is_err());
+}
+
+/// Hole-punching end-to-end via `RequestConnect`. The requester asks
+/// the rendezvous to broker; the rendezvous pushes a PunchHint to the
+/// target's open registered connection; both peers initiate outbound
+/// `connect_with` toward each other simultaneously. On loopback this
+/// trivially completes (no NAT to punch), but the protocol path is
+/// the same one real NAT traversal will exercise.
+#[tokio::test]
+async fn test_request_connect_brokers_simultaneous_open_punch() {
+    init_crypto();
+
+    // Directory node.
+    let mut directory_mesh = make_mesh("directory").await;
+    let _registry = directory_mesh.enable_directory();
+    let dir_addr = directory_mesh.local_addr();
+    let dir_key = directory_mesh.identity().public_key_bytes();
+    let directory_mesh = Arc::new(directory_mesh);
+    let dir_listener = Arc::clone(&directory_mesh);
+    tokio::spawn(async move {
+        dir_listener.accept_connections().await;
+    });
+
+    // Target peer. Connects to the directory and registers itself.
+    let mesh_target = make_mesh("target").await;
+    let target_listen_port = mesh_target.local_addr().port();
+    let target_key = mesh_target.identity().public_key_bytes();
+    let mesh_target = Arc::new(mesh_target);
+    let target_listener = Arc::clone(&mesh_target);
+    tokio::spawn(async move {
+        target_listener.accept_connections().await;
+    });
+    mesh_target
+        .connect_to_peer(&InviteData::new(dir_addr, dir_key))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    {
+        let snapshot = mesh_target.peers_snapshot().await;
+        let conn = snapshot
+            .values()
+            .find(|p| p.public_key == dir_key)
+            .unwrap()
+            .connection
+            .clone();
+        meshgpu_net::directory::send_register(&conn, target_key, Some(target_listen_port), 600)
+            .await
+            .unwrap();
+    }
+
+    // Requester peer. Also connects to the directory first so it can
+    // issue RequestConnect over that trusted channel.
+    let mesh_requester = make_mesh("requester").await;
+    let mesh_requester = Arc::new(mesh_requester);
+    let requester_listener = Arc::clone(&mesh_requester);
+    tokio::spawn(async move {
+        requester_listener.accept_connections().await;
+    });
+    mesh_requester
+        .connect_to_peer(&InviteData::new(dir_addr, dir_key))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    // Issue the rendezvous-brokered redemption. The Mesh-internal
+    // connect_via_rendezvous path uses RequestConnect (not Lookup), so
+    // the directory pushes a PunchHint to the target on the requester's
+    // behalf and the requester then connects toward target_addr.
+    let invite = InviteData::new_via_rendezvous(dir_addr, target_key);
+    mesh_requester.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    // Both sides should now know about each other. With simultaneous
+    // open there can momentarily be two connections per peer; the
+    // dedup-by-pubkey insert into peers settles to one.
+    let req_peers = mesh_requester.peers_snapshot().await;
+    assert!(
+        req_peers.contains_key(&target_key),
+        "requester should hold a peer entry for the target after punch"
+    );
+    let tgt_peers = mesh_target.peers_snapshot().await;
+    let requester_key = mesh_requester.identity().public_key_bytes();
+    assert!(
+        tgt_peers.contains_key(&requester_key),
+        "target should hold a peer entry for the requester (via the punch-initiated connect)"
+    );
 }

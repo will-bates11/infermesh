@@ -49,6 +49,12 @@ pub enum RelayError {
 pub const KIND_RELAY: &str = "relay";
 pub const KIND_CAPABILITY: &str = "capability";
 pub const KIND_DIRECTORY: &str = "directory";
+/// Stream kind for the rendezvous-initiated hole-punching coordinator.
+/// The rendezvous pushes a single `PunchHint` JSON line on a new bi-stream
+/// to a registered peer when another peer asks to be brokered. See
+/// `meshgpu_net::directory` and the docs/DEPLOYMENT.md section on NAT
+/// traversal.
+pub const KIND_PUNCH_HINT: &str = "punch_hint";
 
 /// Header sent at the start of a relay stream to identify the request type.
 #[derive(Debug, Serialize, Deserialize)]
