@@ -78,6 +78,7 @@ pub async fn handle_relay_request_data(
     let endpoint = match header.method.as_str() {
         "chat" => format!("{}/api/chat", ollama_url),
         "generate" => format!("{}/api/generate", ollama_url),
+        "embed" => format!("{}/api/embed", ollama_url),
         other => return Err(RelayError::Upstream(format!("Unknown method: {other}"))),
     };
 

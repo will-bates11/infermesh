@@ -84,7 +84,7 @@ List all available models - both local (from Ollama) and remote (from mesh peers
     {
       "id": "llama3.2:latest",
       "object": "model",
-      "created": 0,
+      "created": 1705322096,
       "owned_by": "ollama"
     },
     {
@@ -141,10 +141,50 @@ Create a chat completion. Supports both streaming and non-streaming modes. Reque
 | `stop` | string or array | No | *(none)* | Stop sequences |
 | `presence_penalty` | float | No | `0.0` | Penalize tokens already in context |
 | `frequency_penalty` | float | No | `0.0` | Penalize frequently used tokens |
-| `n` | int | No | `1` | Number of completions (only `1` supported) |
+| `n` | int | No | `1` | Number of completions. Values greater than `1` return `400 invalid_request_error` (only `1` is implemented). |
 | `user` | string | No | *(none)* | End-user identifier (passed through) |
 | `tools` | array | No | *(none)* | Tool/function definitions |
 | `tool_choice` | string or object | No | *(none)* | Tool choice mode |
+| `stream_options.include_usage` | bool | No | `false` | When `true` on a streaming request, emits a final SSE chunk with `choices: []` and a populated `usage` object before `[DONE]`. |
+
+### Tool calls
+
+When the model invokes a tool, the assistant message includes `tool_calls`
+instead of (or alongside) `content`. The finish reason is `"tool_calls"`.
+
+```json
+{
+  "id": "chatcmpl-abc123",
+  "object": "chat.completion",
+  "created": 1700000000,
+  "model": "llama3.2:latest",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "id": "call_abc",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": "{\"location\":\"Paris\"}"
+            }
+          }
+        ]
+      },
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": {"prompt_tokens": 40, "completion_tokens": 12, "total_tokens": 52}
+}
+```
+
+In streaming mode, the chunk that carries `tool_calls` arrives in
+`choices[0].delta.tool_calls`. Ollama emits the calls as a single message,
+so MeshGPU forwards them in one chunk rather than splitting them across
+multiple deltas.
 
 ### Non-streaming response
 
@@ -257,7 +297,7 @@ data: [DONE]
 
 ## POST /v1/embeddings
 
-Generate embeddings for one or more inputs. Embeddings are served locally only (no mesh fallback). The embedding model must be available on the local Ollama instance.
+Generate embeddings for one or more inputs. Requests route to the local Ollama instance first; if the model is not found locally (404) or the local Ollama is unreachable (502), the proxy falls back to mesh peers that have the embedding model.
 
 ### Request
 

@@ -106,12 +106,45 @@ pub struct ChatCompletionRequest {
     /// Tool choice: "none", "auto", "required", or a specific function object.
     #[serde(default)]
     pub tool_choice: Option<serde_json::Value>,
+    /// Per-stream options. `stream_options.include_usage = true` requests a
+    /// final SSE chunk that reports prompt and completion token counts.
+    #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct StreamOptions {
+    #[serde(default)]
+    pub include_usage: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct ChatMessage {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<MessageContent>,
+    /// Tool calls the assistant produced. None if the message is a regular
+    /// text reply or the model did not invoke any tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+}
+
+/// A single tool call in the OpenAI format. Ollama emits `function.arguments`
+/// as a JSON object; OpenAI requires a stringified JSON. Translation happens
+/// in `translate::ollama_tool_calls_to_openai`.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub call_type: String,
+    pub function: ToolCallFunction,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ChatMessage {
-    pub role: String,
-    pub content: Option<MessageContent>,
+pub struct ToolCallFunction {
+    pub name: String,
+    /// Stringified JSON of the arguments object.
+    pub arguments: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -138,13 +171,18 @@ pub struct ChatChoice {
     pub finish_reason: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Default)]
 pub struct ChatCompletionChunk {
     pub id: String,
     pub object: String,
     pub created: i64,
     pub model: String,
     pub choices: Vec<ChatChunkChoice>,
+    /// Final usage chunk: only emitted when stream_options.include_usage is
+    /// set. The OpenAI spec lets servers send a chunk with `choices: []` and
+    /// `usage` populated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Serialize)]
@@ -154,12 +192,14 @@ pub struct ChatChunkChoice {
     pub finish_reason: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Default)]
 pub struct ChatDelta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
 }
 
 // ── Completions (legacy) ──
@@ -186,6 +226,8 @@ pub struct CompletionRequest {
     pub frequency_penalty: Option<f64>,
     #[serde(default)]
     pub user: Option<String>,
+    #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
 }
 
 #[derive(Debug, Serialize)]
@@ -205,13 +247,15 @@ pub struct CompletionChoice {
     pub finish_reason: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Default)]
 pub struct CompletionChunk {
     pub id: String,
     pub object: String,
     pub created: i64,
     pub model: String,
     pub choices: Vec<CompletionChunkChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Serialize)]
