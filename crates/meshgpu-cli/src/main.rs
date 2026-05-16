@@ -182,17 +182,55 @@ fn load_identity(identity_path: &Path) -> NodeIdentity {
 /// Pools used to derive a deterministic friendly fallback name from the
 /// node's public key. Kept short and lower-case so they look natural in logs.
 const NAME_ADJECTIVES: &[&str] = &[
-    "amber", "azure", "brave", "calm", "cosmic", "crimson", "daring", "eager", "fierce",
-    "glacial", "golden", "happy", "humble", "indigo", "jolly", "keen", "lively", "lunar", "merry",
-    "mystic", "nimble", "noble", "olive", "polar", "quiet", "rapid", "rustic", "silver", "solar",
-    "stormy", "swift", "tidy", "valiant", "vivid", "warm", "witty", "zealous",
+    "amber", "azure", "brave", "calm", "cosmic", "crimson", "daring", "eager", "fierce", "glacial",
+    "golden", "happy", "humble", "indigo", "jolly", "keen", "lively", "lunar", "merry", "mystic",
+    "nimble", "noble", "olive", "polar", "quiet", "rapid", "rustic", "silver", "solar", "stormy",
+    "swift", "tidy", "valiant", "vivid", "warm", "witty", "zealous",
 ];
 const NAME_ANIMALS: &[&str] = &[
-    "aardvark", "badger", "bear", "beaver", "camel", "cheetah", "cobra", "cougar", "coyote",
-    "dolphin", "eagle", "falcon", "ferret", "fox", "gazelle", "gecko", "heron", "hippo", "ibex",
-    "jaguar", "koala", "lemur", "lynx", "manta", "marmot", "moose", "newt", "octopus", "orca",
-    "otter", "panda", "panther", "raven", "salamander", "seal", "sloth", "stork", "tapir",
-    "tiger", "turtle", "viper", "walrus", "wolf",
+    "aardvark",
+    "badger",
+    "bear",
+    "beaver",
+    "camel",
+    "cheetah",
+    "cobra",
+    "cougar",
+    "coyote",
+    "dolphin",
+    "eagle",
+    "falcon",
+    "ferret",
+    "fox",
+    "gazelle",
+    "gecko",
+    "heron",
+    "hippo",
+    "ibex",
+    "jaguar",
+    "koala",
+    "lemur",
+    "lynx",
+    "manta",
+    "marmot",
+    "moose",
+    "newt",
+    "octopus",
+    "orca",
+    "otter",
+    "panda",
+    "panther",
+    "raven",
+    "salamander",
+    "seal",
+    "sloth",
+    "stork",
+    "tapir",
+    "tiger",
+    "turtle",
+    "viper",
+    "walrus",
+    "wolf",
 ];
 
 /// Build a stable two-word identifier from the node's public key so the
@@ -442,18 +480,14 @@ async fn main() {
                 }
             };
             if no_tofu {
-                eprintln!(
-                    "Trust-on-first-use is DISABLED. Inbound peers must already be trusted."
-                );
+                eprintln!("Trust-on-first-use is DISABLED. Inbound peers must already be trusted.");
             }
             mesh.update_capabilities(local_models).await;
 
             let mesh = Arc::new(mesh);
 
             // Reconnect to saved peers (parallel, with per-peer timeout)
-            Arc::clone(&mesh)
-                .reconnect_saved_peers(peer_timeout)
-                .await;
+            Arc::clone(&mesh).reconnect_saved_peers(peer_timeout).await;
 
             // Connect to specified peer if --connect provided
             if let Some(invite_code) = connect {
