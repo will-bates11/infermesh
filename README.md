@@ -1,7 +1,7 @@
 # MeshGPU
 
 [![CI](https://github.com/will-bates11/meshgpu/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/will-bates11/meshgpu/actions/workflows/ci.yml)
-[![MSRV](https://img.shields.io/badge/MSRV-1.85-orange.svg)](https://github.com/will-bates11/meshgpu/blob/main/Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.88-orange.svg)](https://github.com/will-bates11/meshgpu/blob/main/Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **Peer-to-peer mesh network for sharing GPU resources across machines for local LLM inference.**
@@ -35,7 +35,7 @@ MeshGPU lets you pool the GPU/compute of multiple machines into a single OpenAI-
 
 ### Prerequisites
 
-- [Rust](https://rustup.rs/) 1.85 or later (stable; 2024 edition)
+- [Rust](https://rustup.rs/) 1.88 or later (stable; 2024 edition)
 - [Ollama](https://ollama.com/) running locally with at least one model pulled
 
 ### Build
@@ -347,7 +347,7 @@ See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the full security model inc
 
 ### Requirements
 
-- Rust 1.85 or later (stable, 2024 edition, resolver v3). The repository
+- Rust 1.88 or later (stable, 2024 edition, resolver v3). The repository
   pins `channel = "stable"` in `rust-toolchain.toml`, so `rustup` picks
   up the right toolchain automatically.
 - On Windows with MSVC: MinGW may be needed for `dlltool` (ring crate dependency)
