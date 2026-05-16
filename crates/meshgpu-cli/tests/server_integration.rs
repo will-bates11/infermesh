@@ -519,3 +519,137 @@ async fn test_request_id_unsafe_input_replaced_with_generated_id() {
     assert_ne!(echoed, "has spaces");
     assert!(echoed.starts_with("req_"));
 }
+
+/// Spin up a mock Ollama that always returns 500 on /api/chat (but lists
+/// the model on /api/tags so it still becomes a candidate peer). Used to
+/// simulate a peer whose local Ollama is broken so mesh routing has to
+/// fail over to a healthy peer.
+async fn broken_ollama(models: Vec<&'static str>) -> SocketAddr {
+    let allowed: Arc<Vec<&'static str>> = Arc::new(models);
+
+    let app = Router::new()
+        .route(
+            "/api/tags",
+            get(move || {
+                let allowed = Arc::clone(&allowed);
+                async move {
+                    let m: Vec<_> = allowed
+                        .iter()
+                        .map(|n| serde_json::json!({"name": n}))
+                        .collect();
+                    axum::Json(serde_json::json!({"models": m}))
+                }
+            }),
+        )
+        .route(
+            "/api/chat",
+            post(|_body: axum::Json<serde_json::Value>| async {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({"error": "ollama crashed"})),
+                )
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// Chaos coverage for the multi-peer fallback path: two mesh peers both
+/// advertise the same model; the first one's Ollama always 500s. The
+/// originator must retry against the second peer transparently. This is
+/// the cheapest stand-in for "real packet loss" we can build without
+/// netem: it forces the routing loop to actually consume its error path
+/// and move on to the next candidate.
+#[tokio::test]
+async fn test_chat_fails_over_to_second_peer_when_first_is_broken() {
+    init_crypto();
+
+    let broken_ollama = broken_ollama(vec!["shared-model"]).await;
+    let healthy_ollama = mock_ollama(vec!["shared-model"], "from-healthy").await;
+
+    let (mesh_origin, _) = make_mesh_node("origin", "http://127.0.0.1:1".to_string()).await;
+    let (mesh_broken, broken_addr) =
+        make_mesh_node("broken", format!("http://{broken_ollama}")).await;
+    let (mesh_healthy, healthy_addr) =
+        make_mesh_node("healthy", format!("http://{healthy_ollama}")).await;
+
+    // Both peers advertise the same model.
+    for m in [&mesh_broken, &mesh_healthy] {
+        m.update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "shared-model".to_string(),
+            parameter_size: None,
+            quantization: None,
+        }])
+        .await;
+    }
+
+    // Originator connects to both peers.
+    let invite_broken = meshgpu_crypto::invite::InviteData::new(
+        broken_addr,
+        mesh_broken.identity().public_key_bytes(),
+    );
+    let invite_healthy = meshgpu_crypto::invite::InviteData::new(
+        healthy_addr,
+        mesh_healthy.identity().public_key_bytes(),
+    );
+    mesh_origin.connect_to_peer(&invite_broken).await.unwrap();
+    mesh_origin.connect_to_peer(&invite_healthy).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(mesh_origin.peer_count().await, 2);
+
+    // Build origin's HTTP proxy.
+    let state = AppState {
+        ollama: OllamaClient::new("http://127.0.0.1:1"),
+        mesh: Some(Arc::clone(&mesh_origin)),
+        api_key: None,
+        node_name: "origin".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Make the request several times. The first peer that's tried is the
+    // one with the lowest routing score, which is randomized for ties.
+    // After enough trials, both broken-first and healthy-first are likely;
+    // either way, the response should come from the healthy peer because
+    // routing fails over on the 500.
+    let client = reqwest::Client::new();
+    let mut successes = 0;
+    for _ in 0..3 {
+        let resp = client
+            .post(format!("http://{proxy_addr}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "shared-model",
+                "messages": [{"role": "user", "content": "ping"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        if resp.status() == 200 {
+            let body: serde_json::Value = resp.json().await.unwrap();
+            let content = body["choices"][0]["message"]["content"].as_str().unwrap();
+            assert_eq!(
+                content, "from-healthy",
+                "fallback must reach the healthy peer",
+            );
+            successes += 1;
+        }
+    }
+    assert_eq!(
+        successes, 3,
+        "every request should succeed via the healthy peer regardless of routing order",
+    );
+}

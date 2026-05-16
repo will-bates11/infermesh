@@ -89,3 +89,6 @@ prometheus = { version = "0.13", default-features = false }
 
 # Test utilities
 tempfile = "3"
+
+# Benchmarking
+criterion = "0.5"
