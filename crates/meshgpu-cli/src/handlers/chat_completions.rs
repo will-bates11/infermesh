@@ -6,7 +6,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use meshgpu_core::ollama_client::OllamaError;
 use meshgpu_core::ollama_types::OllamaChatResponse;
 use meshgpu_core::openai_types::*;
-use meshgpu_core::translate::{chat_request_to_ollama, map_finish_reason, ollama_chat_to_openai};
+use meshgpu_core::translate::{
+    chat_request_to_ollama, map_finish_reason, ollama_chat_to_openai, ollama_tool_calls_to_openai,
+};
 use meshgpu_net::mesh::Mesh;
 use meshgpu_net::relay::{MAX_RELAY_RESPONSE_BYTES, RelayHeader};
 use std::sync::Arc;
@@ -29,6 +31,23 @@ pub async fn chat_completions(
     State(state): State<AppState>,
     OaiJson(req): OaiJson<ChatCompletionRequest>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    if let Some(n) = req.n
+        && n > 1
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: ErrorBody {
+                    message: format!(
+                        "n={n} is not supported; only n=1 is implemented for chat completions"
+                    ),
+                    r#type: "invalid_request_error".to_string(),
+                    code: Some("unsupported_parameter".to_string()),
+                },
+            }),
+        ));
+    }
+
     let stream = req.stream.unwrap_or(false);
 
     // Try local first
@@ -129,6 +148,11 @@ async fn handle_streaming(
     let id = generate_id();
     let created = now_unix();
     let model = req.model.clone();
+    let include_usage = req
+        .stream_options
+        .as_ref()
+        .and_then(|o| o.include_usage)
+        .unwrap_or(false);
 
     let byte_stream = resp.bytes_stream();
 
@@ -144,9 +168,11 @@ async fn handle_streaming(
                 delta: ChatDelta {
                     role: Some("assistant".to_string()),
                     content: Some(String::new()),
+                    tool_calls: None,
                 },
                 finish_reason: None,
             }],
+            usage: None,
         };
         match serde_json::to_string(&initial_chunk) {
             Ok(json) => yield Ok::<_, std::convert::Infallible>(Event::default().data(json)),
@@ -198,8 +224,16 @@ async fn handle_streaming(
                     Err(_) => continue,
                 };
 
+                let tool_calls = ollama_tool_calls_to_openai(
+                    ollama_chunk.message.tool_calls.as_ref(),
+                );
+
                 if ollama_chunk.done {
-                    let finish = map_finish_reason(ollama_chunk.done_reason.as_deref());
+                    let finish = if tool_calls.is_some() {
+                        "tool_calls"
+                    } else {
+                        map_finish_reason(ollama_chunk.done_reason.as_deref())
+                    };
                     let final_chunk = ChatCompletionChunk {
                         id: id.clone(),
                         object: "chat.completion.chunk".to_string(),
@@ -210,9 +244,11 @@ async fn handle_streaming(
                             delta: ChatDelta {
                                 role: None,
                                 content: None,
+                                tool_calls,
                             },
                             finish_reason: Some(finish.to_string()),
                         }],
+                        usage: None,
                     };
                     match serde_json::to_string(&final_chunk) {
                         Ok(json) => yield Ok::<_, std::convert::Infallible>(Event::default().data(json)),
@@ -221,6 +257,26 @@ async fn handle_streaming(
                             break;
                         }
                     }
+
+                    if include_usage {
+                        let usage_chunk = ChatCompletionChunk {
+                            id: id.clone(),
+                            object: "chat.completion.chunk".to_string(),
+                            created,
+                            model: model.clone(),
+                            choices: Vec::new(),
+                            usage: Some(Usage {
+                                prompt_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0),
+                                completion_tokens: ollama_chunk.eval_count.unwrap_or(0),
+                                total_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0)
+                                    + ollama_chunk.eval_count.unwrap_or(0),
+                            }),
+                        };
+                        if let Ok(json) = serde_json::to_string(&usage_chunk) {
+                            yield Ok::<_, std::convert::Infallible>(Event::default().data(json));
+                        }
+                    }
+
                     yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]"));
                 } else {
                     let chunk = ChatCompletionChunk {
@@ -233,9 +289,11 @@ async fn handle_streaming(
                             delta: ChatDelta {
                                 role: None,
                                 content: Some(ollama_chunk.message.content.clone()),
+                                tool_calls,
                             },
                             finish_reason: None,
                         }],
+                        usage: None,
                     };
                     match serde_json::to_string(&chunk) {
                         Ok(json) => yield Ok::<_, std::convert::Infallible>(Event::default().data(json)),
@@ -351,6 +409,11 @@ async fn try_mesh_chat_peer(
     let id = generate_id();
     let created = now_unix();
     let model = req.model.clone();
+    let include_usage = req
+        .stream_options
+        .as_ref()
+        .and_then(|o| o.include_usage)
+        .unwrap_or(false);
 
     if stream {
         let stream = async_stream::stream! {
@@ -383,6 +446,10 @@ async fn try_mesh_chat_peer(
                                     Err(_) => continue,
                                 };
 
+                            let tool_calls = ollama_tool_calls_to_openai(
+                                ollama_chunk.message.tool_calls.as_ref(),
+                            );
+
                             // Emit the role chunk only once we know the peer is responding.
                             if !role_emitted && !ollama_chunk.done {
                                 role_emitted = true;
@@ -396,9 +463,11 @@ async fn try_mesh_chat_peer(
                                         delta: ChatDelta {
                                             role: Some("assistant".to_string()),
                                             content: Some(String::new()),
+                                            tool_calls: None,
                                         },
                                         finish_reason: None,
                                     }],
+                                    usage: None,
                                 };
                                 match serde_json::to_string(&initial) {
                                     Ok(json) => yield Ok::<_, std::convert::Infallible>(
@@ -412,7 +481,11 @@ async fn try_mesh_chat_peer(
                             }
 
                             if ollama_chunk.done {
-                                let finish = map_finish_reason(ollama_chunk.done_reason.as_deref());
+                                let finish = if tool_calls.is_some() {
+                                    "tool_calls"
+                                } else {
+                                    map_finish_reason(ollama_chunk.done_reason.as_deref())
+                                };
                                 let final_chunk = ChatCompletionChunk {
                                     id: id.clone(),
                                     object: "chat.completion.chunk".to_string(),
@@ -420,9 +493,14 @@ async fn try_mesh_chat_peer(
                                     model: model.clone(),
                                     choices: vec![ChatChunkChoice {
                                         index: 0,
-                                        delta: ChatDelta { role: None, content: None },
+                                        delta: ChatDelta {
+                                            role: None,
+                                            content: None,
+                                            tool_calls,
+                                        },
                                         finish_reason: Some(finish.to_string()),
                                     }],
+                                    usage: None,
                                 };
                                 match serde_json::to_string(&final_chunk) {
                                     Ok(json) => yield Ok::<_, std::convert::Infallible>(
@@ -433,6 +511,28 @@ async fn try_mesh_chat_peer(
                                         return;
                                     }
                                 }
+
+                                if include_usage {
+                                    let usage_chunk = ChatCompletionChunk {
+                                        id: id.clone(),
+                                        object: "chat.completion.chunk".to_string(),
+                                        created,
+                                        model: model.clone(),
+                                        choices: Vec::new(),
+                                        usage: Some(Usage {
+                                            prompt_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0),
+                                            completion_tokens: ollama_chunk.eval_count.unwrap_or(0),
+                                            total_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0)
+                                                + ollama_chunk.eval_count.unwrap_or(0),
+                                        }),
+                                    };
+                                    if let Ok(json) = serde_json::to_string(&usage_chunk) {
+                                        yield Ok::<_, std::convert::Infallible>(
+                                            Event::default().data(json)
+                                        );
+                                    }
+                                }
+
                                 yield Ok::<_, std::convert::Infallible>(
                                     Event::default().data("[DONE]")
                                 );
@@ -447,9 +547,11 @@ async fn try_mesh_chat_peer(
                                         delta: ChatDelta {
                                             role: None,
                                             content: Some(ollama_chunk.message.content.clone()),
+                                            tool_calls,
                                         },
                                         finish_reason: None,
                                     }],
+                                    usage: None,
                                 };
                                 match serde_json::to_string(&chunk) {
                                     Ok(json) => yield Ok::<_, std::convert::Infallible>(

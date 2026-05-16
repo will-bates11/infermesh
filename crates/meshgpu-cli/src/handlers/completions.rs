@@ -31,6 +31,23 @@ pub async fn completions(
     State(state): State<AppState>,
     OaiJson(req): OaiJson<CompletionRequest>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    if let Some(n) = req.n
+        && n > 1
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: ErrorBody {
+                    message: format!(
+                        "n={n} is not supported; only n=1 is implemented for text completions"
+                    ),
+                    r#type: "invalid_request_error".to_string(),
+                    code: Some("unsupported_parameter".to_string()),
+                },
+            }),
+        ));
+    }
+
     let stream = req.stream.unwrap_or(false);
 
     // Try local first
@@ -126,6 +143,11 @@ async fn handle_streaming(
     let id = generate_id();
     let created = now_unix();
     let model = req.model.clone();
+    let include_usage = req
+        .stream_options
+        .as_ref()
+        .and_then(|o| o.include_usage)
+        .unwrap_or(false);
 
     let byte_stream = resp.bytes_stream();
 
@@ -184,6 +206,7 @@ async fn handle_streaming(
                             text: String::new(),
                             finish_reason: Some(finish.to_string()),
                         }],
+                        usage: None,
                     };
                     match serde_json::to_string(&final_chunk) {
                         Ok(json) => yield Ok::<_, std::convert::Infallible>(Event::default().data(json)),
@@ -192,6 +215,26 @@ async fn handle_streaming(
                             break;
                         }
                     }
+
+                    if include_usage {
+                        let usage_chunk = CompletionChunk {
+                            id: id.clone(),
+                            object: "text_completion".to_string(),
+                            created,
+                            model: model.clone(),
+                            choices: Vec::new(),
+                            usage: Some(Usage {
+                                prompt_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0),
+                                completion_tokens: ollama_chunk.eval_count.unwrap_or(0),
+                                total_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0)
+                                    + ollama_chunk.eval_count.unwrap_or(0),
+                            }),
+                        };
+                        if let Ok(json) = serde_json::to_string(&usage_chunk) {
+                            yield Ok::<_, std::convert::Infallible>(Event::default().data(json));
+                        }
+                    }
+
                     yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]"));
                 } else {
                     let chunk = CompletionChunk {
@@ -204,6 +247,7 @@ async fn handle_streaming(
                             text: ollama_chunk.response.clone(),
                             finish_reason: None,
                         }],
+                        usage: None,
                     };
                     match serde_json::to_string(&chunk) {
                         Ok(json) => yield Ok::<_, std::convert::Infallible>(Event::default().data(json)),
@@ -319,6 +363,11 @@ async fn try_mesh_completion_peer(
     let id = generate_id();
     let created = now_unix();
     let model = req.model.clone();
+    let include_usage = req
+        .stream_options
+        .as_ref()
+        .and_then(|o| o.include_usage)
+        .unwrap_or(false);
 
     if stream {
         let stream = async_stream::stream! {
@@ -360,6 +409,7 @@ async fn try_mesh_completion_peer(
                                         text: String::new(),
                                         finish_reason: Some(finish.to_string()),
                                     }],
+                                    usage: None,
                                 };
                                 match serde_json::to_string(&final_chunk) {
                                     Ok(json) => yield Ok::<_, std::convert::Infallible>(
@@ -370,6 +420,28 @@ async fn try_mesh_completion_peer(
                                         return;
                                     }
                                 }
+
+                                if include_usage {
+                                    let usage_chunk = CompletionChunk {
+                                        id: id.clone(),
+                                        object: "text_completion".to_string(),
+                                        created,
+                                        model: model.clone(),
+                                        choices: Vec::new(),
+                                        usage: Some(Usage {
+                                            prompt_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0),
+                                            completion_tokens: ollama_chunk.eval_count.unwrap_or(0),
+                                            total_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0)
+                                                + ollama_chunk.eval_count.unwrap_or(0),
+                                        }),
+                                    };
+                                    if let Ok(json) = serde_json::to_string(&usage_chunk) {
+                                        yield Ok::<_, std::convert::Infallible>(
+                                            Event::default().data(json)
+                                        );
+                                    }
+                                }
+
                                 yield Ok::<_, std::convert::Infallible>(
                                     Event::default().data("[DONE]")
                                 );
@@ -384,6 +456,7 @@ async fn try_mesh_completion_peer(
                                         text: ollama_chunk.response.clone(),
                                         finish_reason: None,
                                     }],
+                                    usage: None,
                                 };
                                 match serde_json::to_string(&chunk) {
                                     Ok(json) => yield Ok::<_, std::convert::Infallible>(

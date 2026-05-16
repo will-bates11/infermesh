@@ -21,6 +21,11 @@ pub struct OllamaChatMessage {
     /// Base64-encoded image data for multimodal requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<String>>,
+    /// Tool calls returned by Ollama. The shape is
+    /// `[{ "function": { "name": "...", "arguments": {...} } }, ...]`.
+    /// Kept as untyped JSON so changes in Ollama's schema do not break parsing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
