@@ -6,7 +6,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use meshgpu_core::ollama_client::OllamaError;
 use meshgpu_core::ollama_types::OllamaGenerateResponse;
 use meshgpu_core::openai_types::*;
-use meshgpu_core::translate::{completion_request_to_ollama, ollama_generate_to_openai};
+use meshgpu_core::translate::{
+    completion_request_to_ollama, map_finish_reason, ollama_generate_to_openai,
+};
 use meshgpu_net::mesh::Mesh;
 use meshgpu_net::relay::RelayHeader;
 use std::sync::Arc;
@@ -42,13 +44,14 @@ pub async fn completions(
         return local_result;
     }
 
-    // Only fall back to mesh when Ollama returned model-not-found (404).
-    // Do not fall back on 5xx or network errors -- those indicate Ollama is up
-    // but unhealthy, and a different node is unlikely to help.
+    // Fall back to mesh when the local Ollama can't serve this request:
+    //   - 404: model not pulled locally; another peer may have it
+    //   - 502: local Ollama unreachable or returned a non-success status
+    //          (covered by mapping HTTP/transport errors to BAD_GATEWAY)
     if let (Some(mesh), Err((status, _))) = (&state.mesh, &local_result)
-        && *status == StatusCode::NOT_FOUND
+        && (*status == StatusCode::NOT_FOUND || *status == StatusCode::BAD_GATEWAY)
     {
-        tracing::info!(model = %req.model, "local Ollama failed, trying mesh peers");
+        tracing::info!(model = %req.model, status = %status, "local Ollama failed, trying mesh peers");
         return handle_mesh_completion(mesh, &req, stream).await;
     }
 
@@ -170,6 +173,7 @@ async fn handle_streaming(
                 };
 
                 if ollama_chunk.done {
+                    let finish = map_finish_reason(ollama_chunk.done_reason.as_deref());
                     let final_chunk = CompletionChunk {
                         id: id.clone(),
                         object: "text_completion".to_string(),
@@ -178,7 +182,7 @@ async fn handle_streaming(
                         choices: vec![CompletionChunkChoice {
                             index: 0,
                             text: String::new(),
-                            finish_reason: Some("stop".to_string()),
+                            finish_reason: Some(finish.to_string()),
                         }],
                     };
                     match serde_json::to_string(&final_chunk) {
@@ -345,6 +349,7 @@ async fn try_mesh_completion_peer(
                                 };
 
                             if ollama_chunk.done {
+                                let finish = map_finish_reason(ollama_chunk.done_reason.as_deref());
                                 let final_chunk = CompletionChunk {
                                     id: id.clone(),
                                     object: "text_completion".to_string(),
@@ -353,7 +358,7 @@ async fn try_mesh_completion_peer(
                                     choices: vec![CompletionChunkChoice {
                                         index: 0,
                                         text: String::new(),
-                                        finish_reason: Some("stop".to_string()),
+                                        finish_reason: Some(finish.to_string()),
                                     }],
                                 };
                                 match serde_json::to_string(&final_chunk) {

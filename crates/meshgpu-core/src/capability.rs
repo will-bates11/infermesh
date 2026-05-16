@@ -20,6 +20,11 @@ pub struct CapabilityMessage {
     /// is logged when versions differ.
     #[serde(default = "default_version")]
     pub version: u32,
+    /// Port this node is listening on for mesh connections. Set on outbound
+    /// capability messages so the receiver can store a reconnectable address
+    /// instead of the ephemeral remote socket port. None for legacy peers.
+    #[serde(default)]
+    pub listen_port: Option<u16>,
 }
 
 fn default_version() -> u32 {
@@ -41,6 +46,7 @@ mod tests {
             }],
             accepting_requests: true,
             version: PROTOCOL_VERSION,
+            listen_port: Some(9990),
         };
         let json = serde_json::to_string(&msg).unwrap();
         let decoded: CapabilityMessage = serde_json::from_str(&json).unwrap();
@@ -49,6 +55,7 @@ mod tests {
         assert_eq!(decoded.models[0].name, "llama3:8b");
         assert!(decoded.accepting_requests);
         assert_eq!(decoded.version, PROTOCOL_VERSION);
+        assert_eq!(decoded.listen_port, Some(9990));
     }
 
     #[test]
@@ -58,6 +65,7 @@ mod tests {
             models: vec![],
             accepting_requests: false,
             version: PROTOCOL_VERSION,
+            listen_port: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         let decoded: CapabilityMessage = serde_json::from_str(&json).unwrap();
@@ -70,6 +78,7 @@ mod tests {
         let json = r#"{"node_name":"legacy","models":[],"accepting_requests":true}"#;
         let decoded: CapabilityMessage = serde_json::from_str(json).unwrap();
         assert_eq!(decoded.version, 1);
+        assert!(decoded.listen_port.is_none());
     }
 
     #[test]
@@ -99,6 +108,7 @@ mod tests {
             models,
             accepting_requests: true,
             version: PROTOCOL_VERSION,
+            listen_port: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.len() > 64 * 1024, "expected oversized message");
