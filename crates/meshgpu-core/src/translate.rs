@@ -15,6 +15,16 @@ pub fn models_match(a: &str, b: &str) -> bool {
     normalize_model_name(a) == normalize_model_name(b)
 }
 
+/// Map Ollama's `done_reason` to the OpenAI `finish_reason` string. Used by
+/// both streaming and non-streaming response builders so the two paths agree.
+pub fn map_finish_reason(done_reason: Option<&str>) -> &'static str {
+    match done_reason {
+        Some("length") => "length",
+        Some("stop") | None => "stop",
+        Some(_) => "stop",
+    }
+}
+
 // ── Internal helpers ──
 
 /// Convert OpenAI Stop type to Vec<String> for Ollama
@@ -131,11 +141,7 @@ pub fn ollama_chat_to_openai(
     id: &str,
     created: i64,
 ) -> ChatCompletionResponse {
-    let finish_reason = match ollama.done_reason.as_deref() {
-        Some("stop") | None => "stop",
-        Some("length") => "length",
-        Some(_) => "stop",
-    };
+    let finish_reason = map_finish_reason(ollama.done_reason.as_deref());
     ChatCompletionResponse {
         id: id.to_string(),
         object: "chat.completion".to_string(),
@@ -184,11 +190,7 @@ pub fn ollama_generate_to_openai(
     id: &str,
     created: i64,
 ) -> CompletionResponse {
-    let finish_reason = match ollama.done_reason.as_deref() {
-        Some("stop") | None => "stop",
-        Some("length") => "length",
-        Some(_) => "stop",
-    };
+    let finish_reason = map_finish_reason(ollama.done_reason.as_deref());
     CompletionResponse {
         id: id.to_string(),
         object: "text_completion".to_string(),
