@@ -18,20 +18,33 @@ pub enum InviteError {
 ///
 /// Three on-wire formats are supported.
 ///
-///   * `mesh3-<base58>` — current. Carries either IPv4 or IPv6 endpoints,
-///     plus expiry and a checksum.
+///   * `mesh3-<base58>` — direct. The address is the target's own
+///     reachable mesh endpoint. IPv4 or IPv6.
+///   * `mesh3r-<base58>` — rendezvous-brokered. The address is a
+///     directory-mode peer that knows where the target currently is.
+///     The redeeming peer connects to the rendezvous, looks up
+///     `public_key`, and dials the result. Same on-wire payload as
+///     `mesh3-`; only the prefix differs so legacy decoders won't
+///     accidentally accept one for the other.
 ///   * `mesh2-<base58>` — previous. IPv4 only, expiry + checksum.
 ///   * `mesh-<base58>` and bare base58 — legacy. IPv4 only, no expiry, no
 ///     checksum.
 ///
-/// All three are still accepted on decode so existing invites that have
-/// already been shared do not stop working.
+/// All earlier formats are still accepted on decode so existing invites
+/// that have already been shared do not stop working.
 #[derive(Debug, Clone)]
 pub struct InviteData {
+    /// In direct mode, the target's own mesh endpoint. In rendezvous
+    /// mode (`via_rendezvous == true`), the rendezvous peer's endpoint;
+    /// the actual target is looked up there.
     pub addr: SocketAddr,
     pub public_key: [u8; 32],
     /// Unix timestamp after which this invite is invalid (None = no expiry).
     pub expires_at: Option<u64>,
+    /// When true, `addr` points at a directory rather than the target.
+    /// Set by decode when the prefix is `mesh3r-`; encode picks the
+    /// prefix from this flag.
+    pub via_rendezvous: bool,
 }
 
 const FAMILY_V4: u8 = 4;
@@ -45,12 +58,26 @@ const V3_V4_LEN: usize = 48;
 const V3_V6_LEN: usize = 60;
 
 impl InviteData {
-    /// Create an invite with no expiry.
+    /// Create a direct invite with no expiry.
     pub fn new(addr: SocketAddr, public_key: [u8; 32]) -> Self {
         Self {
             addr,
             public_key,
             expires_at: None,
+            via_rendezvous: false,
+        }
+    }
+
+    /// Create a rendezvous-brokered invite. `addr` is the directory peer
+    /// the redeemer should ask; `public_key` is the target peer's key,
+    /// which the directory uses as the lookup index AND which the
+    /// redeemer pins during the final mTLS handshake.
+    pub fn new_via_rendezvous(addr: SocketAddr, public_key: [u8; 32]) -> Self {
+        Self {
+            addr,
+            public_key,
+            expires_at: None,
+            via_rendezvous: true,
         }
     }
 
@@ -82,12 +109,26 @@ impl InviteData {
         let checksum = buf.iter().fold(0u8, |acc, &b| acc ^ b);
         buf.push(checksum);
 
-        Ok(format!("mesh3-{}", bs58::encode(&buf).into_string()))
+        let prefix = if self.via_rendezvous {
+            "mesh3r-"
+        } else {
+            "mesh3-"
+        };
+        Ok(format!("{prefix}{}", bs58::encode(&buf).into_string()))
     }
 
-    /// Decode a `mesh3-`, `mesh2-`, or legacy `mesh-` invite code. Bare
-    /// base58 with no prefix is also accepted as a last-resort legacy path.
+    /// Decode a `mesh3-`, `mesh3r-`, `mesh2-`, or legacy `mesh-` invite
+    /// code. Bare base58 with no prefix is accepted as a last-resort
+    /// legacy path.
     pub fn decode(code: &str) -> Result<Self, InviteError> {
+        // Check the rendezvous form first because "mesh3r-" also starts
+        // with "mesh3-" if we were to strip greedily; explicit ordering
+        // avoids the overlap.
+        if let Some(b58) = code.strip_prefix("mesh3r-") {
+            let mut decoded = decode_v3(b58)?;
+            decoded.via_rendezvous = true;
+            return Ok(decoded);
+        }
         if let Some(b58) = code.strip_prefix("mesh3-") {
             return decode_v3(b58);
         }
@@ -134,6 +175,7 @@ fn decode_v3_v4(bytes: &[u8]) -> Result<InviteData, InviteError> {
         addr: SocketAddr::new(IpAddr::V4(ip), port),
         public_key,
         expires_at: validate_expiry(expiry)?,
+        via_rendezvous: false,
     })
 }
 
@@ -158,6 +200,7 @@ fn decode_v3_v6(bytes: &[u8]) -> Result<InviteData, InviteError> {
         addr: SocketAddr::new(IpAddr::V6(ip), port),
         public_key,
         expires_at: validate_expiry(expiry)?,
+        via_rendezvous: false,
     })
 }
 
@@ -208,6 +251,7 @@ fn decode_v2(b58: &str) -> Result<InviteData, InviteError> {
         addr: SocketAddr::new(IpAddr::V4(ip), port),
         public_key,
         expires_at: validate_expiry(expiry)?,
+        via_rendezvous: false,
     })
 }
 
@@ -229,6 +273,7 @@ fn decode_v1(b58: &str) -> Result<InviteData, InviteError> {
         addr: SocketAddr::new(IpAddr::V4(ip), port),
         public_key,
         expires_at: None,
+        via_rendezvous: false,
     })
 }
 
@@ -305,6 +350,7 @@ mod tests {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9990),
             public_key: key,
             expires_at: Some(far_future),
+            via_rendezvous: false,
         };
         let code = invite.encode().unwrap();
         let decoded = InviteData::decode(&code).unwrap();
@@ -319,6 +365,7 @@ mod tests {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9990),
             public_key: [1u8; 32],
             expires_at: Some(past),
+            via_rendezvous: false,
         };
         let code = invite.encode().unwrap();
         assert!(matches!(
@@ -333,6 +380,7 @@ mod tests {
             addr: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9990),
             public_key: [1u8; 32],
             expires_at: Some(1_000_000),
+            via_rendezvous: false,
         };
         let code = invite.encode().unwrap();
         assert!(matches!(
@@ -505,6 +553,7 @@ mod tests {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9990),
             public_key: [3u8; 32],
             expires_at: Some(now - 1),
+            via_rendezvous: false,
         };
         let code = just_past.encode().unwrap();
         assert!(matches!(
@@ -516,6 +565,7 @@ mod tests {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9990),
             public_key: [3u8; 32],
             expires_at: Some(now + 5),
+            via_rendezvous: false,
         };
         let code = near_future.encode().unwrap();
         let decoded = InviteData::decode(&code).unwrap();

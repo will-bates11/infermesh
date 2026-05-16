@@ -48,6 +48,7 @@ pub enum RelayError {
 /// without `kind` fall back to structural detection.
 pub const KIND_RELAY: &str = "relay";
 pub const KIND_CAPABILITY: &str = "capability";
+pub const KIND_DIRECTORY: &str = "directory";
 
 /// Header sent at the start of a relay stream to identify the request type.
 #[derive(Debug, Serialize, Deserialize)]

@@ -276,12 +276,108 @@ which a network attacker who reaches the mesh port could try to join.
 
 ---
 
-## Cutting the cord (planned)
+## Rendezvous-based discovery (no WireGuard required)
 
-Phase A2 will add NAT traversal directly into MeshGPU, using STUN-style
-hole punching with a tiny rendezvous service. After that, WireGuard
-becomes optional — you'll still get the encryption and trust pinning
-from mTLS, just without the tunnel.
+For deployments where at least one node has a stable, reachable address
+(public IP, port-forwarded home connection, or a small cloud instance),
+the simpler path is to run *that* node as a **directory** and have the
+others register with it. This is the built-in rendezvous mechanism
+shipped in Phase A2.
 
-Until then, WireGuard is the boring, well-understood answer. It will
-keep working forever, so even after A2 lands, this recipe stays valid.
+### Topology
+
+```
+  ┌───────────────┐                    ┌───────────────┐
+  │ workstation   │                    │ laptop        │
+  │ (no public IP)│                    │ (no public IP)│
+  └───┬───────┬───┘                    └───────┬───────┘
+      │       │ register / lookup              │
+      │       └───────┐         ┌──────────────┘
+      │               ▼         ▼
+      │           ┌──────────────────┐
+      └──────────►│ server           │
+                  │ public IP        │
+                  │ --enable-directory
+                  └──────────────────┘
+```
+
+Each node still talks QUIC directly to every other node it has a
+connection with; the directory only answers "where is peer X right
+now?" The redeeming node verifies the target's pinned public key on
+the second hop's mTLS handshake, so a malicious directory can only
+deny service, not impersonate the target.
+
+### Setup
+
+1. Start the directory node:
+
+    ```bash
+    meshgpu start --enable-directory --mesh-port 9990
+    ```
+
+   This is a normal `meshgpu start` plus directory acceptance. The
+   directory node can also serve inference normally.
+
+2. From the directory node, hand each other peer a direct invite to
+   the directory:
+
+    ```bash
+    meshgpu invite create --addr <server-public-ip>:9990
+    # workstation gets one, laptop gets one
+    ```
+
+3. Each peer starts and connects to the directory using its direct
+   invite:
+
+    ```bash
+    meshgpu start --connect "mesh3-..."
+    ```
+
+   This puts them in the trust set on both sides.
+
+4. **(Coming soon: automatic periodic registration.)** For now, each
+   peer can register manually after connecting via the directory
+   protocol. A future revision will register automatically based on a
+   `[rendezvous]` config block.
+
+5. To grant a third peer access to one of the others via the directory,
+   the target generates a rendezvous invite:
+
+    ```bash
+    # on workstation, after it has registered with the server:
+    meshgpu invite create --addr <server-public-ip>:9990 --via-rendezvous
+    ```
+
+   The resulting `mesh3r-...` invite tells the redeemer "ask the
+   rendezvous at this address for me." The redeemer must already have
+   an open connection to the rendezvous (step 3) for the lookup to go
+   through.
+
+### Limitations
+
+The directory solves **address discovery** but does not yet solve
+**bidirectional NAT**. The looked-up address has to be reachable from
+the redeemer — either because the target is on a public IP or because
+it has a port forward. Two nodes both behind symmetric NAT still cannot
+reach each other without WireGuard or a future hole-punching extension.
+
+For the common topology of "two clients behind home NATs and one
+public server," the directory is exactly enough: the server reaches
+both, and either client reaches the other *through* the server's
+inference relay. Direct client-to-client requires either WireGuard
+(this section) or port forwarding on at least one side.
+
+## When to pick which
+
+| Situation | Recommended |
+|-----------|-------------|
+| All nodes on one LAN | Neither; plain `meshgpu start` works |
+| Mix of LAN and one public node | Directory mode on the public node |
+| All nodes behind NAT, no public node | WireGuard |
+| You want everything encrypted at the network layer too | WireGuard |
+| You want to avoid running a tunnel daemon | Directory mode |
+
+WireGuard is the boring, well-understood option and remains the
+recommendation when no node has a public address. The directory is a
+lighter-weight alternative that removes the tunnel when even one node
+is reachable.
