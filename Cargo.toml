@@ -16,6 +16,10 @@ strip = true
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+# Minimum supported Rust version. The 2024 edition and resolver v3 require
+# at least 1.85. Bump in lockstep with any feature that needs a newer
+# rustc, and update CI matrix when changing.
+rust-version = "1.85"
 
 [workspace.dependencies]
 # Async runtime

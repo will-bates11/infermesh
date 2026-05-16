@@ -1,0 +1,7 @@
+[toolchain]
+# All contributors and CI build with the latest stable rustc. The minimum
+# supported Rust version is recorded in the workspace package metadata
+# (Cargo.toml rust-version field) so cargo will refuse to build with an
+# older toolchain.
+channel = "stable"
+components = ["rustfmt", "clippy"]

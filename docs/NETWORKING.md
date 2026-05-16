@@ -190,7 +190,7 @@ mesh2-<base58([4-byte IPv4][2-byte port][32-byte Ed25519 pubkey][8-byte expiry][
 Example: `mesh2-Kne5ccS5LdR5FTsGDUhgzokt2dKZK2vM8WQ1sx17tq3HvnP4BRaK`
 
 - **IPv4 only:** Invite codes currently support IPv4 addresses only.
-- **Expiry:** By default, invite codes expire after 24 hours. Use `--expires-hours` to customize.
+- **Expiry:** By default, invite codes expire after **1 hour**. Use `--expires-hours` to lengthen if you need a wider redemption window, but treat each hour of validity as added exposure if the code leaks.
 - **Checksum:** A single XOR byte at the end allows typo detection.
 - **Identity pinning:** The Ed25519 public key in the invite is used to verify the peer's identity during the QUIC handshake. An intercepted invite cannot be used to impersonate the target peer.
 
@@ -210,7 +210,9 @@ The peer connected but advertised no models. This usually means Ollama wasn't re
 
 ### Peer disconnects after ~30 seconds
 
-This was a known issue fixed in Phase 4. If you see this, make sure you're running the latest build with QUIC keep-alive enabled.
+This used to happen on builds without QUIC keep-alive. Make sure both nodes
+are running the current release; the QUIC transport now sends keep-alives
+every 10 seconds and tolerates 5 minutes of idle time.
 
 ### "Address in use" error
 
@@ -222,8 +224,15 @@ MeshGPU tries local Ollama first. If the model exists locally, it will always be
 
 ### Invite code rejected as expired
 
-Invite codes expire after 24 hours by default. Generate a new one with `meshgpu invite create`. To create a longer-lived invite, use `--expires-hours`:
+Invite codes expire after 1 hour by default. Generate a new one with `meshgpu invite create`. To create a longer-lived invite, use `--expires-hours`:
 
 ```bash
 meshgpu invite create --addr 192.168.1.100:9990 --expires-hours 168
 ```
+
+### Inbound peer rejected with "peer not in trusted set and TOFU bootstrap is disabled"
+
+The node was started with `--no-tofu` and the connecting peer is not yet in
+its trust set. Either remove `--no-tofu` to accept the new peer, or have the
+node connect outbound to the new peer first via `--connect <invite>` so its
+key is added before the inbound attempt.

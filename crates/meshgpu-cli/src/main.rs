@@ -840,3 +840,81 @@ async fn main() {
         }
     }
 }
+
+#[cfg(test)]
+mod cli_parse_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn start_parses_with_no_tofu() {
+        let cli = Cli::try_parse_from(["meshgpu", "start", "--no-tofu"]).unwrap();
+        match cli.command {
+            Commands::Start { no_tofu, .. } => assert!(no_tofu),
+            _ => panic!("expected Start"),
+        }
+    }
+
+    #[test]
+    fn start_parses_default_no_tofu_off() {
+        let cli = Cli::try_parse_from(["meshgpu", "start"]).unwrap();
+        match cli.command {
+            Commands::Start { no_tofu, .. } => assert!(!no_tofu),
+            _ => panic!("expected Start"),
+        }
+    }
+
+    #[test]
+    fn init_rotate_requires_yes() {
+        // --rotate without --yes should be a clap error (the `requires` rule).
+        assert!(Cli::try_parse_from(["meshgpu", "init", "--rotate"]).is_err());
+    }
+
+    #[test]
+    fn init_rotate_with_yes_parses() {
+        let cli = Cli::try_parse_from(["meshgpu", "init", "--rotate", "--yes"]).unwrap();
+        match cli.command {
+            Commands::Init { rotate, yes, .. } => {
+                assert!(rotate);
+                assert!(yes);
+            }
+            _ => panic!("expected Init"),
+        }
+    }
+
+    #[test]
+    fn invite_create_default_expiry_is_one_hour() {
+        let cli = Cli::try_parse_from(["meshgpu", "invite", "create"]).unwrap();
+        match cli.command {
+            Commands::Invite {
+                action: InviteAction::Create { expires_hours, .. },
+            } => assert_eq!(expires_hours, 1),
+            _ => panic!("expected Invite::Create"),
+        }
+    }
+
+    #[test]
+    fn models_json_flag_parses() {
+        let cli = Cli::try_parse_from(["meshgpu", "models", "--json"]).unwrap();
+        match cli.command {
+            Commands::Models { json, .. } => assert!(json),
+            _ => panic!("expected Models"),
+        }
+    }
+
+    #[test]
+    fn peers_list_json_flag_parses() {
+        let cli = Cli::try_parse_from(["meshgpu", "peers", "list", "--json"]).unwrap();
+        match cli.command {
+            Commands::Peers {
+                action: PeersAction::List { json },
+            } => assert!(json),
+            _ => panic!("expected Peers::List"),
+        }
+    }
+
+    #[test]
+    fn unknown_subcommand_is_rejected() {
+        assert!(Cli::try_parse_from(["meshgpu", "blah"]).is_err());
+    }
+}
