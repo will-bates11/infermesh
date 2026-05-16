@@ -26,6 +26,8 @@ All peer-to-peer communication uses **QUIC with mutual TLS (mTLS)**:
 
 The ALPN protocol identifier is `meshgpu/1`. Connections using a different ALPN are rejected.
 
+Every QUIC stream's first JSON line carries an explicit `kind` discriminator (`"relay"` or `"capability"`) so the receiver dispatches on the declared type rather than guessing from the field set. Legacy peers that predate the discriminator are still accepted via structural detection; unknown `kind` values are rejected outright so a future protocol change cannot be silently downgraded.
+
 ---
 
 ## Peer Identity: Ed25519

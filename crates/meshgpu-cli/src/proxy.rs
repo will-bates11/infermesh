@@ -1,7 +1,7 @@
 use axum::Json;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -13,6 +13,12 @@ use std::sync::Arc;
 use std::time::Instant;
 use subtle::ConstantTimeEq;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
+use tracing::Instrument;
+
+/// HTTP header name used to surface the per-request id back to clients and
+/// to ingest a caller-provided id (e.g. from an API gateway). Lower-case
+/// because axum's HeaderMap is case-insensitive but matching is stricter.
+const REQUEST_ID_HEADER: &str = "x-request-id";
 
 /// Maximum HTTP request body size accepted by the proxy. Matches the relay
 /// stream cap so we never accept a request we cannot forward to a peer.
@@ -80,6 +86,56 @@ async fn metrics_middleware(request: Request<axum::body::Body>, next: Next) -> R
         .observe(elapsed);
 
     response
+}
+
+/// Middleware that assigns a per-request id, opens a tracing span around
+/// the request, and echoes the id back in the `X-Request-Id` response
+/// header. Honors a caller-provided `X-Request-Id` if present so callers
+/// (gateways, test harnesses) can propagate their own identifier across the
+/// local-then-mesh path. The span's `request_id` field shows up on every
+/// log line emitted while the request is in flight.
+async fn request_id_middleware(mut request: Request<axum::body::Body>, next: Next) -> Response {
+    let request_id = request
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| is_safe_request_id(s))
+        .map(|s| s.to_string())
+        .unwrap_or_else(generate_request_id);
+
+    // Make the id discoverable to handlers via the request extensions and
+    // header in case downstream code (e.g. relay header construction) wants it.
+    request.headers_mut().insert(
+        REQUEST_ID_HEADER,
+        HeaderValue::from_str(&request_id)
+            .unwrap_or_else(|_| HeaderValue::from_static("invalid")),
+    );
+    let path = request.uri().path().to_string();
+    let method = request.method().clone();
+
+    let span =
+        tracing::info_span!("http_request", request_id = %request_id, %method, path = %path);
+    let response_id = request_id.clone();
+    let mut response = async move { next.run(request).await }.instrument(span).await;
+
+    if let Ok(value) = HeaderValue::from_str(&response_id) {
+        response.headers_mut().insert(REQUEST_ID_HEADER, value);
+    }
+    response
+}
+
+fn generate_request_id() -> String {
+    format!("req_{}", uuid::Uuid::new_v4().simple())
+}
+
+/// Caller-provided request ids are surfaced in logs and echoed back, so we
+/// only accept ASCII alphanumerics and a small set of separators. Anything
+/// else falls through to a generated id.
+fn is_safe_request_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
 /// Middleware that enforces Bearer token authentication when an API key is
@@ -169,6 +225,31 @@ pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Route
         .merge(api_routes)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn(metrics_middleware))
+        // Request-id middleware is added LAST so it's the OUTERMOST layer.
+        // Layers wrap inside-out, so this guarantees the tracing span enters
+        // before metrics_middleware records its first log line.
+        .layer(middleware::from_fn(request_id_middleware))
         .layer(build_cors(&config.allowed_origins))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_request_id;
+
+    #[test]
+    fn safe_request_id_accepts_typical_values() {
+        assert!(is_safe_request_id("abc123"));
+        assert!(is_safe_request_id("req_abcdef"));
+        assert!(is_safe_request_id("trace-001:span-002"));
+    }
+
+    #[test]
+    fn safe_request_id_rejects_unsafe_input() {
+        assert!(!is_safe_request_id(""));
+        assert!(!is_safe_request_id("has space"));
+        assert!(!is_safe_request_id("has\nnewline"));
+        assert!(!is_safe_request_id("control\x01char"));
+        assert!(!is_safe_request_id(&"a".repeat(129)));
+    }
 }

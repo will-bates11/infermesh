@@ -13,6 +13,11 @@ pub struct ModelCapability {
 /// A node's capability advertisement sent to peers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilityMessage {
+    /// Wire-level discriminator. Always "capability" on new senders so a
+    /// receiver can dispatch without relying on structural cues. Defaults to
+    /// "capability" on deserialization for legacy peers that omit it.
+    #[serde(default = "default_capability_kind")]
+    pub kind: String,
     pub node_name: String,
     pub models: Vec<ModelCapability>,
     pub accepting_requests: bool,
@@ -27,6 +32,10 @@ pub struct CapabilityMessage {
     pub listen_port: Option<u16>,
 }
 
+fn default_capability_kind() -> String {
+    "capability".to_string()
+}
+
 fn default_version() -> u32 {
     PROTOCOL_VERSION
 }
@@ -38,6 +47,7 @@ mod tests {
     #[test]
     fn serde_roundtrip() {
         let msg = CapabilityMessage {
+            kind: "capability".to_string(),
             node_name: "alice".to_string(),
             models: vec![ModelCapability {
                 name: "llama3:8b".to_string(),
@@ -50,6 +60,7 @@ mod tests {
         };
         let json = serde_json::to_string(&msg).unwrap();
         let decoded: CapabilityMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.kind, "capability");
         assert_eq!(decoded.node_name, "alice");
         assert_eq!(decoded.models.len(), 1);
         assert_eq!(decoded.models[0].name, "llama3:8b");
@@ -61,6 +72,7 @@ mod tests {
     #[test]
     fn not_accepting_empty_models() {
         let msg = CapabilityMessage {
+            kind: "capability".to_string(),
             node_name: "bob".to_string(),
             models: vec![],
             accepting_requests: false,
@@ -79,6 +91,8 @@ mod tests {
         let decoded: CapabilityMessage = serde_json::from_str(json).unwrap();
         assert_eq!(decoded.version, 1);
         assert!(decoded.listen_port.is_none());
+        // Legacy peer omits kind: defaults to "capability".
+        assert_eq!(decoded.kind, "capability");
     }
 
     #[test]
@@ -104,6 +118,7 @@ mod tests {
             })
             .collect();
         let msg = CapabilityMessage {
+            kind: "capability".to_string(),
             node_name: "spammer".to_string(),
             models,
             accepting_requests: true,
