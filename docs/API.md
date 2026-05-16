@@ -6,6 +6,15 @@ MeshGPU exposes an OpenAI-compatible REST API. Any client library or tool that w
 
 ---
 
+## Request tracing
+
+Every response carries an `X-Request-Id` header. The middleware honors a
+caller-provided `X-Request-Id` if it is at most 128 characters of
+`[A-Za-z0-9._:-]`; otherwise the proxy generates a `req_<uuid>` value and
+echoes that. The id appears on every log line emitted while the request is
+in flight, including downstream mesh-relay attempts on the same node, so
+correlating a slow or failing request across log files is one grep.
+
 ## Authentication
 
 By default no authentication is required. To require a Bearer token, set `api_key` in your `meshgpu.toml`:

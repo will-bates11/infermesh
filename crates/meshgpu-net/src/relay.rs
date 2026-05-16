@@ -41,9 +41,22 @@ pub enum RelayError {
     Upstream(String),
 }
 
+/// Wire-level discriminator value carried in the first JSON line of every
+/// new outbound stream. Receivers check this field first to decide whether
+/// the stream is a relay request or a capability handshake; legacy peers
+/// without `kind` fall back to structural detection.
+pub const KIND_RELAY: &str = "relay";
+pub const KIND_CAPABILITY: &str = "capability";
+
 /// Header sent at the start of a relay stream to identify the request type.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RelayHeader {
+    /// Discriminator pinning the stream type. Always "relay" for new senders.
+    /// Legacy senders omitted this field; deserialization defaults to
+    /// "relay" because RelayHeader's required fields (method+stream) already
+    /// uniquely identify the message.
+    #[serde(default = "default_relay_kind")]
+    pub kind: String,
     /// One of "chat", "generate", "embed". Build via RelayMethod::as_wire_str
     /// at the call site so the value is checked at compile time.
     pub method: String,
@@ -51,9 +64,14 @@ pub struct RelayHeader {
     pub stream: bool,
 }
 
+fn default_relay_kind() -> String {
+    KIND_RELAY.to_string()
+}
+
 impl RelayHeader {
     pub fn new(method: RelayMethod, stream: bool) -> Self {
         Self {
+            kind: KIND_RELAY.to_string(),
             method: method.as_wire_str().to_string(),
             stream,
         }
@@ -169,6 +187,7 @@ mod tests {
 
     fn make_request(method: &str, stream: bool, body: &[u8]) -> Vec<u8> {
         let header = RelayHeader {
+            kind: KIND_RELAY.to_string(),
             method: method.to_string(),
             stream,
         };
@@ -176,6 +195,20 @@ mod tests {
         data.push(b'\n');
         data.extend_from_slice(body);
         data
+    }
+
+    #[test]
+    fn relay_header_includes_explicit_kind_on_serialize() {
+        let header = RelayHeader::new(RelayMethod::Chat, true);
+        let json = serde_json::to_string(&header).unwrap();
+        assert!(json.contains("\"kind\":\"relay\""));
+    }
+
+    #[test]
+    fn relay_header_legacy_decode_defaults_kind() {
+        let json = r#"{"method":"chat","stream":false}"#;
+        let decoded: RelayHeader = serde_json::from_str(json).unwrap();
+        assert_eq!(decoded.kind, KIND_RELAY);
     }
 
     #[test]

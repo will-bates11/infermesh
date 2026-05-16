@@ -420,3 +420,90 @@ async fn test_chat_n_greater_than_one_rejected_with_400() {
     assert_eq!(body["error"]["type"], "invalid_request_error");
     assert_eq!(body["error"]["code"], "unsupported_parameter");
 }
+
+#[tokio::test]
+async fn test_request_id_is_generated_when_absent() {
+    init_crypto();
+    let state = no_mesh_state("http://localhost:11434");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::get(format!("http://{addr}/health")).await.unwrap();
+    let header = resp.headers().get("x-request-id");
+    let header = header.expect("x-request-id should be echoed on every response");
+    let value = header.to_str().unwrap();
+    assert!(
+        value.starts_with("req_"),
+        "auto-generated id must use the req_ prefix; got {value}",
+    );
+    assert!(
+        value.len() > 4,
+        "auto-generated id must contain a uuid suffix",
+    );
+}
+
+#[tokio::test]
+async fn test_request_id_is_honored_when_caller_provides_safe_value() {
+    init_crypto();
+    let state = no_mesh_state("http://localhost:11434");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("http://{addr}/health"))
+        .header("x-request-id", "caller-trace-abc")
+        .send()
+        .await
+        .unwrap();
+    let echoed = resp.headers().get("x-request-id").unwrap().to_str().unwrap();
+    assert_eq!(echoed, "caller-trace-abc");
+}
+
+#[tokio::test]
+async fn test_request_id_unsafe_input_replaced_with_generated_id() {
+    init_crypto();
+    let state = no_mesh_state("http://localhost:11434");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Spaces are not in the safe charset; the middleware should ignore the
+    // header and generate its own id instead of echoing the unsafe value.
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("http://{addr}/health"))
+        .header("x-request-id", "has spaces")
+        .send()
+        .await
+        .unwrap();
+    let echoed = resp.headers().get("x-request-id").unwrap().to_str().unwrap();
+    assert_ne!(echoed, "has spaces");
+    assert!(echoed.starts_with("req_"));
+}
