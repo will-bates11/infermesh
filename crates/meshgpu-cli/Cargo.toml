@@ -37,6 +37,7 @@ bs58 = { workspace = true }
 prometheus = { workspace = true }
 subtle = { workspace = true }
 bytes = { workspace = true }
+anyhow = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
