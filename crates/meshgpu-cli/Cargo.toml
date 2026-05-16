@@ -2,6 +2,7 @@
 name = "meshgpu"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [lib]
 name = "meshgpu"
@@ -36,3 +37,6 @@ bs58 = { workspace = true }
 prometheus = { workspace = true }
 subtle = { workspace = true }
 bytes = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
