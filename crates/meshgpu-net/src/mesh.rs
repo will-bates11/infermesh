@@ -1,4 +1,4 @@
-use crate::metrics::{MetricsSnapshot, PeerMetrics};
+use crate::metrics::{MetricsSnapshot, PeerMetrics, ScoreWeights};
 use crate::peer;
 use crate::peers_file::{PeersFile, SavedPeer};
 use crate::relay;
@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
@@ -41,6 +41,10 @@ pub struct ConnectedPeer {
 /// fields (Endpoint, the various Arcs) are still cloned where needed.
 pub struct Mesh {
     identity: Arc<NodeIdentity>,
+    /// Cached self-signed cert built from the local identity. The DER bytes
+    /// are reused across every outbound connection so we never re-run the
+    /// rcgen pipeline on the request path.
+    node_cert: Arc<NodeCert>,
     endpoint: Endpoint,
     /// Peers stored as an Arc snapshot so reads are a single atomic clone.
     /// Writers clone the inner HashMap, mutate it, then replace the Arc.
@@ -54,6 +58,63 @@ pub struct Mesh {
     /// Serializes mutations of the saved peers file so concurrent writers do
     /// not clobber each other's updates.
     peers_file_lock: Arc<Mutex<()>>,
+    /// Routing-score weights consulted by the peer scorer.
+    score_weights: ScoreWeights,
+    /// Coalesces hot-path writes of peers.json into one write per debounce window.
+    saver: Arc<PeersFileSaver>,
+}
+
+/// Maximum delay between a save request and the actual peers.json write.
+/// Long enough to absorb the burst of new connections that follows a daemon
+/// start, short enough that an operator-visible state change persists quickly.
+const SAVE_PEERS_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// Owns the state needed to write peers.json. Lives inside an Arc so the
+/// debounce task can be spawned without borrowing the parent Mesh.
+struct PeersFileSaver {
+    peers: Arc<RwLock<PeerTable>>,
+    data_dir: Option<PathBuf>,
+    file_lock: Arc<Mutex<()>>,
+    pending: AtomicBool,
+}
+
+impl PeersFileSaver {
+    async fn save_now(&self) {
+        let Some(ref data_dir) = self.data_dir else {
+            return;
+        };
+        let path = PeersFile::default_path(data_dir);
+        let snapshot = Arc::clone(&*self.peers.read().await);
+        let mut file = PeersFile::default();
+        for peer in snapshot.values() {
+            file.add_peer(SavedPeer {
+                addr: peer.addr,
+                public_key: peer.public_key,
+                node_name: peer.capabilities.node_name.clone(),
+            });
+        }
+        let _guard = self.file_lock.lock().await;
+        if let Err(e) = file.save(&path).await {
+            tracing::error!(error = %e, "failed to save peers");
+        }
+    }
+
+    fn request_save(self: &Arc<Self>) {
+        if self.data_dir.is_none() {
+            return;
+        }
+        if self.pending.swap(true, Ordering::SeqCst) {
+            // A write is already scheduled; it will read the latest peers
+            // state when it fires, so this update is implicitly captured.
+            return;
+        }
+        let saver = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(SAVE_PEERS_DEBOUNCE).await;
+            saver.pending.store(false, Ordering::SeqCst);
+            saver.save_now().await;
+        });
+    }
 }
 
 impl Mesh {
@@ -62,6 +123,8 @@ impl Mesh {
     /// `accept_any` controls trust-on-first-use admission for inbound peers
     /// whose key is not yet in the trust set. Set to true for invite-issuing
     /// nodes; set to false for hardened deployments.
+    /// `score_weights` controls the routing scorer; pass
+    /// `ScoreWeights::default()` to keep the historical formula.
     pub async fn new(
         identity: NodeIdentity,
         bind_addr: SocketAddr,
@@ -69,11 +132,16 @@ impl Mesh {
         ollama_url: String,
         data_dir: Option<PathBuf>,
         accept_any: bool,
+        score_weights: ScoreWeights,
     ) -> Result<Self, transport::TransportError> {
         let trusted_keys: transport::TrustedKeys = Arc::new(PlRwLock::new(HashSet::new()));
         let accept_any_flag = Arc::new(AtomicBool::new(accept_any));
+        let node_cert = Arc::new(
+            NodeCert::generate(&identity)
+                .map_err(|e| transport::TransportError::Cert(e.to_string()))?,
+        );
         let server_config = transport::build_server_config(
-            &identity,
+            &node_cert,
             Arc::clone(&trusted_keys),
             Arc::clone(&accept_any_flag),
         )?;
@@ -91,17 +159,37 @@ impl Mesh {
 
         let http_client = reqwest::Client::new();
 
+        let peers: Arc<RwLock<PeerTable>> = Arc::new(RwLock::new(Arc::new(HashMap::new())));
+        let peers_file_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+        let saver = Arc::new(PeersFileSaver {
+            peers: Arc::clone(&peers),
+            data_dir: data_dir.clone(),
+            file_lock: Arc::clone(&peers_file_lock),
+            pending: AtomicBool::new(false),
+        });
+
         Ok(Self {
             identity: Arc::new(identity),
+            node_cert,
             endpoint,
-            peers: Arc::new(RwLock::new(Arc::new(HashMap::new()))),
+            peers,
             our_capabilities: Arc::new(RwLock::new(capabilities)),
             ollama_url,
             data_dir,
             trusted_keys,
             http_client,
-            peers_file_lock: Arc::new(Mutex::new(())),
+            peers_file_lock,
+            score_weights,
+            saver,
         })
+    }
+
+    /// Schedule a debounced peers-file write. Multiple calls within the
+    /// debounce window coalesce into a single write. Use save_peers() when
+    /// the write must be visible by the time the call returns (shutdown,
+    /// reconnect_saved_peers).
+    pub fn request_save(&self) {
+        self.saver.request_save();
     }
 
     /// Update our capabilities (e.g., after querying Ollama for models).
@@ -124,7 +212,7 @@ impl Mesh {
         &self,
         invite: &InviteData,
     ) -> Result<(), transport::TransportError> {
-        let client_config = transport::build_client_config(&self.identity, invite.public_key)?;
+        let client_config = transport::build_client_config(&self.node_cert, invite.public_key)?;
 
         tracing::info!(addr = %invite.addr, "connecting to peer");
         let connection = self
@@ -305,7 +393,9 @@ impl Mesh {
                                         *guard = Arc::new(map);
                                         drop(guard);
 
-                                        mesh_clone.save_peers().await;
+                                        // Hot path: every new inbound peer would otherwise
+                                        // serialize the whole peers file. Debounce instead.
+                                        mesh_clone.request_save();
                                     }
                                     Err(e) => {
                                         tracing::error!(error = %e, "capability exchange failed");
@@ -348,7 +438,8 @@ impl Mesh {
 
         // Shuffle before stable-sort so equal scores are ordered randomly.
         candidates.shuffle(&mut rand::thread_rng());
-        candidates.sort_by_key(|p| p.metrics.score());
+        let weights = &self.score_weights;
+        candidates.sort_by_key(|p| p.metrics.score_with_weights(weights));
         candidates
     }
 
@@ -383,7 +474,7 @@ impl Mesh {
                     p.addr,
                     models,
                     p.metrics.snapshot(),
-                    p.metrics.score(),
+                    p.metrics.score_with_weights(&self.score_weights),
                 )
             })
             .collect()

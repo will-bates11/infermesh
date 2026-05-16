@@ -3,6 +3,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
+use bytes::BytesMut;
 use meshgpu_core::ollama_client::OllamaError;
 use meshgpu_core::ollama_types::OllamaChatResponse;
 use meshgpu_core::openai_types::*;
@@ -146,8 +147,9 @@ async fn handle_streaming(
 
         tokio::pin!(byte_stream);
 
-        // Pre-allocated byte buffer to avoid splitting multi-byte UTF-8 sequences across chunks.
-        let mut buffer: Vec<u8> = Vec::with_capacity(8192);
+        // BytesMut keeps line splitting at O(1) instead of the O(n) Vec::drain
+        // we'd pay per line. Capacity is a starting hint, the buffer grows.
+        let mut buffer = BytesMut::with_capacity(8192);
 
         while let Some(chunk_result) = byte_stream.next().await {
             let bytes = match chunk_result {
@@ -169,14 +171,11 @@ async fn handle_streaming(
 
             // Ollama streams newline-delimited JSON; \n is always a single byte in UTF-8.
             while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
-                let line_bytes = buffer[..pos].to_vec();
-                buffer.drain(..=pos);
-
-                let line = match String::from_utf8(line_bytes) {
-                    Ok(s) => s,
+                let line_bytes = buffer.split_to(pos + 1);
+                let line = match std::str::from_utf8(&line_bytes[..pos]) {
+                    Ok(s) => s.trim(),
                     Err(_) => continue,
                 };
-                let line = line.trim();
                 if line.is_empty() {
                     continue;
                 }
@@ -364,8 +363,7 @@ async fn try_mesh_chat_peer(
 
     if stream {
         let stream = async_stream::stream! {
-            // Pre-allocated buffers to avoid reallocation on first use.
-            let mut buffer: Vec<u8> = Vec::with_capacity(8192);
+            let mut buffer = BytesMut::with_capacity(8192);
             let mut raw_buf = vec![0u8; 8192];
             // Delay the role chunk until the peer starts responding so we do
             // not commit output before confirming the peer is actually alive.
@@ -377,14 +375,11 @@ async fn try_mesh_chat_peer(
                         buffer.extend_from_slice(&raw_buf[..n]);
 
                         while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
-                            let line_bytes = buffer[..pos].to_vec();
-                            buffer.drain(..=pos);
-
-                            let line = match String::from_utf8(line_bytes) {
-                                Ok(s) => s,
+                            let line_bytes = buffer.split_to(pos + 1);
+                            let line = match std::str::from_utf8(&line_bytes[..pos]) {
+                                Ok(s) => s.trim(),
                                 Err(_) => continue,
                             };
-                            let line = line.trim();
                             if line.is_empty() { continue; }
 
                             let ollama_chunk: OllamaChatResponse =

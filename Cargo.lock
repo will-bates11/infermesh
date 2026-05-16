@@ -1203,6 +1203,7 @@ dependencies = [
  "async-stream",
  "axum",
  "bs58",
+ "bytes",
  "clap",
  "clap_complete",
  "futures-core",

@@ -9,6 +9,16 @@ url = "http://localhost:11434"
 # QUIC listener port for peer-to-peer connections.
 port = 9990
 
+# Routing-score weights. Smaller values keep the historical formula; raise
+# them to push load away from a peer faster.
+[mesh.routing]
+# Milliseconds added per in-flight request. Higher = spread load more aggressively.
+active_request_penalty_ms = 200
+# Weight for the lifetime failure ratio (failures / total).
+lifetime_failure_weight = 1000
+# Milliseconds per consecutive failure since the last success. Resets on success.
+recent_failure_penalty_ms = 500
+
 [auth]
 # Optional Bearer token authentication for /v1/* endpoints.
 # If set, clients must include: Authorization: Bearer <api_key>
