@@ -398,6 +398,7 @@ impl Mesh {
                                         mesh_clone.request_save();
                                     }
                                     Err(e) => {
+                                        crate::prom::CAPABILITY_EXCHANGE_FAILURES.inc();
                                         tracing::error!(error = %e, "capability exchange failed");
                                     }
                                 }
@@ -589,9 +590,15 @@ impl Mesh {
         while let Some(task_result) = set.join_next().await {
             match task_result {
                 Ok((name, addr, Ok(()))) => {
+                    crate::prom::RECONNECT_ATTEMPTS_TOTAL
+                        .with_label_values(&["success"])
+                        .inc();
                     tracing::info!(peer = %name, addr = %addr, "reconnected to peer");
                 }
                 Ok((name, addr, Err(e))) => {
+                    crate::prom::RECONNECT_ATTEMPTS_TOTAL
+                        .with_label_values(&["failure"])
+                        .inc();
                     tracing::warn!(peer = %name, addr = %addr, error = %e, "failed to reconnect");
                 }
                 Err(e) => {
@@ -629,7 +636,12 @@ impl Mesh {
         timeout: std::time::Duration,
     ) -> bool {
         let invite = InviteData::new(addr, public_key);
-        match tokio::time::timeout(timeout, self.connect_to_peer_inner(&invite)).await {
+        let outcome = tokio::time::timeout(timeout, self.connect_to_peer_inner(&invite)).await;
+        let success = matches!(&outcome, Ok(Ok(())));
+        crate::prom::RECONNECT_ATTEMPTS_TOTAL
+            .with_label_values(&[if success { "success" } else { "failure" }])
+            .inc();
+        match outcome {
             Ok(Ok(())) => {
                 self.save_peers().await;
                 true

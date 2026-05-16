@@ -21,6 +21,7 @@ ed25519-dalek = { workspace = true }
 rand = { workspace = true }
 bs58 = { workspace = true }
 parking_lot = { workspace = true }
+prometheus = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

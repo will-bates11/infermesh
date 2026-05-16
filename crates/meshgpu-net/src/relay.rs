@@ -1,5 +1,7 @@
+use crate::prom::record_relay;
 use quinn::Connection;
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 use thiserror::Error;
 
 /// The Ollama API call this relay request targets. Centralizing the wire
@@ -92,26 +94,47 @@ pub const MAX_RELAY_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 /// Handle a relay request from pre-read data using a shared HTTP client.
 /// Used when stream type detection has already consumed the data.
 pub async fn handle_relay_request_data(
-    mut send: quinn::SendStream,
+    send: quinn::SendStream,
     data: &[u8],
     ollama_url: &str,
     client: &reqwest::Client,
 ) -> Result<(), RelayError> {
+    let start = Instant::now();
     let newline_pos = data
         .iter()
         .position(|&b| b == b'\n')
         .ok_or_else(|| RelayError::Upstream("No header found".into()))?;
     let header: RelayHeader = serde_json::from_slice(&data[..newline_pos])?;
+    let method_label = header.method.clone();
     let body = &data[newline_pos + 1..];
 
-    let endpoint = match header.method.as_str() {
+    let result =
+        relay_to_ollama(send, &header.method, header.stream, body, ollama_url, client).await;
+
+    record_relay(
+        &method_label,
+        result.is_ok(),
+        start.elapsed().as_secs_f64(),
+    );
+    result
+}
+
+async fn relay_to_ollama(
+    mut send: quinn::SendStream,
+    method: &str,
+    stream: bool,
+    body: &[u8],
+    ollama_url: &str,
+    client: &reqwest::Client,
+) -> Result<(), RelayError> {
+    let endpoint = match method {
         "chat" => format!("{}/api/chat", ollama_url),
         "generate" => format!("{}/api/generate", ollama_url),
         "embed" => format!("{}/api/embed", ollama_url),
         other => return Err(RelayError::Upstream(format!("Unknown method: {other}"))),
     };
 
-    tracing::debug!(method = %header.method, stream = header.stream, "relaying request to ollama");
+    tracing::debug!(method = %method, stream = stream, "relaying request to ollama");
 
     let resp = client
         .post(&endpoint)
