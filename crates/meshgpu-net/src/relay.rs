@@ -2,6 +2,25 @@ use quinn::Connection;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// The Ollama API call this relay request targets. Centralizing the wire
+/// strings here means callers cannot misspell "chat" / "generate" / "embed".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayMethod {
+    Chat,
+    Generate,
+    Embed,
+}
+
+impl RelayMethod {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            RelayMethod::Chat => "chat",
+            RelayMethod::Generate => "generate",
+            RelayMethod::Embed => "embed",
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum RelayError {
     #[error("Connection error: {0}")]
@@ -23,10 +42,20 @@ pub enum RelayError {
 /// Header sent at the start of a relay stream to identify the request type.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RelayHeader {
-    /// "chat" or "generate"
+    /// One of "chat", "generate", "embed". Build via RelayMethod::as_wire_str
+    /// at the call site so the value is checked at compile time.
     pub method: String,
     /// Whether to stream the response
     pub stream: bool,
+}
+
+impl RelayHeader {
+    pub fn new(method: RelayMethod, stream: bool) -> Self {
+        Self {
+            method: method.as_wire_str().to_string(),
+            stream,
+        }
+    }
 }
 
 /// Send an inference request to a peer and return the raw response bytes.

@@ -357,8 +357,12 @@ async fn main() {
             }
             mesh.update_capabilities(local_models).await;
 
+            let mesh = Arc::new(mesh);
+
             // Reconnect to saved peers (parallel, with per-peer timeout)
-            mesh.reconnect_saved_peers(peer_timeout).await;
+            Arc::clone(&mesh)
+                .reconnect_saved_peers(peer_timeout)
+                .await;
 
             // Connect to specified peer if --connect provided
             if let Some(invite_code) = connect {
@@ -371,8 +375,6 @@ async fn main() {
                     Err(e) => eprintln!("Warning: Failed to connect to peer: {e}"),
                 }
             }
-
-            let mesh = Arc::new(mesh);
 
             // Spawn background tasks and keep their JoinHandles for supervision.
             let mesh_listener = Arc::clone(&mesh);

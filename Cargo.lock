@@ -1272,6 +1272,7 @@ dependencies = [
  "futures-core",
  "meshgpu-core",
  "meshgpu-crypto",
+ "parking_lot",
  "quinn",
  "rand 0.8.5",
  "reqwest",

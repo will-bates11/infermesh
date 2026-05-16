@@ -51,6 +51,9 @@ futures-core = "0.3"
 # Errors
 thiserror = "2"
 
+# Sync primitives
+parking_lot = "0.12"
+
 # UUID
 uuid = { version = "1", features = ["v4"] }
 
