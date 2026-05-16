@@ -18,6 +18,7 @@ async fn make_mesh(name: &str) -> Mesh {
         "http://localhost:11434".to_string(),
         None,
         true,
+        meshgpu_net::metrics::ScoreWeights::default(),
     )
     .await
     .unwrap()

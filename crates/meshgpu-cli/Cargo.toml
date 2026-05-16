@@ -35,3 +35,4 @@ rustls = { workspace = true }
 bs58 = { workspace = true }
 prometheus = { workspace = true }
 subtle = { workspace = true }
+bytes = { workspace = true }

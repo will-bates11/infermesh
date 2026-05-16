@@ -77,6 +77,9 @@ pub struct MeshConfig {
     /// QUIC listener port for mesh connections.
     #[serde(default = "default_mesh_port")]
     pub port: u16,
+    /// Routing-score weights. Defaults reproduce the historical formula.
+    #[serde(default)]
+    pub routing: RoutingConfig,
 }
 
 fn default_mesh_port() -> u16 {
@@ -87,6 +90,47 @@ impl Default for MeshConfig {
     fn default() -> Self {
         Self {
             port: default_mesh_port(),
+            routing: RoutingConfig::default(),
+        }
+    }
+}
+
+/// Tunables for the per-peer routing score. Smaller values mean the peer
+/// looks more attractive in the score; larger values penalize it.
+#[derive(Debug, Deserialize, Clone)]
+pub struct RoutingConfig {
+    /// Milliseconds added to the score for each in-flight request to a peer.
+    /// Higher values spread load more aggressively.
+    #[serde(default = "default_active_request_penalty")]
+    pub active_request_penalty_ms: u64,
+    /// Weight applied to the lifetime failure ratio (failures / total).
+    /// 1000 means a peer that has failed 100% of its lifetime requests gets
+    /// a 1000ms penalty.
+    #[serde(default = "default_lifetime_failure_weight")]
+    pub lifetime_failure_weight: u64,
+    /// Milliseconds added to the score for each consecutive failure since
+    /// the last success. Resets on the next success. This keeps a currently
+    /// broken peer from being chosen even if its lifetime stats look fine.
+    #[serde(default = "default_recent_failure_penalty")]
+    pub recent_failure_penalty_ms: u64,
+}
+
+fn default_active_request_penalty() -> u64 {
+    200
+}
+fn default_lifetime_failure_weight() -> u64 {
+    1000
+}
+fn default_recent_failure_penalty() -> u64 {
+    500
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            active_request_penalty_ms: default_active_request_penalty(),
+            lifetime_failure_weight: default_lifetime_failure_weight(),
+            recent_failure_penalty_ms: default_recent_failure_penalty(),
         }
     }
 }
@@ -242,5 +286,24 @@ mod tests {
         std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
         let cfg = Config::load_or_default(dir.path());
         assert_eq!(cfg.mesh.port, 19990);
+    }
+
+    #[test]
+    fn default_routing_weights() {
+        let r = RoutingConfig::default();
+        assert_eq!(r.active_request_penalty_ms, 200);
+        assert_eq!(r.lifetime_failure_weight, 1000);
+        assert_eq!(r.recent_failure_penalty_ms, 500);
+    }
+
+    #[test]
+    fn from_toml_with_routing_weights() {
+        let dir = TempDir::new().unwrap();
+        let toml = "[proxy]\nhost = \"127.0.0.1\"\nport = 8080\n\n[ollama]\nurl = \"http://localhost:11434\"\n\n[mesh]\nport = 9990\n[mesh.routing]\nactive_request_penalty_ms = 50\nlifetime_failure_weight = 2000\nrecent_failure_penalty_ms = 100\n";
+        std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
+        let cfg = Config::load_or_default(dir.path());
+        assert_eq!(cfg.mesh.routing.active_request_penalty_ms, 50);
+        assert_eq!(cfg.mesh.routing.lifetime_failure_weight, 2000);
+        assert_eq!(cfg.mesh.routing.recent_failure_penalty_ms, 100);
     }
 }

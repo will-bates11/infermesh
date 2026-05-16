@@ -334,6 +334,11 @@ async fn main() {
                 .parse()
                 .expect("mesh bind address is valid");
             let accept_any = !no_tofu;
+            let score_weights = meshgpu_net::metrics::ScoreWeights {
+                active_request_penalty_ms: config.mesh.routing.active_request_penalty_ms,
+                lifetime_failure_weight: config.mesh.routing.lifetime_failure_weight,
+                recent_failure_penalty_ms: config.mesh.routing.recent_failure_penalty_ms,
+            };
             let mesh = match Mesh::new(
                 identity,
                 mesh_bind,
@@ -341,6 +346,7 @@ async fn main() {
                 ollama_url.clone(),
                 Some(data_dir.clone()),
                 accept_any,
+                score_weights,
             )
             .await
             {
@@ -503,6 +509,7 @@ async fn main() {
                     None,
                     // accept-only-self test client; no inbound peers expected.
                     false,
+                    meshgpu_net::metrics::ScoreWeights::default(),
                 )
                 .await
                 {

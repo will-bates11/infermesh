@@ -1,5 +1,4 @@
 use meshgpu_crypto::certs::NodeCert;
-use meshgpu_crypto::identity::NodeIdentity;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -43,20 +42,17 @@ pub enum TransportError {
 /// all inbound connections so unknown peers cannot join until the operator
 /// adds them out of band.
 pub fn build_server_config(
-    identity: &NodeIdentity,
+    node_cert: &NodeCert,
     trusted_keys: TrustedKeys,
     accept_any: Arc<AtomicBool>,
 ) -> Result<quinn::ServerConfig, TransportError> {
-    let node_cert =
-        NodeCert::generate(identity).map_err(|e| TransportError::Cert(e.to_string()))?;
-
     let client_verifier = Arc::new(TrustedClientsVerifier {
         trusted_keys,
         accept_any,
     });
     let mut tls_config = rustls::ServerConfig::builder()
         .with_client_cert_verifier(client_verifier)
-        .with_single_cert(vec![node_cert.cert_der], node_cert.key_der)
+        .with_single_cert(vec![node_cert.cert_der()], node_cert.private_key_der())
         .map_err(|e| TransportError::Tls(e.to_string()))?;
 
     tls_config.alpn_protocols = vec![b"meshgpu/1".to_vec()];
@@ -80,18 +76,15 @@ pub fn build_server_config(
 
 /// Build a Quinn client config that verifies a specific peer's public key.
 pub fn build_client_config(
-    identity: &NodeIdentity,
+    node_cert: &NodeCert,
     expected_peer_key: [u8; 32],
 ) -> Result<quinn::ClientConfig, TransportError> {
-    let node_cert =
-        NodeCert::generate(identity).map_err(|e| TransportError::Cert(e.to_string()))?;
-
     let verifier = Arc::new(PeerKeyVerifier { expected_peer_key });
 
     let mut tls_config = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(verifier)
-        .with_client_auth_cert(vec![node_cert.cert_der], node_cert.key_der)
+        .with_client_auth_cert(vec![node_cert.cert_der()], node_cert.private_key_der())
         .map_err(|e| TransportError::Tls(e.to_string()))?;
 
     tls_config.alpn_protocols = vec![b"meshgpu/1".to_vec()];
