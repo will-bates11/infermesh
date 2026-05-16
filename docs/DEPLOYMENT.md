@@ -353,19 +353,49 @@ deny service, not impersonate the target.
    an open connection to the rendezvous (step 3) for the lookup to go
    through.
 
-### Limitations
+### Hole punching for two-NAT connections
 
-The directory solves **address discovery** but does not yet solve
-**bidirectional NAT**. The looked-up address has to be reachable from
-the redeemer — either because the target is on a public IP or because
-it has a port forward. Two nodes both behind symmetric NAT still cannot
-reach each other without WireGuard or a future hole-punching extension.
+The directory protocol includes a `RequestConnect` op that drives
+QUIC simultaneous-open hole punching:
 
-For the common topology of "two clients behind home NATs and one
-public server," the directory is exactly enough: the server reaches
-both, and either client reaches the other *through* the server's
-inference relay. Direct client-to-client requires either WireGuard
-(this section) or port forwarding on at least one side.
+1. The redeemer issues `RequestConnect(target_public_key)` over its
+   already-open connection to the rendezvous.
+2. The rendezvous looks the target up and pushes a `PunchHint` to it
+   over the target's existing registered connection. The hint carries
+   the redeemer's authenticated public key (taken from the redeemer's
+   mTLS cert) and the redeemer's observed external address.
+3. On receipt, the target pre-trusts the redeemer's key and immediately
+   calls `connect_with` toward the redeemer's address. This packet
+   leaves the target's NAT, creating an outbound mapping.
+4. The rendezvous returns the target's observed address to the redeemer.
+   After a short delay (so the target's outbound has time to leave its
+   NAT), the redeemer calls `connect_with` toward the target.
+5. Both peers' QUIC Initials cross in flight. Each NAT now has a
+   matching outbound mapping for the other's source 5-tuple, so the
+   inbound packets are forwarded. The handshake completes; one
+   direction wins the dedup-by-pubkey insert.
+
+The mTLS pin on both sides is the target's / redeemer's identity, not
+the rendezvous's, so a hostile rendezvous can only deny service —
+it cannot impersonate either party or insert itself in the middle.
+
+### When hole punching works
+
+| NAT type | Result |
+|----------|--------|
+| Full-cone | Works |
+| Restricted-cone | Works |
+| Port-restricted-cone | Works |
+| Symmetric (carrier-grade NAT, some corporate) | Does not work; the address the rendezvous observed uses the rendezvous as destination, but the target's NAT will use a different external port for traffic to the redeemer. Use WireGuard. |
+
+Most consumer home routers are one of the first three. Symmetric NAT
+is mainly carrier-grade NAT on some mobile carriers and a few enterprise
+firewalls. There is no protocol fix for symmetric NAT without a TURN-
+style relay; that is out of scope today.
+
+You can test which kind of NAT you're behind with any STUN tool;
+projects like `stun` (Debian/Ubuntu) or `pystun3` print the mapping
+behavior.
 
 ## When to pick which
 

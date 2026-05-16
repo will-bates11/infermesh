@@ -28,7 +28,7 @@
 //! is intentionally shaped so a future "punch hint" message slots into
 //! the same enum without breaking compatibility.
 
-use crate::relay::KIND_DIRECTORY;
+use crate::relay::{KIND_DIRECTORY, KIND_PUNCH_HINT};
 use parking_lot::RwLock;
 use quinn::SendStream;
 use serde::{Deserialize, Serialize};
@@ -94,6 +94,15 @@ fn default_kind() -> String {
 pub enum DirectoryOp {
     Register,
     Lookup,
+    /// "I want to connect to <public_key>; broker the introduction."
+    /// The directory looks the target up, pushes a PunchHint to the
+    /// target via the target's existing registered connection, then
+    /// returns a ConnectInitiated response carrying the target's
+    /// observed address. The requester is expected to immediately
+    /// call connect_with on that address. Both peers should then be
+    /// sending outbound QUIC Initials toward each other, which opens
+    /// their respective NAT bindings.
+    RequestConnect,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,8 +116,48 @@ pub enum DirectoryResponse {
     Hit { addr: String },
     /// Lookup found no entry (or it expired).
     Miss,
+    /// RequestConnect succeeded. `target_addr` is the address the
+    /// requester should immediately try to dial. The target has
+    /// (just) been told about the requester via a PunchHint pushed on
+    /// its existing connection, so both sides should be initiating
+    /// outbound roughly simultaneously.
+    ConnectInitiated { target_addr: String },
     /// The directory rejected the request. `reason` is human-readable.
     Error { reason: String },
+}
+
+/// Push message from a directory to a registered peer, asking that peer
+/// to expect an inbound connection from `requester_public_key` at
+/// `requester_addr`. The receiving peer should:
+///   1. Add `requester_public_key` to its trusted-keys set so its TLS
+///      verifier admits the upcoming handshake even under `--no-tofu`.
+///   2. Initiate its own outbound `connect_with(requester_addr)` to
+///      open its NAT binding. The handshake that completes first wins;
+///      the other side's stale connect attempt times out.
+///
+/// Unlike DirectoryRequest, PunchHint moves rendezvous -> peer rather
+/// than peer -> rendezvous. It uses the dedicated KIND_PUNCH_HINT
+/// stream kind so the receiver dispatches it via a different handler.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PunchHint {
+    #[serde(default = "default_punch_hint_kind")]
+    pub kind: String,
+    pub requester_public_key: [u8; 32],
+    pub requester_addr: String,
+}
+
+fn default_punch_hint_kind() -> String {
+    KIND_PUNCH_HINT.to_string()
+}
+
+impl PunchHint {
+    pub fn new(requester_public_key: [u8; 32], requester_addr: std::net::SocketAddr) -> Self {
+        Self {
+            kind: KIND_PUNCH_HINT.to_string(),
+            requester_public_key,
+            requester_addr: requester_addr.to_string(),
+        }
+    }
 }
 
 /// Default and ceiling TTLs in seconds. A client asking for a longer TTL
@@ -180,23 +229,136 @@ impl DirectoryRegistry {
     }
 }
 
-/// Handle one inbound directory stream from a connected peer. `remote_addr`
-/// is what the QUIC endpoint observed as the peer's source address; the
-/// directory uses (remote_addr.ip, request.listen_port_or_remote_port) as
-/// the registered address.
+/// Look up the open QUIC connection the rendezvous holds to a registered
+/// peer (the connection on which they sent their Register). Returns None
+/// if the target is not in the peers map or has no live connection.
+///
+/// `PunchPusher` is the callback the directory uses to actually push a
+/// PunchHint to that peer. The directory module doesn't depend on Mesh
+/// directly; instead Mesh hands in a closure that resolves a pubkey to
+/// a connection so the protocol logic stays testable in isolation.
+pub type PunchPusher =
+    std::sync::Arc<dyn Fn(&[u8; 32]) -> Option<quinn::Connection> + Send + Sync + 'static>;
+
+/// Handle one inbound directory stream from a connected peer.
+///
+/// * `remote_addr` is what the QUIC endpoint observed as the peer's
+///   source address; the directory uses (remote_addr.ip,
+///   request.listen_port_or_remote_port) as the registered address.
+/// * `requester_public_key` is the peer's Ed25519 identity, extracted
+///   from the QUIC peer cert by the caller. The directory uses this on
+///   `RequestConnect` to tell the target who's coming, so the target
+///   can pre-trust the key and pass the mTLS verifier. None means the
+///   caller could not extract a peer identity; only Register and
+///   Lookup are honored in that mode.
+/// * `punch_pusher` is consulted only on RequestConnect; it must return
+///   the target peer's currently open Connection so the directory can
+///   push a PunchHint on it.
 pub async fn handle_directory_stream(
     send: SendStream,
     data: &[u8],
     remote_addr: SocketAddr,
+    requester_public_key: Option<[u8; 32]>,
     registry: &DirectoryRegistry,
+    punch_pusher: Option<&PunchPusher>,
 ) -> Result<(), DirectoryError> {
     let pos = data.iter().position(|&b| b == b'\n').unwrap_or(data.len());
     let request: DirectoryRequest = serde_json::from_slice(&data[..pos])?;
     let response = match request.op {
         DirectoryOp::Register => handle_register(&request, remote_addr, registry),
         DirectoryOp::Lookup => handle_lookup(&request, registry),
+        DirectoryOp::RequestConnect => {
+            handle_request_connect(
+                &request,
+                remote_addr,
+                requester_public_key,
+                registry,
+                punch_pusher,
+            )
+            .await
+        }
     };
     write_response(send, &response).await
+}
+
+async fn handle_request_connect(
+    req: &DirectoryRequest,
+    requester_remote: SocketAddr,
+    requester_public_key: Option<[u8; 32]>,
+    registry: &DirectoryRegistry,
+    punch_pusher: Option<&PunchPusher>,
+) -> DirectoryResponse {
+    // We refuse to coordinate a punch without an authenticated requester
+    // identity. If we accepted RequestConnect with no pubkey, a network
+    // attacker could trick the target into pre-trusting a key they
+    // chose. Requiring mTLS-derived identity closes that gap.
+    let requester_key = match requester_public_key {
+        Some(k) => k,
+        None => {
+            return DirectoryResponse::Error {
+                reason: "request_connect requires an authenticated client cert".to_string(),
+            };
+        }
+    };
+
+    let target_addr = match registry.lookup(&req.public_key) {
+        Some(a) => a,
+        None => {
+            tracing::debug!(
+                fingerprint = %short_fp(&req.public_key),
+                "directory: request_connect miss"
+            );
+            return DirectoryResponse::Miss;
+        }
+    };
+
+    // Push a hint to the target if we have access to its open connection.
+    if let Some(pusher) = punch_pusher {
+        if let Some(target_conn) = pusher(&req.public_key) {
+            let hint = PunchHint {
+                kind: KIND_PUNCH_HINT.to_string(),
+                requester_public_key: requester_key,
+                requester_addr: requester_remote.to_string(),
+            };
+            if let Err(e) = push_punch_hint(&target_conn, &hint).await {
+                tracing::warn!(
+                    error = %e,
+                    "directory: failed to push punch hint to target"
+                );
+                // Fall through and still return ConnectInitiated; the
+                // requester's outbound may still establish via Quinn's
+                // accept loop on the target side.
+            } else {
+                tracing::info!(
+                    target = %short_fp(&req.public_key),
+                    requester = %short_fp(&requester_key),
+                    requester_addr = %requester_remote,
+                    "directory: pushed punch hint"
+                );
+            }
+        } else {
+            tracing::debug!(
+                fingerprint = %short_fp(&req.public_key),
+                "directory: target registered but no open connection to push hint"
+            );
+        }
+    }
+
+    DirectoryResponse::ConnectInitiated {
+        target_addr: target_addr.to_string(),
+    }
+}
+
+async fn push_punch_hint(
+    target_conn: &quinn::Connection,
+    hint: &PunchHint,
+) -> Result<(), DirectoryError> {
+    let (mut send, _recv) = target_conn.open_bi().await?;
+    let mut bytes = serde_json::to_vec(hint)?;
+    bytes.push(b'\n');
+    send.write_all(&bytes).await?;
+    send.finish()?;
+    Ok(())
 }
 
 fn handle_register(
@@ -287,6 +449,35 @@ pub async fn send_register(
         DirectoryResponse::Error { reason } => Err(DirectoryError::Rejected(reason)),
         other => Err(DirectoryError::Rejected(format!(
             "unexpected register response: {other:?}"
+        ))),
+    }
+}
+
+/// Ask a rendezvous to broker a connection. Returns the target's
+/// current address; the caller should immediately call connect_with on
+/// it (the directory has already pushed a punch hint to the target).
+///
+/// Returns `NotFound` if the target has no live registration.
+pub async fn send_request_connect(
+    conn: &quinn::Connection,
+    target_public_key: [u8; 32],
+) -> Result<std::net::SocketAddr, DirectoryError> {
+    let req = DirectoryRequest {
+        kind: KIND_DIRECTORY.to_string(),
+        op: DirectoryOp::RequestConnect,
+        public_key: target_public_key,
+        ttl_seconds: None,
+        listen_port: None,
+    };
+    let resp = round_trip(conn, &req).await?;
+    match resp {
+        DirectoryResponse::ConnectInitiated { target_addr } => target_addr
+            .parse()
+            .map_err(|e: std::net::AddrParseError| DirectoryError::Rejected(e.to_string())),
+        DirectoryResponse::Miss => Err(DirectoryError::NotFound),
+        DirectoryResponse::Error { reason } => Err(DirectoryError::Rejected(reason)),
+        other => Err(DirectoryError::Rejected(format!(
+            "unexpected request_connect response: {other:?}"
         ))),
     }
 }
