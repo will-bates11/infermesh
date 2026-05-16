@@ -277,6 +277,17 @@ curl -N http://localhost:8080/v1/chat/completions \
   -d '{"model":"llama3.2:latest","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
 ```
 
+## Cross-network deployment
+
+If your nodes are on different LANs (your desk at home, your brother's
+place, a server in a datacenter), the simplest path is to run WireGuard
+between them and bind MeshGPU to the WireGuard addresses. The full
+recipe with example configs is in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+Built-in NAT traversal is planned (see the roadmap); until it lands,
+WireGuard is the recommended way to span machines that aren't on the
+same LAN.
+
 ## Architecture
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a detailed system design document.
