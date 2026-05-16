@@ -68,6 +68,11 @@ enum Commands {
         /// Connect to a peer on start (invite code)
         #[arg(long)]
         connect: Option<String>,
+        /// Reject inbound peers whose key is not already trusted. Use after
+        /// the mesh has stabilized to disable trust-on-first-use admission.
+        /// New invites cannot be redeemed until --no-tofu is removed.
+        #[arg(long)]
+        no_tofu: bool,
     },
     /// Manage invite codes
     Invite {
@@ -119,8 +124,10 @@ enum InviteAction {
         /// Override the advertised address (default: 127.0.0.1:9990)
         #[arg(long)]
         addr: Option<String>,
-        /// Hours until the invite expires (default: 24)
-        #[arg(long, default_value = "24")]
+        /// Hours until the invite expires (default: 1). Anyone who captures the
+        /// invite before it expires can join the mesh once, so a tight expiry
+        /// is the cheapest defense.
+        #[arg(long, default_value = "1")]
         expires_hours: u64,
     },
     /// Accept a peer's invite code
@@ -274,6 +281,7 @@ async fn main() {
             mesh_port,
             ollama_url,
             connect,
+            no_tofu,
         } => {
             let config = Config::load_or_default(&data_dir);
 
@@ -325,12 +333,14 @@ async fn main() {
             let mesh_bind: SocketAddr = format!("0.0.0.0:{mesh_port}")
                 .parse()
                 .expect("mesh bind address is valid");
+            let accept_any = !no_tofu;
             let mesh = match Mesh::new(
                 identity,
                 mesh_bind,
                 node_name.clone(),
                 ollama_url.clone(),
                 Some(data_dir.clone()),
+                accept_any,
             )
             .await
             {
@@ -340,6 +350,11 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
+            if no_tofu {
+                eprintln!(
+                    "Trust-on-first-use is DISABLED. Inbound peers must already be trusted."
+                );
+            }
             mesh.update_capabilities(local_models).await;
 
             // Reconnect to saved peers (parallel, with per-peer timeout)
@@ -484,6 +499,8 @@ async fn main() {
                     node_name,
                     "http://localhost:11434".to_string(),
                     None,
+                    // accept-only-self test client; no inbound peers expected.
+                    false,
                 )
                 .await
                 {

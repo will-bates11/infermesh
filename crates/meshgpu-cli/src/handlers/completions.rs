@@ -10,7 +10,7 @@ use meshgpu_core::translate::{
     completion_request_to_ollama, map_finish_reason, ollama_generate_to_openai,
 };
 use meshgpu_net::mesh::Mesh;
-use meshgpu_net::relay::RelayHeader;
+use meshgpu_net::relay::{MAX_RELAY_RESPONSE_BYTES, RelayHeader};
 use std::sync::Arc;
 use tokio_stream::StreamExt;
 
@@ -417,7 +417,7 @@ async fn try_mesh_completion_peer(
             .keep_alive(KeepAlive::default())
             .into_response())
     } else {
-        let data = recv.read_to_end(10 * 1024 * 1024).await.map_err(|e| {
+        let data = recv.read_to_end(MAX_RELAY_RESPONSE_BYTES).await.map_err(|e| {
             (
                 StatusCode::BAD_GATEWAY,
                 Json(ErrorResponse {

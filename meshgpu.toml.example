@@ -17,7 +17,9 @@ port = 9990
 
 [cors]
 # Origins allowed to make cross-origin requests to the proxy.
-# Defaults to common localhost origins when omitted.
+# Defaults to common localhost origins when the [cors] section is omitted.
+# Use ["*"] to allow any origin (permissive).
+# An explicit empty list ([]) blocks all browser cross-origin requests.
 allowed_origins = [
     "http://localhost",
     "http://127.0.0.1",

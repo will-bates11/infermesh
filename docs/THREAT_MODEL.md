@@ -48,9 +48,12 @@ MeshGPU enforces an **explicit peer allowlist**:
 - When a node starts, its allowlist is empty.
 - A peer is added to the allowlist only when you explicitly connect to it via `meshgpu start --connect <invite>` or `meshgpu invite accept <invite>`.
 - On reconnect, only previously-saved peers (whose keys are in `~/.meshgpu/peers.json`) are trusted.
-- When the allowlist is empty (fresh node with no saved peers), the node operates in **bootstrap mode** and accepts the first incoming connection. This is intentional to allow the initial pairing to succeed. Once a peer connects, the allowlist is populated.
+- By default the node runs in **trust-on-first-use (TOFU) mode**: any peer presenting a valid Ed25519 cert is admitted whenever its key is not already trusted. This window exists so a fresh node can accept inbound connections from invited peers. Each TOFU admission is logged at WARN with the peer's fingerprint.
+- Pass `--no-tofu` to `meshgpu start` to lock the node down. With TOFU disabled, only keys already in `peers.json` (or added via `--connect`) are accepted; new invites cannot be redeemed by an inbound connection until you restart without `--no-tofu`.
 
-> **In practice:** An attacker who learns your mesh port but does not have an invite code cannot connect to your node. They cannot impersonate a trusted peer without the peer's private key.
+> **Recommended posture:** Start fresh without `--no-tofu` to bootstrap, exchange invites with all intended peers, then restart with `--no-tofu` once the mesh is stable.
+
+**Revocation:** Removing a peer from the local allowlist (`meshgpu peers remove <fingerprint>`) only takes effect on this node. There is no mesh-wide revocation. If a peer's identity key is compromised, every node in the mesh must independently remove it.
 
 ---
 
@@ -60,17 +63,19 @@ Invite codes are short-lived, single-use tokens that encode:
 
 - The inviting node's IPv4 address and mesh port.
 - The inviting node's 32-byte Ed25519 public key.
-- An expiry timestamp (default: 24 hours from creation).
+- An expiry timestamp (default: **1 hour** from creation; configurable with `--expires-hours`).
 - An XOR checksum byte for typo detection.
 
 Format: `mesh2-<base58(4-byte IP + 2-byte port + 32-byte pubkey + 8-byte expiry + 1-byte checksum)>`
 
 **Security properties:**
 - An invite code that has expired is rejected on decode.
-- An intercepted code can be used to connect to the inviting node (the network location is public information), but the connecting node must then pass the mTLS handshake with a matching keypair - which the attacker does not have.
-- An invite code does not grant access to the inviting node's models without a successful mTLS handshake.
+- An intercepted code can be used to connect to the inviting node (the network location is public information). The connecting node passes the mTLS handshake on the strength of a freshly generated Ed25519 keypair, so an interceptor can join the mesh while TOFU is open and the invite is unexpired.
+- An invite code does not let an attacker impersonate the inviter; only join as a new peer.
 
-**Limitation:** Invite codes are not single-use in the current implementation. A code can be used multiple times until it expires.
+**Limitations:**
+- Invite codes are not single-use. Any party who reads the code can join the mesh as long as the inviter is in TOFU mode and the code has not expired. Mitigations: short `--expires-hours`, transmit invites only over confidential channels, and switch to `--no-tofu` after the intended peer joins.
+- The expiry default is 1 hour to limit exposure. Longer windows are accepted for batch onboarding but are explicitly riskier.
 
 ---
 
@@ -89,6 +94,10 @@ When set:
 - The `/health` and `/metrics` endpoints are always unauthenticated (they expose no sensitive data).
 
 **Without an API key configured**, anyone who can reach the HTTP port can call the API. By default, MeshGPU binds to `127.0.0.1`, so only local processes can reach it. If you bind to `0.0.0.0`, set an API key.
+
+**Constant-time comparison:** The Bearer token check uses `subtle::ConstantTimeEq` so the comparison time does not leak the secret length or content through timing side channels.
+
+**Request body limit:** The HTTP server caps request bodies at 32 MiB (the same as the relay stream cap). Larger requests receive `413 Payload Too Large`.
 
 ---
 

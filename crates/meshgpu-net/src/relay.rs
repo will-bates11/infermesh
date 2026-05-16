@@ -51,6 +51,15 @@ pub async fn send_relay_request(
     Ok(recv)
 }
 
+/// Maximum size of a relay stream's request body. Matches the proxy's
+/// MAX_REQUEST_BODY_BYTES so anything we accept locally we can also forward.
+pub const MAX_RELAY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum size of a non-streaming response body read from a peer's relay
+/// stream. Inference responses are typically a few hundred KB; 10 MB is the
+/// safety upper bound.
+pub const MAX_RELAY_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+
 /// Handle a relay request from pre-read data using a shared HTTP client.
 /// Used when stream type detection has already consumed the data.
 pub async fn handle_relay_request_data(

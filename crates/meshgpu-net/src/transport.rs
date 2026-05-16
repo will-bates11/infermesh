@@ -8,6 +8,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme};
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 use thiserror::Error;
@@ -30,15 +31,23 @@ pub enum TransportError {
 
 /// Build a Quinn server config from a node's identity.
 /// Only peers whose Ed25519 public key is in `trusted_keys` are accepted.
-/// When `trusted_keys` is empty the node is in bootstrap mode and admits any peer.
+/// When `trusted_keys` is empty AND `accept_any` is true, the node admits any
+/// peer with a valid Ed25519 cert (trust-on-first-use bootstrap, used for
+/// invite redemption). When `accept_any` is false, an empty trust set rejects
+/// all inbound connections so unknown peers cannot join until the operator
+/// adds them out of band.
 pub fn build_server_config(
     identity: &NodeIdentity,
     trusted_keys: Arc<StdRwLock<HashSet<[u8; 32]>>>,
+    accept_any: Arc<AtomicBool>,
 ) -> Result<quinn::ServerConfig, TransportError> {
     let node_cert =
         NodeCert::generate(identity).map_err(|e| TransportError::Cert(e.to_string()))?;
 
-    let client_verifier = Arc::new(TrustedClientsVerifier { trusted_keys });
+    let client_verifier = Arc::new(TrustedClientsVerifier {
+        trusted_keys,
+        accept_any,
+    });
     let mut tls_config = rustls::ServerConfig::builder()
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(vec![node_cert.cert_der], node_cert.key_der)
@@ -185,11 +194,15 @@ impl ServerCertVerifier for PeerKeyVerifier {
 }
 
 /// Client-certificate verifier that checks the connecting peer is in the trusted-keys set.
-/// When the set is empty (fresh node, no saved peers) any peer with a valid cert is accepted,
-/// enabling the initial invite flow. Once peers are known, only their keys are admitted.
+/// When the trusted set is empty AND `accept_any` is true, the verifier admits any peer
+/// presenting a valid Ed25519 cert. This is the trust-on-first-use bootstrap path used
+/// during invite redemption. When `accept_any` is false an empty trust set rejects
+/// every connection. Each TOFU admission is logged at WARN level so operators can
+/// audit who joined during the open window.
 #[derive(Debug)]
 struct TrustedClientsVerifier {
     trusted_keys: Arc<StdRwLock<HashSet<[u8; 32]>>>,
+    accept_any: Arc<AtomicBool>,
 }
 
 impl ClientCertVerifier for TrustedClientsVerifier {
@@ -212,12 +225,23 @@ impl ClientCertVerifier for TrustedClientsVerifier {
             .try_read()
             .map_err(|_| TlsError::General("trusted-keys lock unavailable".into()))?;
 
-        // Empty set: bootstrap mode, no saved peers yet, admit any valid cert.
-        if trusted.is_empty() || trusted.contains(&peer_key) {
-            Ok(ClientCertVerified::assertion())
-        } else {
-            Err(TlsError::General("peer not in trusted set".into()))
+        if trusted.contains(&peer_key) {
+            return Ok(ClientCertVerified::assertion());
         }
+
+        if self.accept_any.load(Ordering::Relaxed) {
+            let fingerprint = bs58::encode(&peer_key[..8]).into_string();
+            tracing::warn!(
+                fingerprint = %fingerprint,
+                "TOFU bootstrap admit: unknown peer accepted because no matching trusted key. \
+                Run with --no-tofu after the mesh is established to disable this.",
+            );
+            return Ok(ClientCertVerified::assertion());
+        }
+
+        Err(TlsError::General(
+            "peer not in trusted set and TOFU bootstrap is disabled".into(),
+        ))
     }
 
     fn verify_tls12_signature(

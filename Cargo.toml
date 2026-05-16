@@ -58,6 +58,7 @@ uuid = { version = "1", features = ["v4"] }
 ed25519-dalek = { version = "2", features = ["rand_core", "pem"] }
 rand = "0.8"
 bs58 = "0.5"
+subtle = "2"
 
 # QUIC
 quinn = "0.11"

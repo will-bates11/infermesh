@@ -139,6 +139,7 @@ Start the full daemon: HTTP proxy + mesh listener.
 | `--mesh-port` | `9990` | QUIC mesh listener port |
 | `--ollama-url` | `http://localhost:11434` | Ollama server URL |
 | `--connect` | *(none)* | Invite code to connect to on startup |
+| `--no-tofu` | off | Reject inbound peers whose key is not already trusted (disables invite redemption while set) |
 
 ### `meshgpu proxy`
 
@@ -157,7 +158,7 @@ Generate an invite code for other nodes to connect.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--addr` | `127.0.0.1:9990` | Advertised address in invite |
-| `--expires-hours` | `24` | Hours until the invite expires |
+| `--expires-hours` | `1` | Hours until the invite expires |
 
 For LAN use, set `--addr` to your machine's LAN IP:
 
