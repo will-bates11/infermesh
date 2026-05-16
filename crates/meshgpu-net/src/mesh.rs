@@ -78,6 +78,7 @@ enum StreamKind {
     Relay,
     Capability,
     Directory,
+    PunchHint,
 }
 
 /// Classify the first JSON line of an incoming stream. Returns:
@@ -86,7 +87,8 @@ enum StreamKind {
 ///   - Some(Capability) for explicit "capability" kind, the absence of a
 ///     kind discriminator together with no relay-shaped fields, or any other
 ///     legacy capability shape.
-///   - Some(Directory) for the directory service (REGISTER / LOOKUP).
+///   - Some(Directory) for the directory service (REGISTER / LOOKUP / RequestConnect).
+///   - Some(PunchHint) for the rendezvous-initiated hole-punching push.
 ///   - None when the data does not contain a complete JSON line or contains
 ///     a kind value we do not understand. Unknown kinds are rejected
 ///     explicitly rather than silently coerced so a future protocol can
@@ -98,6 +100,7 @@ fn classify_incoming_stream(data: &[u8]) -> Option<StreamKind> {
         Some(relay::KIND_RELAY) => Some(StreamKind::Relay),
         Some(relay::KIND_CAPABILITY) => Some(StreamKind::Capability),
         Some(relay::KIND_DIRECTORY) => Some(StreamKind::Directory),
+        Some(relay::KIND_PUNCH_HINT) => Some(StreamKind::PunchHint),
         Some(other) => {
             tracing::warn!(
                 unknown_kind = other,
@@ -116,6 +119,65 @@ fn classify_incoming_stream(data: &[u8]) -> Option<StreamKind> {
             }
         }
     }
+}
+
+/// Handle a `PunchHint` that the rendezvous pushed to us. Parses the hint,
+/// pre-trusts the requester's public key so the inbound TLS handshake
+/// will admit them even under `--no-tofu`, and immediately initiates an
+/// outbound `connect_with` toward the requester. The outbound packet is
+/// what creates our local NAT binding; the requester is simultaneously
+/// doing the same in the other direction. Whichever direction's
+/// handshake completes first wins; the loser times out harmlessly.
+async fn handle_punch_hint(
+    mesh: Arc<Mesh>,
+    data: &[u8],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let pos = data.iter().position(|&b| b == b'\n').unwrap_or(data.len());
+    let hint: crate::directory::PunchHint = serde_json::from_slice(&data[..pos])?;
+    let requester_addr: SocketAddr =
+        hint.requester_addr
+            .parse()
+            .map_err(|e: std::net::AddrParseError| {
+                Box::<dyn std::error::Error + Send + Sync>::from(e.to_string())
+            })?;
+
+    tracing::info!(
+        requester_addr = %requester_addr,
+        fingerprint = %bs58::encode(&hint.requester_public_key[..8]).into_string(),
+        "received punch hint; opening outbound NAT binding"
+    );
+
+    // Pre-trust the requester so the inbound TLS handshake admits.
+    // Even under --no-tofu this is the gate; the requester's pubkey is
+    // supplied by the rendezvous, which is itself a trusted peer.
+    mesh.trusted_keys.write().insert(hint.requester_public_key);
+
+    // Spawn an outbound connect_with toward the requester. The spawn
+    // detaches because we don't care about the result on the caller
+    // path; the resulting peer entry shows up in the peers map if the
+    // handshake completes, just like any normal connect.
+    let invite = InviteData {
+        addr: requester_addr,
+        public_key: hint.requester_public_key,
+        expires_at: None,
+        via_rendezvous: false,
+    };
+    tokio::spawn(async move {
+        if let Err(e) = mesh.connect_to_peer_inner(&invite).await {
+            tracing::debug!(
+                error = %e,
+                addr = %requester_addr,
+                "punch-initiated connect_with did not complete; the inbound \
+                 direction may still have succeeded",
+            );
+        } else {
+            tracing::info!(
+                addr = %requester_addr,
+                "punch-initiated connection established",
+            );
+        }
+    });
+    Ok(())
 }
 
 /// Owns the state needed to write peers.json. Lives inside an Arc so the
@@ -246,6 +308,25 @@ impl Mesh {
         r
     }
 
+    /// Closure the directory handler calls to resolve a registered peer's
+    /// pubkey to its currently open QUIC connection, so the directory
+    /// can push a `PunchHint` to it on `RequestConnect`. Looks up against
+    /// the live peers map, not the directory registry's address-only view.
+    fn directory_punch_pusher(&self) -> crate::directory::PunchPusher {
+        let peers = Arc::clone(&self.peers);
+        // `peers` is a `tokio::sync::RwLock<Arc<HashMap<...>>>`. The
+        // pusher needs to be a *sync* closure that the directory's
+        // request handler can call. We cannot await inside it, so we
+        // use try_read; if the lock is contended at that instant we
+        // just report "no open connection" and the punch is skipped.
+        // Under realistic load this is fine: the peers map is updated
+        // briefly on connect/disconnect, never held long.
+        Arc::new(move |key: &[u8; 32]| -> Option<quinn::Connection> {
+            let snapshot = peers.try_read().ok()?;
+            snapshot.get(key).map(|p| p.connection.clone())
+        })
+    }
+
     /// Schedule a debounced peers-file write. Multiple calls within the
     /// debounce window coalesce into a single write. Use save_peers() when
     /// the write must be visible by the time the call returns (shutdown,
@@ -271,7 +352,7 @@ impl Mesh {
     /// Used internally when batch-reconnecting saved peers so the file is
     /// written only once after all reconnects complete.
     async fn connect_to_peer_inner(
-        &self,
+        self: &Arc<Self>,
         invite: &InviteData,
     ) -> Result<(), transport::TransportError> {
         let client_config = transport::build_client_config(&self.node_cert, invite.public_key)?;
@@ -295,7 +376,7 @@ impl Mesh {
         );
 
         let connected_peer = ConnectedPeer {
-            connection,
+            connection: connection.clone(),
             capabilities: peer_caps,
             public_key: invite.public_key,
             addr: invite.addr,
@@ -309,18 +390,86 @@ impl Mesh {
         map.insert(invite.public_key, connected_peer);
         *guard = Arc::new(map);
 
+        // Spawn an acceptor on this outbound connection so the remote
+        // side (typically a rendezvous) can push PunchHint streams to
+        // us. Without this, only inbound connections would receive
+        // pushed streams and the hole-punching mechanism would only
+        // work in one direction.
+        Arc::clone(self).spawn_outbound_stream_acceptor(connection);
+
         Ok(())
+    }
+
+    /// Run `accept_bi` on a connection we opened outbound, dispatching
+    /// any pushed streams the same way inbound connections do. Today the
+    /// only push messages from peers are `PunchHint` (and, in principle,
+    /// directory/relay traffic if a peer ever wants to push it back),
+    /// but the dispatch is shared with the inbound path.
+    fn spawn_outbound_stream_acceptor(self: Arc<Self>, connection: Connection) {
+        let mesh = Arc::clone(&self);
+        tokio::spawn(async move {
+            loop {
+                match connection.accept_bi().await {
+                    Ok((send, mut recv)) => {
+                        let mesh_clone = Arc::clone(&mesh);
+                        tokio::spawn(async move {
+                            let data = match recv.read_to_end(relay::MAX_RELAY_BYTES).await {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    tracing::debug!(
+                                        error = %e,
+                                        "failed to read pushed stream on outbound connection",
+                                    );
+                                    return;
+                                }
+                            };
+                            let kind = match classify_incoming_stream(&data) {
+                                Some(k) => k,
+                                None => {
+                                    tracing::warn!(
+                                        "could not classify pushed stream on outbound connection; dropping",
+                                    );
+                                    return;
+                                }
+                            };
+                            if matches!(kind, StreamKind::PunchHint) {
+                                if let Err(e) = handle_punch_hint(mesh_clone, &data).await {
+                                    tracing::warn!(error = %e, "error handling pushed punch hint");
+                                }
+                                return;
+                            }
+                            // Other pushed kinds are unexpected on
+                            // outbound connections today. Closing the
+                            // SendStream tells the remote we are
+                            // ignoring whatever they asked for.
+                            drop(send);
+                            tracing::debug!(
+                                pushed_kind = ?kind,
+                                "ignoring pushed stream on outbound connection",
+                            );
+                        });
+                    }
+                    Err(quinn::ConnectionError::ApplicationClosed(_))
+                    | Err(quinn::ConnectionError::LocallyClosed) => break,
+                    Err(e) => {
+                        tracing::debug!(error = %e, "outbound stream acceptor exiting");
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     /// Connect to a peer using an invite code and persist the peers file.
     ///
     /// Rendezvous invites (`mesh3r-` form) take two hops: first to the
-    /// rendezvous to look up the target's current address, then to the
-    /// target itself. The redeemer pins the target's public key during
-    /// the second hop's mTLS handshake, so a hostile rendezvous can
-    /// only deny service, not impersonate the target.
+    /// rendezvous to look up the target's current address (and trigger
+    /// a hole-punch hint to the target if both are behind NAT), then
+    /// to the target itself. The redeemer pins the target's public key
+    /// during the second hop's mTLS handshake, so a hostile rendezvous
+    /// can only deny service, not impersonate the target.
     pub async fn connect_to_peer(
-        &self,
+        self: &Arc<Self>,
         invite: &InviteData,
     ) -> Result<(), transport::TransportError> {
         if invite.via_rendezvous {
@@ -340,28 +489,14 @@ impl Mesh {
     /// Returns a transport error if the rendezvous is unreachable, the
     /// directory has no entry for the target, or the final dial fails.
     async fn connect_via_rendezvous(
-        &self,
+        self: &Arc<Self>,
         invite: &InviteData,
     ) -> Result<(), transport::TransportError> {
-        // Open a transient connection to the rendezvous using the
-        // target's public key as the pin. The rendezvous's TLS cert
-        // therefore has to match the target's identity, which it almost
-        // certainly doesn't — so we use the rendezvous's address but
-        // skip pinning by treating this hop as untrusted lookup-only.
-        //
-        // Concretely: we open a fresh connection to the rendezvous
-        // address with a permissive verifier that accepts any cert,
-        // since the rendezvous is just supplying a hint we'll verify
-        // against the target's key on the second hop. The current
-        // build_client_config does not have an "accept any" mode, so
-        // we use a one-shot Mesh-internal trick: we re-open a fresh
-        // sub-connection to the rendezvous through an existing trusted
-        // peer if available, otherwise fall back to direct.
-        //
-        // Simpler short-term implementation: if we already have an open
-        // connection to the rendezvous (it's a known peer), reuse it
-        // and skip the connect entirely. Otherwise return an explicit
-        // error pointing the operator at connect-to-the-rendezvous-first.
+        // The redeemer must already have a trusted connection to the
+        // rendezvous so RequestConnect can travel over it. We don't
+        // open a fresh blind connection here because pin-by-target's-key
+        // would fail (rendezvous has its own key), and pinning by
+        // rendezvous-key would require knowing it ahead of time.
         let snapshot = self.peers_snapshot().await;
         let rendezvous_conn = snapshot
             .values()
@@ -379,25 +514,37 @@ impl Mesh {
             )));
         };
 
-        // Ask the directory where the target lives now.
-        let looked_up = crate::directory::send_lookup(&conn, invite.public_key)
+        // RequestConnect triggers the directory to push a PunchHint to
+        // the target via the target's existing registered connection.
+        // The target's side immediately initiates connect_with toward
+        // our observed address; we'll initiate toward the target's
+        // address as soon as ConnectInitiated returns. Both directions
+        // simultaneously open NAT bindings.
+        let target_addr = crate::directory::send_request_connect(&conn, invite.public_key)
             .await
             .map_err(|e| {
-                transport::TransportError::Tls(format!("rendezvous lookup for target failed: {e}"))
+                transport::TransportError::Tls(format!(
+                    "rendezvous request_connect for target failed: {e}"
+                ))
             })?;
 
         tracing::info!(
             rendezvous = %invite.addr,
-            looked_up = %looked_up,
-            "rendezvous lookup hit; dialing target",
+            target_addr = %target_addr,
+            "rendezvous brokered; initiating outbound connect_with",
         );
 
-        // Dial the looked-up address with the target's pinned key. This
-        // is what makes the rendezvous untrusted: the mTLS handshake
-        // succeeds only if whoever is at `looked_up` actually holds the
-        // target's private key.
+        // Brief pause so the target's PunchHint-driven outbound has a
+        // moment to leave its NAT (creating a binding) before our own
+        // packet arrives at its NAT. Without this, our packet may land
+        // before the target's NAT has a mapping for us and get dropped.
+        // 100ms is generous for LAN/local-relay rendezvouses; longer
+        // would help on transcontinental rendezvouses but the QUIC
+        // initial retry will paper over the difference.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
         let direct = InviteData {
-            addr: looked_up,
+            addr: target_addr,
             public_key: invite.public_key,
             expires_at: invite.expires_at,
             via_rendezvous: false,
@@ -472,13 +619,38 @@ impl Mesh {
                                 }
                             };
 
+                            if matches!(kind, StreamKind::PunchHint) {
+                                let target_mesh = Arc::clone(&mesh_clone);
+                                if let Err(e) = handle_punch_hint(target_mesh, &data).await {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "error handling punch hint",
+                                    );
+                                }
+                                return;
+                            }
+
                             if matches!(kind, StreamKind::Directory) {
                                 if let Some(registry) = mesh_clone.directory_registry.as_ref() {
+                                    let pusher = mesh_clone.directory_punch_pusher();
+                                    // Extract the requester's pubkey from the
+                                    // client cert so handle_request_connect
+                                    // can authenticate the introduction.
+                                    let requester_key = conn_clone.peer_identity().and_then(
+                                        |certs: Box<dyn std::any::Any>| {
+                                            let certs = certs
+                                                .downcast::<Vec<CertificateDer<'static>>>()
+                                                .ok()?;
+                                            certs.first().and_then(NodeCert::extract_public_key)
+                                        },
+                                    );
                                     if let Err(e) = crate::directory::handle_directory_stream(
                                         send,
                                         &data,
                                         remote_addr,
+                                        requester_key,
                                         registry,
+                                        Some(&pusher),
                                     )
                                     .await
                                     {
@@ -804,7 +976,7 @@ impl Mesh {
     /// Attempt to reconnect a single previously-connected peer.
     /// Returns true if the reconnect succeeded.
     pub async fn try_reconnect(
-        &self,
+        self: &Arc<Self>,
         addr: std::net::SocketAddr,
         public_key: [u8; 32],
         timeout: std::time::Duration,

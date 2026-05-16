@@ -656,6 +656,7 @@ async fn run() -> Result<()> {
                 )
                 .await
                 .context("failed to create mesh endpoint")?;
+                let mesh = Arc::new(mesh);
 
                 let fingerprint = bs58::encode(&invite.public_key[..8]).into_string();
                 mesh.connect_to_peer(&invite)
