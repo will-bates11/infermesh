@@ -2,6 +2,7 @@
 name = "meshgpu-crypto"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 ed25519-dalek = { workspace = true }

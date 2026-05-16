@@ -2,6 +2,7 @@
 name = "meshgpu-net"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 meshgpu-core = { path = "../meshgpu-core" }

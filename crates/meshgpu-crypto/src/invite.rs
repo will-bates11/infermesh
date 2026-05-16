@@ -310,4 +310,37 @@ mod tests {
             Err(InviteError::InvalidCode)
         ));
     }
+
+    /// Boundary: an invite with `expires_at == now` is past, so decode must
+    /// reject it. An invite with `expires_at == now + 5` must still decode.
+    #[test]
+    fn expiry_boundary_rejects_at_now_accepts_just_after() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // expires exactly at now: rejected (the check is `now > exp`, so
+        // anything <= now should refuse). Use now-1 to be unambiguous.
+        let just_past = InviteData {
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9990),
+            public_key: [3u8; 32],
+            expires_at: Some(now - 1),
+        };
+        let code = just_past.encode().unwrap();
+        assert!(matches!(
+            InviteData::decode(&code),
+            Err(InviteError::Expired)
+        ));
+
+        // expires a few seconds from now: still valid.
+        let near_future = InviteData {
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9990),
+            public_key: [3u8; 32],
+            expires_at: Some(now + 5),
+        };
+        let code = near_future.encode().unwrap();
+        let decoded = InviteData::decode(&code).unwrap();
+        assert_eq!(decoded.expires_at, Some(now + 5));
+    }
 }

@@ -1,5 +1,9 @@
 # MeshGPU
 
+[![CI](https://github.com/will-bates11/meshgpu/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/will-bates11/meshgpu/actions/workflows/ci.yml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.85-orange.svg)](https://github.com/will-bates11/meshgpu/blob/main/Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 **Peer-to-peer mesh network for sharing GPU resources across machines for local LLM inference.**
 
 MeshGPU lets you pool the GPU/compute of multiple machines into a single OpenAI-compatible API. Any application that works with the OpenAI API can point at MeshGPU and transparently access models running on any machine in the mesh - no central server, no cloud, no API keys to external services.
@@ -31,7 +35,7 @@ MeshGPU lets you pool the GPU/compute of multiple machines into a single OpenAI-
 
 ### Prerequisites
 
-- [Rust](https://rustup.rs/) (nightly, 2024 edition)
+- [Rust](https://rustup.rs/) 1.85 or later (stable; 2024 edition)
 - [Ollama](https://ollama.com/) running locally with at least one model pulled
 
 ### Build
@@ -41,6 +45,16 @@ cargo build --release
 ```
 
 The binary is at `target/release/meshgpu` (or `meshgpu.exe` on Windows).
+
+### Install
+
+To put `meshgpu` on your `PATH`:
+
+```bash
+cargo install --path crates/meshgpu-cli
+```
+
+This builds the release binary and copies it to `~/.cargo/bin/meshgpu`.
 
 ### Single node (local proxy only)
 
@@ -333,7 +347,9 @@ See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the full security model inc
 
 ### Requirements
 
-- Rust nightly (2024 edition, resolver v3)
+- Rust 1.85 or later (stable, 2024 edition, resolver v3). The repository
+  pins `channel = "stable"` in `rust-toolchain.toml`, so `rustup` picks
+  up the right toolchain automatically.
 - On Windows with MSVC: MinGW may be needed for `dlltool` (ring crate dependency)
 
 ### Build
