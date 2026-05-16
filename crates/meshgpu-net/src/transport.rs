@@ -6,12 +6,18 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme};
+use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 use thiserror::Error;
+
+/// Shared trust-set type used by the verifier and the mesh manager.
+/// `parking_lot::RwLock` is used so the verifier (called inside rustls' TLS
+/// handshake) cannot deadlock on poisoning and so reads are cheap.
+pub type TrustedKeys = Arc<RwLock<HashSet<[u8; 32]>>>;
 
 #[derive(Error, Debug)]
 pub enum TransportError {
@@ -38,7 +44,7 @@ pub enum TransportError {
 /// adds them out of band.
 pub fn build_server_config(
     identity: &NodeIdentity,
-    trusted_keys: Arc<StdRwLock<HashSet<[u8; 32]>>>,
+    trusted_keys: TrustedKeys,
     accept_any: Arc<AtomicBool>,
 ) -> Result<quinn::ServerConfig, TransportError> {
     let node_cert =
@@ -201,7 +207,7 @@ impl ServerCertVerifier for PeerKeyVerifier {
 /// audit who joined during the open window.
 #[derive(Debug)]
 struct TrustedClientsVerifier {
-    trusted_keys: Arc<StdRwLock<HashSet<[u8; 32]>>>,
+    trusted_keys: TrustedKeys,
     accept_any: Arc<AtomicBool>,
 }
 
@@ -220,12 +226,7 @@ impl ClientCertVerifier for TrustedClientsVerifier {
             TlsError::General("cannot extract public key from client cert".into())
         })?;
 
-        let trusted = self
-            .trusted_keys
-            .try_read()
-            .map_err(|_| TlsError::General("trusted-keys lock unavailable".into()))?;
-
-        if trusted.contains(&peer_key) {
+        if self.trusted_keys.read().contains(&peer_key) {
             return Ok(ClientCertVerified::assertion());
         }
 

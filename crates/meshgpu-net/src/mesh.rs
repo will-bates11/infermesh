@@ -11,11 +11,12 @@ use meshgpu_crypto::invite::InviteData;
 use quinn::{Connection, Endpoint};
 use rand::seq::SliceRandom;
 use rustls::pki_types::CertificateDer;
+use parking_lot::RwLock as PlRwLock;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
@@ -34,7 +35,10 @@ pub struct ConnectedPeer {
 }
 
 /// The mesh manager tracks peers and routes requests.
-#[derive(Clone)]
+///
+/// Mesh is intentionally NOT Clone: the singleton-per-process semantics are
+/// communicated by always passing an `Arc<Mesh>`. Internally cheap-to-clone
+/// fields (Endpoint, the various Arcs) are still cloned where needed.
 pub struct Mesh {
     identity: Arc<NodeIdentity>,
     endpoint: Endpoint,
@@ -44,7 +48,7 @@ pub struct Mesh {
     our_capabilities: Arc<RwLock<CapabilityMessage>>,
     ollama_url: String,
     data_dir: Option<PathBuf>,
-    trusted_keys: Arc<StdRwLock<HashSet<[u8; 32]>>>,
+    trusted_keys: transport::TrustedKeys,
     /// Shared HTTP client for relaying requests to the local Ollama instance.
     http_client: reqwest::Client,
     /// Serializes mutations of the saved peers file so concurrent writers do
@@ -66,8 +70,7 @@ impl Mesh {
         data_dir: Option<PathBuf>,
         accept_any: bool,
     ) -> Result<Self, transport::TransportError> {
-        let trusted_keys: Arc<StdRwLock<HashSet<[u8; 32]>>> =
-            Arc::new(StdRwLock::new(HashSet::new()));
+        let trusted_keys: transport::TrustedKeys = Arc::new(PlRwLock::new(HashSet::new()));
         let accept_any_flag = Arc::new(AtomicBool::new(accept_any));
         let server_config = transport::build_server_config(
             &identity,
@@ -149,13 +152,7 @@ impl Mesh {
             metrics: Arc::new(PeerMetrics::new()),
         };
 
-        {
-            let mut trusted = self
-                .trusted_keys
-                .write()
-                .expect("trusted_keys lock not poisoned");
-            trusted.insert(invite.public_key);
-        }
+        self.trusted_keys.write().insert(invite.public_key);
 
         let mut guard = self.peers.write().await;
         let mut map = (**guard).clone();
@@ -183,7 +180,7 @@ impl Mesh {
             tokio::spawn(async move {
                 match incoming.await {
                     Ok(connection) => {
-                        if let Err(e) = mesh.handle_incoming(connection).await {
+                        if let Err(e) = Arc::clone(&mesh).handle_incoming(connection).await {
                             tracing::error!(error = %e, "error handling incoming connection");
                         }
                     }
@@ -197,20 +194,20 @@ impl Mesh {
 
     /// Handle a new incoming QUIC connection.
     async fn handle_incoming(
-        &self,
+        self: Arc<Self>,
         connection: Connection,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let remote_addr = connection.remote_address();
         tracing::info!(remote_addr = %remote_addr, "incoming connection");
 
-        let mesh = self.clone();
+        let mesh = Arc::clone(&self);
         let conn = connection.clone();
 
         tokio::spawn(async move {
             loop {
                 match conn.accept_bi().await {
                     Ok((send, mut recv)) => {
-                        let mesh_clone = mesh.clone();
+                        let mesh_clone = Arc::clone(&mesh);
                         let conn_clone = conn.clone();
                         let ollama_url = mesh.ollama_url.clone();
                         let http_client = mesh.http_client.clone();
@@ -282,13 +279,7 @@ impl Mesh {
                                             }
                                         };
 
-                                        {
-                                            let mut trusted = mesh_clone
-                                                .trusted_keys
-                                                .write()
-                                                .expect("trusted_keys lock not poisoned");
-                                            trusted.insert(peer_key);
-                                        }
+                                        mesh_clone.trusted_keys.write().insert(peer_key);
 
                                         // Prefer the peer's advertised listen port over the
                                         // ephemeral source port so the address we save is
@@ -427,7 +418,7 @@ impl Mesh {
     /// Reconnect to all saved peers in parallel, with a per-peer timeout.
     /// Skips peers that are already connected. Saves the peers file once
     /// after all reconnects complete rather than on every attempt.
-    pub async fn reconnect_saved_peers(&self, peer_timeout: Duration) {
+    pub async fn reconnect_saved_peers(self: Arc<Self>, peer_timeout: Duration) {
         let Some(ref data_dir) = self.data_dir else {
             return;
         };
@@ -447,10 +438,7 @@ impl Mesh {
         // Pre-populate trusted keys so the server verifier admits these peers
         // before we attempt outbound connections.
         {
-            let mut trusted = self
-                .trusted_keys
-                .write()
-                .expect("trusted_keys lock not poisoned");
+            let mut trusted = self.trusted_keys.write();
             for saved in &file.peers {
                 trusted.insert(saved.public_key);
             }
@@ -486,7 +474,7 @@ impl Mesh {
             JoinSet::new();
 
         for saved in to_reconnect {
-            let mesh_clone = self.clone();
+            let mesh_clone = Arc::clone(&self);
             let invite = InviteData::new(saved.addr, saved.public_key);
             let name = saved.node_name;
             let addr = saved.addr;
