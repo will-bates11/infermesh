@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
 
 /// Alias for the inner peer table stored behind the Arc snapshot lock.
@@ -46,6 +46,9 @@ pub struct Mesh {
     trusted_keys: Arc<StdRwLock<HashSet<[u8; 32]>>>,
     /// Shared HTTP client for relaying requests to the local Ollama instance.
     http_client: reqwest::Client,
+    /// Serializes mutations of the saved peers file so concurrent writers do
+    /// not clobber each other's updates.
+    peers_file_lock: Arc<Mutex<()>>,
 }
 
 impl Mesh {
@@ -62,11 +65,14 @@ impl Mesh {
         let server_config = transport::build_server_config(&identity, Arc::clone(&trusted_keys))?;
         let endpoint = transport::create_endpoint(bind_addr, server_config).await?;
 
+        let listen_port = endpoint.local_addr().ok().map(|a| a.port());
+
         let capabilities = CapabilityMessage {
             node_name,
             models: Vec::new(),
             accepting_requests: true,
             version: meshgpu_core::capability::PROTOCOL_VERSION,
+            listen_port,
         };
 
         let http_client = reqwest::Client::new();
@@ -80,6 +86,7 @@ impl Mesh {
             data_dir,
             trusted_keys,
             http_client,
+            peers_file_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -272,11 +279,21 @@ impl Mesh {
                                             trusted.insert(peer_key);
                                         }
 
+                                        // Prefer the peer's advertised listen port over the
+                                        // ephemeral source port so the address we save is
+                                        // reachable on reconnect.
+                                        let saved_addr = match peer_caps.listen_port {
+                                            Some(port) => {
+                                                SocketAddr::new(remote_addr.ip(), port)
+                                            }
+                                            None => remote_addr,
+                                        };
+
                                         let connected_peer = ConnectedPeer {
                                             connection: conn_clone,
                                             capabilities: peer_caps,
                                             public_key: peer_key,
-                                            addr: remote_addr,
+                                            addr: saved_addr,
                                             metrics: Arc::new(PeerMetrics::new()),
                                         };
 
@@ -335,9 +352,9 @@ impl Mesh {
 
     /// Get list of all models available across the mesh.
     pub async fn all_mesh_models(&self) -> Vec<(String, String)> {
-        let peers = self.peers.read().await;
+        let snapshot = self.peers_snapshot().await;
         let mut models = Vec::new();
-        for peer in peers.values() {
+        for peer in snapshot.values() {
             for model in &peer.capabilities.models {
                 models.push((model.name.clone(), peer.capabilities.node_name.clone()));
             }
@@ -381,16 +398,16 @@ impl Mesh {
             return;
         };
         let path = PeersFile::default_path(data_dir);
-        let peers = self.peers.read().await;
+        let snapshot = self.peers_snapshot().await;
         let mut file = PeersFile::default();
-        for peer in peers.values() {
+        for peer in snapshot.values() {
             file.add_peer(SavedPeer {
                 addr: peer.addr,
                 public_key: peer.public_key,
                 node_name: peer.capabilities.node_name.clone(),
             });
         }
-        drop(peers);
+        let _guard = self.peers_file_lock.lock().await;
         if let Err(e) = file.save(&path).await {
             tracing::error!(error = %e, "failed to save peers");
         }
@@ -540,7 +557,8 @@ impl Mesh {
 
     /// Persist a peer's info to the saved peers file even if the peer is not
     /// currently active. Used by the health monitor to keep disconnected peers
-    /// in the file so they are retried on the next cycle.
+    /// in the file so they are retried on the next cycle. Holds the peers-file
+    /// lock for the full read-modify-write so it cannot race with save_peers.
     pub async fn retain_peer_in_file(
         &self,
         addr: std::net::SocketAddr,
@@ -552,6 +570,7 @@ impl Mesh {
         };
         let path = PeersFile::default_path(data_dir);
 
+        let _guard = self.peers_file_lock.lock().await;
         let mut file = PeersFile::load(&path).await.unwrap_or_default();
         file.add_peer(SavedPeer {
             addr,
