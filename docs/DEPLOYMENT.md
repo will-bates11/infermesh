@@ -7,8 +7,10 @@ network on top of whatever real-world routing exists, makes invite codes
 behave the same way they do on a LAN, and avoids opening the mesh port
 on any public-facing router.
 
-This guide assumes the example from the README: your desktop, your
-brother's desktop, and a server somewhere.
+The running example below uses three nodes: `workstation`, `laptop`, and
+`server`. They could be anywhere — three rooms, three cities — as long as
+the server has a publicly reachable address (or a stable hostname that
+resolves to one).
 
 ---
 
@@ -42,7 +44,7 @@ A talks to C, B talks to C.
 
 ```
   ┌───────────────┐                         ┌───────────────┐
-  │ your desktop  │                         │ brother's     │
+  │ workstation   │                         │ laptop        │
   │ wg: 10.42.0.2 │                         │ wg: 10.42.0.3 │
   │ meshgpu :9990 │                         │ meshgpu :9990 │
   └───────┬───────┘                         └───────┬───────┘
@@ -57,12 +59,12 @@ A talks to C, B talks to C.
                   └─────────────────────────┘
 ```
 
-If the server is reachable from both desktops, hub-and-spoke is enough:
-the WireGuard config tells the desktops to route the entire `10.42.0.0/24`
-network through the tunnel, and the kernel routes packets between them
-through the server.
+If the server is reachable from both clients, hub-and-spoke is enough:
+the WireGuard config tells each client to route the entire `10.42.0.0/24`
+network through the tunnel, and the kernel routes packets between clients
+via the server.
 
-If you want the desktops to talk to each other without the server in the
+If you want clients to talk to each other without the server in the
 middle (lower latency), use a full-mesh WireGuard config. The setup is
 the same just with extra `[Peer]` blocks. The rest of this guide uses
 hub-and-spoke for clarity.
@@ -108,13 +110,13 @@ ListenPort = 51820
 PrivateKey = <server's privatekey>
 
 [Peer]
-# your desktop
-PublicKey  = <desktop's publickey>
+# workstation
+PublicKey  = <workstation's publickey>
 AllowedIPs = 10.42.0.2/32
 
 [Peer]
-# brother's desktop
-PublicKey  = <brother's publickey>
+# laptop
+PublicKey  = <laptop's publickey>
 AllowedIPs = 10.42.0.3/32
 ```
 
@@ -125,14 +127,14 @@ sudo wg-quick up wg0
 sudo systemctl enable wg-quick@wg0   # optional: start on boot
 ```
 
-### On your desktop
+### On each client (workstation, laptop, ...)
 
 `/etc/wireguard/wg0.conf`:
 
 ```ini
 [Interface]
-Address    = 10.42.0.2/24
-PrivateKey = <desktop's privatekey>
+Address    = 10.42.0.2/24    # use .3 on the second client, .4 on the third, etc.
+PrivateKey = <this client's privatekey>
 
 [Peer]
 PublicKey  = <server's publickey>
@@ -149,19 +151,14 @@ all traffic to any 10.42.0.x address goes through the tunnel.
 sudo wg-quick up wg0
 ```
 
-### On your brother's desktop
-
-Same as your desktop, but `Address = 10.42.0.3/24` and the private key
-matches his.
-
 ### Verify
 
 From any node:
 
 ```bash
 ping 10.42.0.1   # the server
-ping 10.42.0.2   # your desktop
-ping 10.42.0.3   # brother's desktop
+ping 10.42.0.2   # workstation
+ping 10.42.0.3   # laptop
 ```
 
 All three should respond. If a ping fails, the WireGuard side is wrong;
@@ -187,21 +184,21 @@ but we leave the OS firewall responsible for that (covered below):
 meshgpu start --mesh-port 9990
 ```
 
-In a second terminal, generate invites that advertise the **WireGuard**
-address, not the public one:
+In a second terminal, generate one invite per client. Each invite is
+single-use-in-practice (one peer redeems it during the TOFU window) so
+issue one fresh code per client and advertise the **WireGuard** address,
+not the public one:
 
 ```bash
-# for your desktop
+# one per client
 meshgpu invite create --addr 10.42.0.1:9990 --expires-hours 1
-
-# for your brother (run again, fresh code)
 meshgpu invite create --addr 10.42.0.1:9990 --expires-hours 1
 ```
 
-### On your desktop and your brother's
+### On each client
 
 ```bash
-meshgpu start --connect "mesh3-..."   # the invite from the server
+meshgpu start --connect "mesh3-..."   # the invite issued for this client
 ```
 
 After the first successful connect, the peer is saved in
@@ -214,8 +211,9 @@ reconnect automatically.
 meshgpu status
 ```
 
-Should show two connected peers from any node. `local_models` is from
-your local Ollama; `mesh_models` shows everything the other peers have.
+Should show all the other nodes as connected peers. `local_models` is
+from the local Ollama on this node; `mesh_models` shows everything the
+other peers have.
 
 ---
 
@@ -265,7 +263,7 @@ which a network attacker who reaches the mesh port could try to join.
   fresh traffic.
 - **The server doesn't need a GPU.** It only needs to be reachable. You
   can still run MeshGPU on it (it'll show zero local models) and it'll
-  act as the hub for the desktops to discover each other. If you don't
+  act as the hub for the clients to discover each other. If you don't
   want it to ever serve inference, leave Ollama off and the daemon will
   report zero local models; routing will skip it.
 - **WireGuard MTU** defaults to 1420 on Linux, which is fine for QUIC.

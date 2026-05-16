@@ -231,6 +231,21 @@ meshgpu completions zsh > "${fpath[1]}/_meshgpu"
 meshgpu completions fish > ~/.config/fish/completions/meshgpu.fish
 ```
 
+### `meshgpu self-update`
+
+Download the latest released binary for this platform from the
+[Releases page](https://github.com/will-bates11/meshgpu/releases),
+verify its sha256, and replace the running executable in place.
+
+| Flag | Description |
+|------|-------------|
+| `--check` | Report whether an update is available without installing it. |
+
+The release workflow publishes both human-friendly archives (`.tar.gz` /
+`.zip`) and raw binaries (`meshgpu-linux-x86_64` etc.). Self-update uses
+the raw binaries so it never has to unpack archives. Restart any running
+daemon after updating to pick up the new code.
+
 ### `meshgpu --version`
 
 Print the version and exit.
@@ -279,10 +294,11 @@ curl -N http://localhost:8080/v1/chat/completions \
 
 ## Cross-network deployment
 
-If your nodes are on different LANs (your desk at home, your brother's
-place, a server in a datacenter), the simplest path is to run WireGuard
-between them and bind MeshGPU to the WireGuard addresses. The full
-recipe with example configs is in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+If your nodes live on different networks (separate LANs, a home machine
+and a colocated server, two offices), the simplest path is to run
+WireGuard between them and bind MeshGPU to the WireGuard addresses. The
+full recipe with example configs is in
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 Built-in NAT traversal is planned (see the roadmap); until it lands,
 WireGuard is the recommended way to span machines that aren't on the
