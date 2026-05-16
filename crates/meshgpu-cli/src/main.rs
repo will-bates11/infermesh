@@ -1,6 +1,7 @@
 mod handlers;
 mod prom_metrics;
 mod proxy;
+mod self_update;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
@@ -128,6 +129,13 @@ enum Commands {
     Completions {
         /// Shell to generate completions for
         shell: clap_complete::Shell,
+    },
+    /// Download the latest released binary and replace this one in place.
+    /// Verifies the release's published sha256 before installing.
+    SelfUpdate {
+        /// Report whether an update is available without installing it.
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -326,6 +334,10 @@ async fn run() -> Result<()> {
             let mut cmd = Cli::command();
             let bin_name = cmd.get_name().to_string();
             generate(shell, &mut cmd, bin_name, &mut std::io::stdout());
+        }
+
+        Commands::SelfUpdate { check } => {
+            self_update::run(check).await?;
         }
 
         Commands::Init { name, rotate, yes } => {
