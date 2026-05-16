@@ -212,8 +212,12 @@ async fn main() {
     let filter = if cli.debug {
         tracing_subscriber::EnvFilter::new("debug")
     } else {
-        tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("meshgpu=info"))
+        // Show INFO logs from every crate in the workspace by default.
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            tracing_subscriber::EnvFilter::new(
+                "meshgpu=info,meshgpu_net=info,meshgpu_core=info,meshgpu_crypto=info",
+            )
+        })
     };
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
@@ -301,11 +305,11 @@ async fn main() {
             let local_models = match ollama_client.list_models().await {
                 Ok(tags) => {
                     let count = tags.models.len();
-                    eprintln!("Connected to Ollama ({count} models)");
+                    tracing::info!(count, url = %ollama_url, "connected to Ollama");
                     tags.models
                         .iter()
                         .map(|m| {
-                            eprintln!("  - {}", m.name);
+                            tracing::debug!(model = %m.name, "local model available");
                             ModelCapability {
                                 name: m.name.clone(),
                                 parameter_size: m
@@ -377,8 +381,8 @@ async fn main() {
                     std::process::exit(1);
                 });
                 match mesh.connect_to_peer(&invite).await {
-                    Ok(()) => eprintln!("Connected to peer at {}", invite.addr),
-                    Err(e) => eprintln!("Warning: Failed to connect to peer: {e}"),
+                    Ok(()) => tracing::info!(addr = %invite.addr, "connected to peer"),
+                    Err(e) => tracing::warn!(error = %e, "failed to connect to peer"),
                 }
             }
 
@@ -393,7 +397,7 @@ async fn main() {
                 meshgpu_net::health::run_health_monitor(mesh_health, Duration::from_secs(30)).await;
             });
 
-            eprintln!("Mesh listening on 0.0.0.0:{mesh_port}");
+            tracing::info!(port = mesh_port, "mesh listening on 0.0.0.0");
 
             // Start HTTP proxy with mesh-aware state
             let state = AppState {
@@ -408,10 +412,8 @@ async fn main() {
             let app = proxy::create_router_with_config(state, router_config);
             let addr = format!("{host}:{port}");
 
-            eprintln!();
-            eprintln!("MeshGPU proxy listening on http://{addr}/v1");
+            tracing::info!(url = %format!("http://{addr}/v1"), "proxy listening");
             eprintln!("Generate an invite: meshgpu invite create");
-            eprintln!();
 
             let listener = match tokio::net::TcpListener::bind(&addr).await {
                 Ok(l) => l,
@@ -428,12 +430,12 @@ async fn main() {
                 result = serve_handle => {
                     match result {
                         Ok(Ok(())) => {}
-                        Ok(Err(e)) => eprintln!("Server error: {e}"),
+                        Ok(Err(e)) => tracing::error!(error = %e, "server error"),
                         Err(e) => tracing::error!("Server task panicked: {e}"),
                     }
                 }
                 _ = shutdown_signal() => {
-                    eprintln!("Received shutdown signal.");
+                    tracing::info!("received shutdown signal");
                 }
                 result = listener_handle => {
                     match result {
@@ -575,7 +577,7 @@ async fn main() {
             };
             let app = proxy::create_router_with_config(state, router_config);
             let addr = format!("{host}:{port}");
-            eprintln!("MeshGPU proxy listening on http://{addr}/v1");
+            tracing::info!(url = %format!("http://{addr}/v1"), "proxy listening");
 
             let listener = match tokio::net::TcpListener::bind(&addr).await {
                 Ok(l) => l,
@@ -591,12 +593,12 @@ async fn main() {
                 result = serve_handle => {
                     match result {
                         Ok(Ok(())) => {}
-                        Ok(Err(e)) => eprintln!("Server error: {e}"),
+                        Ok(Err(e)) => tracing::error!(error = %e, "server error"),
                         Err(e) => tracing::error!("Server task panicked: {e}"),
                     }
                 }
                 _ = shutdown_signal() => {
-                    eprintln!("Received shutdown signal.");
+                    tracing::info!("received shutdown signal");
                 }
             };
         }

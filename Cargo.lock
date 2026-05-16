@@ -1274,6 +1274,7 @@ dependencies = [
  "meshgpu-core",
  "meshgpu-crypto",
  "parking_lot",
+ "prometheus",
  "quinn",
  "rand 0.8.5",
  "reqwest",
