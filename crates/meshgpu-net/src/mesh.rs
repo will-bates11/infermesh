@@ -69,6 +69,45 @@ pub struct Mesh {
 /// start, short enough that an operator-visible state change persists quickly.
 const SAVE_PEERS_DEBOUNCE: Duration = Duration::from_millis(500);
 
+#[derive(Debug, PartialEq, Eq)]
+enum StreamKind {
+    Relay,
+    Capability,
+}
+
+/// Classify the first JSON line of an incoming stream. Returns:
+///   - Some(Relay) if the explicit kind is "relay" or, lacking a kind, the
+///     legacy structural test (method + stream fields) succeeds.
+///   - Some(Capability) for explicit "capability" kind, the absence of a
+///     kind discriminator together with no relay-shaped fields, or any other
+///     legacy capability shape.
+///   - None when the data does not contain a complete JSON line or contains
+///     a kind value we do not understand. Unknown kinds are rejected
+///     explicitly rather than silently coerced so a future protocol can
+///     change behavior safely.
+fn classify_incoming_stream(data: &[u8]) -> Option<StreamKind> {
+    let pos = data.iter().position(|&b| b == b'\n')?;
+    let value: serde_json::Value = serde_json::from_slice(&data[..pos]).ok()?;
+    match value.get("kind").and_then(|k| k.as_str()) {
+        Some(relay::KIND_RELAY) => Some(StreamKind::Relay),
+        Some(relay::KIND_CAPABILITY) => Some(StreamKind::Capability),
+        Some(other) => {
+            tracing::warn!(unknown_kind = other, "rejecting incoming stream with unknown kind");
+            None
+        }
+        None => {
+            // Legacy peer without an explicit discriminator. Fall back to the
+            // historical "RelayHeader requires method + stream" structural
+            // detection.
+            if value.get("method").is_some() && value.get("stream").is_some() {
+                Some(StreamKind::Relay)
+            } else {
+                Some(StreamKind::Capability)
+            }
+        }
+    }
+}
+
 /// Owns the state needed to write peers.json. Lives inside an Arc so the
 /// debounce task can be spawned without borrowing the parent Mesh.
 struct PeersFileSaver {
@@ -150,6 +189,7 @@ impl Mesh {
         let listen_port = endpoint.local_addr().ok().map(|a| a.port());
 
         let capabilities = CapabilityMessage {
+            kind: "capability".to_string(),
             node_name,
             models: Vec::new(),
             accepting_requests: true,
@@ -311,16 +351,22 @@ impl Mesh {
                                 }
                             };
 
-                            // If the first line deserializes as RelayHeader (has "method" +
-                            // "stream"), this is a relay request. Otherwise it is a capability
-                            // exchange message.
-                            let is_relay = data
-                                .iter()
-                                .position(|&b| b == b'\n')
-                                .and_then(|pos| {
-                                    serde_json::from_slice::<relay::RelayHeader>(&data[..pos]).ok()
-                                })
-                                .is_some();
+                            // Decide between a relay request and a capability exchange.
+                            // Modern peers carry an explicit `kind` discriminator in their
+                            // first JSON line; check that first. Legacy peers omit it, in
+                            // which case we fall back to the original structural rule
+                            // (presence of method + stream).
+                            let is_relay = match classify_incoming_stream(&data) {
+                                Some(StreamKind::Relay) => true,
+                                Some(StreamKind::Capability) => false,
+                                None => {
+                                    tracing::warn!(
+                                        remote_addr = %remote_addr,
+                                        "could not classify incoming stream; dropping",
+                                    );
+                                    return;
+                                }
+                            };
 
                             if is_relay {
                                 if let Err(e) = relay::handle_relay_request_data(
@@ -687,5 +733,59 @@ impl Mesh {
     /// Get the count of connected peers.
     pub async fn peer_count(&self) -> usize {
         self.peers.read().await.len()
+    }
+}
+
+#[cfg(test)]
+mod stream_classification_tests {
+    use super::*;
+
+    fn line(s: &str) -> Vec<u8> {
+        let mut v = s.as_bytes().to_vec();
+        v.push(b'\n');
+        v.push(b'{'); // any trailing body byte; classifier only needs the header
+        v
+    }
+
+    #[test]
+    fn explicit_relay_kind_classifies_as_relay() {
+        let data = line(r#"{"kind":"relay","method":"chat","stream":false}"#);
+        assert_eq!(classify_incoming_stream(&data), Some(StreamKind::Relay));
+    }
+
+    #[test]
+    fn explicit_capability_kind_classifies_as_capability() {
+        let data = line(r#"{"kind":"capability","node_name":"n","models":[],"accepting_requests":true}"#);
+        assert_eq!(classify_incoming_stream(&data), Some(StreamKind::Capability));
+    }
+
+    #[test]
+    fn legacy_relay_without_kind_uses_structural_detection() {
+        let data = line(r#"{"method":"chat","stream":true}"#);
+        assert_eq!(classify_incoming_stream(&data), Some(StreamKind::Relay));
+    }
+
+    #[test]
+    fn legacy_capability_without_kind_uses_structural_detection() {
+        let data = line(r#"{"node_name":"n","models":[],"accepting_requests":true}"#);
+        assert_eq!(classify_incoming_stream(&data), Some(StreamKind::Capability));
+    }
+
+    #[test]
+    fn unknown_kind_is_rejected() {
+        let data = line(r#"{"kind":"future-thing","method":"chat","stream":true}"#);
+        assert_eq!(classify_incoming_stream(&data), None);
+    }
+
+    #[test]
+    fn no_newline_returns_none() {
+        let data = b"{\"kind\":\"relay\"".to_vec();
+        assert_eq!(classify_incoming_stream(&data), None);
+    }
+
+    #[test]
+    fn invalid_json_returns_none() {
+        let data = b"not json\n".to_vec();
+        assert_eq!(classify_incoming_stream(&data), None);
     }
 }
