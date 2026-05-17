@@ -22,6 +22,7 @@ async fn make_mesh(name: &str) -> Mesh {
         None,
         true,
         meshgpu_net::metrics::ScoreWeights::default(),
+        None,
     )
     .await
     .unwrap()

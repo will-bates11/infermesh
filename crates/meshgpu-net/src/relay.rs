@@ -1,7 +1,8 @@
 use crate::prom::record_relay;
 use meshgpu_core::backend::{Backend, BackendError};
 use meshgpu_core::ollama_types::{OllamaChatRequest, OllamaEmbedRequest, OllamaGenerateRequest};
-use quinn::Connection;
+use meshgpu_core::trust::{RateLimiter, TrustDecision, TrustPolicy};
+use quinn::{Connection, VarInt};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Instant;
@@ -44,6 +45,27 @@ pub enum RelayError {
     Io(#[from] std::io::Error),
     #[error("Upstream error: {0}")]
     Upstream(String),
+    /// The peer is not allowed to invoke the requested model under the
+    /// responder's trust policy, or the per-peer rate limit was hit.
+    /// The stream is reset with a code the originator decodes into a
+    /// 403/429 instead of a generic 502.
+    #[error("Denied: {0}")]
+    Denied(String),
+}
+
+/// Stream reset codes carried over QUIC when the responder refuses
+/// a relay request. The originator inspects `ReadError::Reset(code)`
+/// and maps these to OpenAI-style HTTP error responses.
+pub const RESET_DENIED: u32 = 1;
+pub const RESET_RATE_LIMITED: u32 = 2;
+
+/// Authorization context attached to one inbound relay stream. Mesh
+/// builds this per accepted bi-stream using the peer's mTLS-verified
+/// public key plus the node's shared policy + rate-limiter state.
+pub struct PeerAuth {
+    pub peer: [u8; 32],
+    pub policy: Arc<TrustPolicy>,
+    pub rate_limiter: Arc<RateLimiter>,
 }
 
 /// Wire-level discriminator value carried in the first JSON line of every
@@ -139,10 +161,16 @@ pub const MAX_RELAY_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 /// of which backend the responder runs (this keeps the protocol stable);
 /// the Backend impl translates to whatever its target inference server
 /// actually speaks.
+///
+/// `auth` carries the responder's per-peer authorization context. Pass
+/// `None` for trusted local invocations (tests, in-process calls); pass
+/// `Some` for every cross-peer relay so the trust policy and rate
+/// limiter both apply.
 pub async fn handle_relay_request_data(
     send: quinn::SendStream,
     data: &[u8],
     backend: &Arc<dyn Backend>,
+    auth: Option<&PeerAuth>,
 ) -> Result<(), RelayError> {
     let start = Instant::now();
     let newline_pos = data
@@ -164,7 +192,7 @@ pub async fn handle_relay_request_data(
         backend = backend.kind(),
     );
 
-    let result = relay_through_backend(send, &header.method, body, backend)
+    let result = relay_through_backend(send, &header.method, body, backend, auth)
         .instrument(span)
         .await;
 
@@ -177,12 +205,14 @@ async fn relay_through_backend(
     method: &str,
     body: &[u8],
     backend: &Arc<dyn Backend>,
+    auth: Option<&PeerAuth>,
 ) -> Result<(), RelayError> {
     tracing::debug!(method = %method, backend = backend.kind(), "relaying request to backend");
 
     match method {
         "chat" => {
             let req: OllamaChatRequest = serde_json::from_slice(body)?;
+            authorize(&mut send, auth, &req.model)?;
             let mut stream = backend.chat(&req).await.map_err(map_backend_err)?;
             while let Some(chunk) = stream.next().await {
                 let bytes = chunk.map_err(RelayError::from)?;
@@ -191,6 +221,7 @@ async fn relay_through_backend(
         }
         "generate" => {
             let req: OllamaGenerateRequest = serde_json::from_slice(body)?;
+            authorize(&mut send, auth, &req.model)?;
             let mut stream = backend.generate(&req).await.map_err(map_backend_err)?;
             while let Some(chunk) = stream.next().await {
                 let bytes = chunk.map_err(RelayError::from)?;
@@ -199,6 +230,7 @@ async fn relay_through_backend(
         }
         "embed" => {
             let req: OllamaEmbedRequest = serde_json::from_slice(body)?;
+            authorize(&mut send, auth, &req.model)?;
             let resp = backend.embed(&req).await.map_err(map_backend_err)?;
             // Embeddings are non-streaming; emit the JSON as a single
             // payload. The originating peer reads it via
@@ -211,6 +243,45 @@ async fn relay_through_backend(
     }
     send.finish()?;
 
+    Ok(())
+}
+
+/// Apply the trust policy + rate limiter to `(peer, model)`. On deny,
+/// resets the stream with a code the originator decodes into a clean
+/// 403 (`RESET_DENIED`) or 429 (`RESET_RATE_LIMITED`) instead of a
+/// generic relay error.
+fn authorize(
+    send: &mut quinn::SendStream,
+    auth: Option<&PeerAuth>,
+    model: &str,
+) -> Result<(), RelayError> {
+    let Some(auth) = auth else {
+        return Ok(());
+    };
+    match auth.policy.evaluate(&auth.peer, model) {
+        TrustDecision::Allow => {}
+        TrustDecision::Deny(reason) => {
+            let _ = send.reset(VarInt::from_u32(RESET_DENIED));
+            tracing::warn!(
+                peer = %meshgpu_core::trust::hex_encode_32(&auth.peer),
+                model = %model,
+                reason = %reason,
+                "denied relay request",
+            );
+            return Err(RelayError::Denied(reason));
+        }
+    }
+    if let Some(cap) = auth.policy.rate_limit_for(&auth.peer)
+        && !auth.rate_limiter.try_acquire(&auth.peer, cap)
+    {
+        let _ = send.reset(VarInt::from_u32(RESET_RATE_LIMITED));
+        tracing::warn!(
+            peer = %meshgpu_core::trust::hex_encode_32(&auth.peer),
+            cap = cap,
+            "rate limited relay request",
+        );
+        return Err(RelayError::Denied("rate limit exceeded".into()));
+    }
     Ok(())
 }
 
