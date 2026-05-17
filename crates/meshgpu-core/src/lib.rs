@@ -1,3 +1,6 @@
+pub mod backend;
+pub mod backend_ollama;
+pub mod backend_openai;
 pub mod capability;
 pub mod config;
 pub mod ollama_client;
