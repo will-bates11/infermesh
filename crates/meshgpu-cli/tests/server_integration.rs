@@ -226,10 +226,20 @@ async fn make_mesh_node(
     name: &'static str,
     ollama_url: String,
 ) -> (Arc<meshgpu_net::mesh::Mesh>, SocketAddr) {
-    let identity = meshgpu_crypto::identity::NodeIdentity::generate();
-    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let backend: Arc<dyn meshgpu_core::backend::Backend> =
         Arc::new(OllamaBackend::new(&ollama_url));
+    make_mesh_node_with_backend(name, backend).await
+}
+
+/// Same as `make_mesh_node` but lets the caller inject any Backend impl
+/// (OpenAiBackend, a mock backend, etc.) so tests can prove the relay
+/// works regardless of which inference server the responding peer runs.
+async fn make_mesh_node_with_backend(
+    name: &'static str,
+    backend: Arc<dyn meshgpu_core::backend::Backend>,
+) -> (Arc<meshgpu_net::mesh::Mesh>, SocketAddr) {
+    let identity = meshgpu_crypto::identity::NodeIdentity::generate();
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let mesh = meshgpu_net::mesh::Mesh::new(
         identity,
         bind,
@@ -653,5 +663,155 @@ async fn test_chat_fails_over_to_second_peer_when_first_is_broken() {
     assert_eq!(
         successes, 3,
         "every request should succeed via the healthy peer regardless of routing order",
+    );
+}
+
+/// Spin up a mock OpenAI-compatible server that answers /v1/chat/completions
+/// (non-streaming) with a fixed `content` string and /v1/models with the
+/// allowed list. The same shape vLLM, llama.cpp, MLX and friends speak.
+async fn mock_openai(models: Vec<&'static str>, reply: &'static str) -> SocketAddr {
+    use axum::response::IntoResponse;
+    let allowed: Arc<Vec<&'static str>> = Arc::new(models);
+    let allowed_for_chat = Arc::clone(&allowed);
+
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(move || {
+                let allowed = Arc::clone(&allowed);
+                async move {
+                    let data: Vec<_> = allowed
+                        .iter()
+                        .map(|n| serde_json::json!({"id": n, "object": "model"}))
+                        .collect();
+                    axum::Json(serde_json::json!({"object": "list", "data": data}))
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |body: axum::Json<serde_json::Value>| {
+                let allowed = Arc::clone(&allowed_for_chat);
+                async move {
+                    let model = body
+                        .get("model")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or_default();
+                    if !allowed.contains(&model) {
+                        return (
+                            axum::http::StatusCode::NOT_FOUND,
+                            axum::Json(serde_json::json!({
+                                "error": {"message": format!("model '{model}' not found")}
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let resp = serde_json::json!({
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion",
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": reply},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+                    });
+                    axum::Json(resp).into_response()
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// Cross-backend relay: peer A runs an OllamaBackend (and asks for a model
+/// only B has) while peer B runs an OpenAiBackend pointed at a mock
+/// OpenAI-compatible server. A's HTTP proxy must relay the Ollama-shaped
+/// chat request over QUIC to B, B's relay handler must translate it to
+/// OpenAI's /v1/chat/completions, and the response must round-trip back
+/// to the original HTTP caller as a valid OpenAI chat completion.
+#[tokio::test]
+async fn test_relay_works_across_heterogeneous_backends() {
+    init_crypto();
+
+    // Mock servers: A speaks Ollama, B speaks OpenAI. A's local server
+    // does not know the requested model so the proxy will fall back to
+    // the mesh peer that does (B).
+    let ollama_a = mock_ollama(vec!["only-on-a"], "from-a").await;
+    let openai_b = mock_openai(vec!["only-on-b"], "from-openai-b").await;
+
+    // Mesh nodes. B explicitly uses OpenAiBackend so its relay handler
+    // dispatches Ollama-shaped requests through the OpenAI translation
+    // path rather than re-issuing them against /api/chat.
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+    let openai_backend: Arc<dyn meshgpu_core::backend::Backend> = Arc::new(
+        meshgpu_core::backend_openai::OpenAiBackend::new(&format!("http://{openai_b}")),
+    );
+    let (mesh_b, addr_b) = make_mesh_node_with_backend("node-b", openai_backend).await;
+
+    mesh_a
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "only-on-a".to_string(),
+            parameter_size: None,
+            quantization: None,
+        }])
+        .await;
+    mesh_b
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            parameter_size: None,
+            quantization: None,
+        }])
+        .await;
+
+    let invite =
+        meshgpu_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        api_key: None,
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "only-on-b",
+            "messages": [{"role": "user", "content": "ping"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "cross-backend relay request should succeed",
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let content = body["choices"][0]["message"]["content"].as_str().unwrap();
+    assert_eq!(
+        content, "from-openai-b",
+        "response must come from peer B's OpenAI-compatible backend",
     );
 }
