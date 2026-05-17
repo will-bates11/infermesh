@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 // ── Chat ──
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OllamaChatRequest {
     pub model: String,
     pub messages: Vec<OllamaChatMessage>,
@@ -43,7 +43,7 @@ pub struct OllamaChatResponse {
 
 // ── Generate ──
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OllamaGenerateRequest {
     pub model: String,
     pub prompt: String,
@@ -69,24 +69,24 @@ pub struct OllamaGenerateResponse {
 
 // ── Embeddings ──
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OllamaEmbedRequest {
     pub model: String,
     /// Either a single string or a list of strings to embed.
     pub input: serde_json::Value,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct OllamaEmbedResponse {
     pub model: String,
     pub embeddings: Vec<Vec<f64>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_eval_count: Option<u32>,
 }
 
 // ── Options ──
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OllamaOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,

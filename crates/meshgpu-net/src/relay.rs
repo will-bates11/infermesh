@@ -1,8 +1,12 @@
 use crate::prom::record_relay;
+use meshgpu_core::backend::{Backend, BackendError};
+use meshgpu_core::ollama_types::{OllamaChatRequest, OllamaEmbedRequest, OllamaGenerateRequest};
 use quinn::Connection;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
+use tokio_stream::StreamExt;
 use tracing::Instrument;
 
 /// The Ollama API call this relay request targets. Centralizing the wire
@@ -130,13 +134,15 @@ pub const MAX_RELAY_BYTES: usize = 32 * 1024 * 1024;
 /// safety upper bound.
 pub const MAX_RELAY_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 
-/// Handle a relay request from pre-read data using a shared HTTP client.
-/// Used when stream type detection has already consumed the data.
+/// Handle a relay request from pre-read data using the responder's local
+/// backend. The wire format on the relay is Ollama-flavored regardless
+/// of which backend the responder runs (this keeps the protocol stable);
+/// the Backend impl translates to whatever its target inference server
+/// actually speaks.
 pub async fn handle_relay_request_data(
     send: quinn::SendStream,
     data: &[u8],
-    ollama_url: &str,
-    client: &reqwest::Client,
+    backend: &Arc<dyn Backend>,
 ) -> Result<(), RelayError> {
     let start = Instant::now();
     let newline_pos = data
@@ -149,73 +155,73 @@ pub async fn handle_relay_request_data(
 
     // Enter a span keyed on the originator's request id (if it supplied one)
     // so the responder's relay logs join the same trace as the originator.
-    // Peers that predate cross-node tracing omit request_id; we fall back to
-    // "local" so the field is always present in structured logs.
     let request_id = header.request_id.as_deref().unwrap_or("local").to_string();
     let span = tracing::info_span!(
         "mesh_relay",
         request_id = %request_id,
         method = %header.method,
         stream = header.stream,
+        backend = backend.kind(),
     );
 
-    let result = relay_to_ollama(
-        send,
-        &header.method,
-        header.stream,
-        body,
-        ollama_url,
-        client,
-    )
-    .instrument(span)
-    .await;
+    let result = relay_through_backend(send, &header.method, body, backend)
+        .instrument(span)
+        .await;
 
     record_relay(&method_label, result.is_ok(), start.elapsed().as_secs_f64());
     result
 }
 
-async fn relay_to_ollama(
+async fn relay_through_backend(
     mut send: quinn::SendStream,
     method: &str,
-    stream: bool,
     body: &[u8],
-    ollama_url: &str,
-    client: &reqwest::Client,
+    backend: &Arc<dyn Backend>,
 ) -> Result<(), RelayError> {
-    let endpoint = match method {
-        "chat" => format!("{}/api/chat", ollama_url),
-        "generate" => format!("{}/api/generate", ollama_url),
-        "embed" => format!("{}/api/embed", ollama_url),
+    tracing::debug!(method = %method, backend = backend.kind(), "relaying request to backend");
+
+    match method {
+        "chat" => {
+            let req: OllamaChatRequest = serde_json::from_slice(body)?;
+            let mut stream = backend.chat(&req).await.map_err(map_backend_err)?;
+            while let Some(chunk) = stream.next().await {
+                let bytes = chunk.map_err(RelayError::from)?;
+                send.write_all(&bytes).await?;
+            }
+        }
+        "generate" => {
+            let req: OllamaGenerateRequest = serde_json::from_slice(body)?;
+            let mut stream = backend.generate(&req).await.map_err(map_backend_err)?;
+            while let Some(chunk) = stream.next().await {
+                let bytes = chunk.map_err(RelayError::from)?;
+                send.write_all(&bytes).await?;
+            }
+        }
+        "embed" => {
+            let req: OllamaEmbedRequest = serde_json::from_slice(body)?;
+            let resp = backend.embed(&req).await.map_err(map_backend_err)?;
+            // Embeddings are non-streaming; emit the JSON as a single
+            // payload. The originating peer reads it via
+            // read_to_end(MAX_RELAY_RESPONSE_BYTES), so no NDJSON
+            // framing is needed here.
+            let bytes = serde_json::to_vec(&resp)?;
+            send.write_all(&bytes).await?;
+        }
         other => return Err(RelayError::Upstream(format!("Unknown method: {other}"))),
-    };
-
-    tracing::debug!(method = %method, stream = stream, "relaying request to ollama");
-
-    let resp = client
-        .post(&endpoint)
-        .header("Content-Type", "application/json")
-        .body(body.to_vec())
-        .send()
-        .await
-        .map_err(|e| RelayError::Upstream(e.to_string()))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(RelayError::Upstream(format!("{status}: {text}")));
-    }
-
-    use tokio_stream::StreamExt;
-    let byte_stream = resp.bytes_stream();
-    tokio::pin!(byte_stream);
-
-    while let Some(chunk) = byte_stream.next().await {
-        let bytes = chunk.map_err(|e| RelayError::Upstream(e.to_string()))?;
-        send.write_all(&bytes).await?;
     }
     send.finish()?;
 
     Ok(())
+}
+
+/// Map a `BackendError` to the upstream-flavored `RelayError` variant
+/// that the existing wire protocol uses. Preserves the error message
+/// so the originator's log entry carries the backend's reason text.
+fn map_backend_err(e: BackendError) -> RelayError {
+    match e {
+        BackendError::Api { status, body } => RelayError::Upstream(format!("{status}: {body}")),
+        other => RelayError::Upstream(other.to_string()),
+    }
 }
 
 #[cfg(test)]
