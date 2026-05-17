@@ -11,11 +11,14 @@ fn init_crypto() {
 async fn make_mesh(name: &str) -> Mesh {
     let identity = NodeIdentity::generate();
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let backend: std::sync::Arc<dyn meshgpu_core::backend::Backend> = std::sync::Arc::new(
+        meshgpu_core::backend_ollama::OllamaBackend::new("http://localhost:11434"),
+    );
     Mesh::new(
         identity,
         bind,
         name.to_string(),
-        "http://localhost:11434".to_string(),
+        backend,
         None,
         true,
         meshgpu_net::metrics::ScoreWeights::default(),

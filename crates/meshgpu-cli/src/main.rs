@@ -605,7 +605,7 @@ async fn run() -> Result<()> {
                 identity,
                 mesh_bind,
                 node_name.clone(),
-                ollama_url.clone(),
+                Arc::clone(&backend),
                 Some(data_dir.clone()),
                 accept_any,
                 score_weights,
@@ -755,11 +755,16 @@ async fn run() -> Result<()> {
                     "0.0.0.0:0".parse().expect("0.0.0.0:0 is a valid address");
                 let node_name = resolve_node_name(&data_dir, Some(&identity));
 
+                // The accept subcommand is a one-shot connection test;
+                // we won't serve relay requests, so a default Ollama
+                // backend is harmless even if Ollama isn't running.
+                let test_backend: Arc<dyn Backend> =
+                    Arc::new(OllamaBackend::new("http://localhost:11434"));
                 let mesh = Mesh::new(
                     identity,
                     mesh_bind,
                     node_name,
-                    "http://localhost:11434".to_string(),
+                    test_backend,
                     None,
                     // accept-only-self test client; no inbound peers expected.
                     false,

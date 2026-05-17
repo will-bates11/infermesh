@@ -50,11 +50,13 @@ pub struct Mesh {
     /// Writers clone the inner HashMap, mutate it, then replace the Arc.
     peers: Arc<RwLock<PeerTable>>,
     our_capabilities: Arc<RwLock<CapabilityMessage>>,
-    ollama_url: String,
+    /// Inference backend used to serve relay requests forwarded to us
+    /// from other peers. Boxed as a trait object so the relay side
+    /// behaves the same regardless of whether the local backend is
+    /// Ollama, vLLM, llama.cpp, MLX, or anything else OpenAI-compatible.
+    backend: Arc<dyn meshgpu_core::backend::Backend>,
     data_dir: Option<PathBuf>,
     trusted_keys: transport::TrustedKeys,
-    /// Shared HTTP client for relaying requests to the local Ollama instance.
-    http_client: reqwest::Client,
     /// Serializes mutations of the saved peers file so concurrent writers do
     /// not clobber each other's updates.
     peers_file_lock: Arc<Mutex<()>>,
@@ -236,11 +238,15 @@ impl Mesh {
     /// nodes; set to false for hardened deployments.
     /// `score_weights` controls the routing scorer; pass
     /// `ScoreWeights::default()` to keep the historical formula.
+    /// `backend` is the local inference backend this node uses to serve
+    /// any relay request another peer forwards to it. Construct via
+    /// `meshgpu_core::backend_ollama::OllamaBackend` or
+    /// `meshgpu_core::backend_openai::OpenAiBackend`.
     pub async fn new(
         identity: NodeIdentity,
         bind_addr: SocketAddr,
         node_name: String,
-        ollama_url: String,
+        backend: Arc<dyn meshgpu_core::backend::Backend>,
         data_dir: Option<PathBuf>,
         accept_any: bool,
         score_weights: ScoreWeights,
@@ -269,8 +275,6 @@ impl Mesh {
             listen_port,
         };
 
-        let http_client = reqwest::Client::new();
-
         let peers: Arc<RwLock<PeerTable>> = Arc::new(RwLock::new(Arc::new(HashMap::new())));
         let peers_file_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
         let saver = Arc::new(PeersFileSaver {
@@ -286,10 +290,9 @@ impl Mesh {
             endpoint,
             peers,
             our_capabilities: Arc::new(RwLock::new(capabilities)),
-            ollama_url,
+            backend,
             data_dir,
             trusted_keys,
-            http_client,
             peers_file_lock,
             score_weights,
             saver,
@@ -589,8 +592,7 @@ impl Mesh {
                     Ok((send, mut recv)) => {
                         let mesh_clone = Arc::clone(&mesh);
                         let conn_clone = conn.clone();
-                        let ollama_url = mesh.ollama_url.clone();
-                        let http_client = mesh.http_client.clone();
+                        let backend = Arc::clone(&mesh.backend);
 
                         tokio::spawn(async move {
                             // Read all stream data upfront to detect the stream type.
@@ -671,13 +673,8 @@ impl Mesh {
 
                             let is_relay = matches!(kind, StreamKind::Relay);
                             if is_relay {
-                                if let Err(e) = relay::handle_relay_request_data(
-                                    send,
-                                    &data,
-                                    &ollama_url,
-                                    &http_client,
-                                )
-                                .await
+                                if let Err(e) =
+                                    relay::handle_relay_request_data(send, &data, &backend).await
                                 {
                                     tracing::error!(error = %e, "error handling relay request");
                                 }
