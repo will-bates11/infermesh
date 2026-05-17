@@ -39,6 +39,7 @@ subtle = { workspace = true }
 bytes = { workspace = true }
 anyhow = { workspace = true }
 sha2 = { workspace = true }
+toml = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

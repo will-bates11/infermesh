@@ -150,6 +150,12 @@ enum Commands {
         #[arg(long)]
         check: bool,
     },
+    /// Manage per-peer authorization for inbound relay requests
+    /// (trust.toml in the data directory).
+    Trust {
+        #[command(subcommand)]
+        action: TrustAction,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -178,6 +184,48 @@ enum InviteAction {
     Accept {
         /// The invite code
         code: String,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum TrustAction {
+    /// Print the current trust policy (parsed from trust.toml).
+    Show,
+    /// List per-peer grants in a compact table.
+    List,
+    /// Grant a peer access to one or more model patterns. Creates
+    /// trust.toml if absent.
+    Add {
+        /// Peer public key (64 hex chars). Find it in `peers list --json`.
+        peer: String,
+        /// Model glob(s): "*" (any), "llama*", "*-instruct", or exact.
+        /// May be passed multiple times.
+        #[arg(long = "model", num_args = 1.., required = true)]
+        models: Vec<String>,
+        /// Per-peer requests/minute cap. Omit for unlimited.
+        #[arg(long)]
+        rate: Option<u32>,
+        /// Hours from now until the grant expires. Omit for no expiry.
+        #[arg(long)]
+        expires_hours: Option<u64>,
+        /// Free-form note attached to the grant.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Revoke a peer's grants by rewriting their entry to deny-all.
+    Revoke {
+        /// Peer public key (64 hex chars).
+        peer: String,
+    },
+    /// Switch the default-allow flag. With --deny, peers without an
+    /// explicit grant are refused.
+    Default {
+        /// Allow peers without an explicit grant.
+        #[arg(long, conflicts_with = "deny")]
+        allow: bool,
+        /// Deny peers without an explicit grant.
+        #[arg(long, conflicts_with = "allow")]
+        deny: bool,
     },
 }
 
@@ -601,6 +649,15 @@ async fn run() -> Result<()> {
                 lifetime_failure_weight: config.mesh.routing.lifetime_failure_weight,
                 recent_failure_penalty_ms: config.mesh.routing.recent_failure_penalty_ms,
             };
+            let trust_policy =
+                Arc::new(meshgpu_core::trust::TrustPolicy::load_or_default(&data_dir));
+            if !trust_policy.default_allow || !trust_policy.grants.is_empty() {
+                eprintln!(
+                    "Trust policy loaded: default_allow={}, {} grant(s)",
+                    trust_policy.default_allow,
+                    trust_policy.grants.len(),
+                );
+            }
             let mut mesh = Mesh::new(
                 identity,
                 mesh_bind,
@@ -609,6 +666,7 @@ async fn run() -> Result<()> {
                 Some(data_dir.clone()),
                 accept_any,
                 score_weights,
+                Some(trust_policy),
             )
             .await
             .context("failed to start mesh")?;
@@ -769,6 +827,7 @@ async fn run() -> Result<()> {
                     // accept-only-self test client; no inbound peers expected.
                     false,
                     meshgpu_net::metrics::ScoreWeights::default(),
+                    None,
                 )
                 .await
                 .context("failed to create mesh endpoint")?;
@@ -969,6 +1028,110 @@ async fn run() -> Result<()> {
                     println!("Removed peer with fingerprint '{fingerprint}'.");
                 }
             }
+        }
+        Commands::Trust { action } => {
+            run_trust(&data_dir, action)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
+    use meshgpu_core::trust::{TrustGrant, TrustPolicy, hex_decode_32, hex_encode_32};
+    let path = TrustPolicy::default_path(data_dir);
+    let mut policy = TrustPolicy::load_or_default(data_dir);
+
+    match action {
+        TrustAction::Show => {
+            let s = toml::to_string_pretty(&policy).context("failed to serialize trust policy")?;
+            print!("{s}");
+        }
+        TrustAction::List => {
+            println!("default_allow = {}", policy.default_allow);
+            if policy.grants.is_empty() {
+                println!("(no grants)");
+            } else {
+                println!("{} grant(s):", policy.grants.len());
+                for g in &policy.grants {
+                    let short = &g.peer[..g.peer.len().min(16)];
+                    let rate = g
+                        .rate_per_minute
+                        .map(|n| format!("{n}/min"))
+                        .unwrap_or_else(|| "unlimited".into());
+                    let exp = g
+                        .expires_at
+                        .map(|t| format!("expires {t}"))
+                        .unwrap_or_else(|| "no expiry".into());
+                    let note = g.note.as_deref().unwrap_or("");
+                    println!(
+                        "  {short}...  models={:?}  rate={rate}  {exp}  {note}",
+                        g.models
+                    );
+                }
+            }
+        }
+        TrustAction::Add {
+            peer,
+            models,
+            rate,
+            expires_hours,
+            note,
+        } => {
+            if hex_decode_32(&peer).is_none() {
+                bail!("invalid peer key: expected 64 lowercase hex chars");
+            }
+            let expires_at = expires_hours.map(|h| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                now + h * 3600
+            });
+            policy
+                .grants
+                .retain(|g| !g.peer.eq_ignore_ascii_case(&peer));
+            policy.grants.push(TrustGrant {
+                peer: peer.to_ascii_lowercase(),
+                models,
+                rate_per_minute: rate,
+                expires_at,
+                note,
+            });
+            policy.save(&path).context("failed to write trust.toml")?;
+            println!("Wrote grant to {}.", path.display());
+        }
+        TrustAction::Revoke { peer } => {
+            let key = hex_decode_32(&peer)
+                .ok_or_else(|| anyhow!("invalid peer key: expected 64 lowercase hex chars"))?;
+            let canon = hex_encode_32(&key);
+            policy
+                .grants
+                .retain(|g| !g.peer.eq_ignore_ascii_case(&canon));
+            // Push an explicit empty-models grant so future relay
+            // attempts get "peer explicitly revoked" instead of falling
+            // through to default_allow.
+            policy.grants.push(TrustGrant {
+                peer: canon,
+                models: Vec::new(),
+                rate_per_minute: None,
+                expires_at: None,
+                note: Some("revoked".into()),
+            });
+            policy.save(&path).context("failed to write trust.toml")?;
+            println!("Revoked peer in {}.", path.display());
+        }
+        TrustAction::Default { allow, deny } => {
+            if !allow && !deny {
+                bail!("specify --allow or --deny");
+            }
+            policy.default_allow = allow;
+            policy.save(&path).context("failed to write trust.toml")?;
+            println!(
+                "default_allow set to {} in {}.",
+                policy.default_allow,
+                path.display()
+            );
         }
     }
 

@@ -68,6 +68,15 @@ pub struct Mesh {
     /// answers from this registry. When None, directory streams are
     /// refused with a log line.
     directory_registry: Option<Arc<crate::directory::DirectoryRegistry>>,
+    /// Authorization policy applied to incoming relay requests. Defaults
+    /// to allow-all so upgrading nodes do not silently lock out their
+    /// existing LAN peers; operators harden by editing `trust.toml` or
+    /// running `meshgpu trust add ... --default-deny`.
+    trust_policy: Arc<meshgpu_core::trust::TrustPolicy>,
+    /// Per-peer rate-limiter shared across all inbound relay streams.
+    /// Lives on the Mesh so concurrent requests from one peer compete
+    /// for the same token bucket.
+    rate_limiter: Arc<meshgpu_core::trust::RateLimiter>,
 }
 
 /// Maximum delay between a save request and the actual peers.json write.
@@ -242,6 +251,7 @@ impl Mesh {
     /// any relay request another peer forwards to it. Construct via
     /// `meshgpu_core::backend_ollama::OllamaBackend` or
     /// `meshgpu_core::backend_openai::OpenAiBackend`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         identity: NodeIdentity,
         bind_addr: SocketAddr,
@@ -250,6 +260,7 @@ impl Mesh {
         data_dir: Option<PathBuf>,
         accept_any: bool,
         score_weights: ScoreWeights,
+        trust_policy: Option<Arc<meshgpu_core::trust::TrustPolicy>>,
     ) -> Result<Self, transport::TransportError> {
         let trusted_keys: transport::TrustedKeys = Arc::new(PlRwLock::new(HashSet::new()));
         let accept_any_flag = Arc::new(AtomicBool::new(accept_any));
@@ -297,6 +308,9 @@ impl Mesh {
             score_weights,
             saver,
             directory_registry: None,
+            trust_policy: trust_policy
+                .unwrap_or_else(|| Arc::new(meshgpu_core::trust::TrustPolicy::allow_all())),
+            rate_limiter: Arc::new(meshgpu_core::trust::RateLimiter::new()),
         })
     }
 
@@ -593,6 +607,8 @@ impl Mesh {
                         let mesh_clone = Arc::clone(&mesh);
                         let conn_clone = conn.clone();
                         let backend = Arc::clone(&mesh.backend);
+                        let trust_policy = Arc::clone(&mesh.trust_policy);
+                        let rate_limiter = Arc::clone(&mesh.rate_limiter);
 
                         tokio::spawn(async move {
                             // Read all stream data upfront to detect the stream type.
@@ -673,8 +689,37 @@ impl Mesh {
 
                             let is_relay = matches!(kind, StreamKind::Relay);
                             if is_relay {
-                                if let Err(e) =
-                                    relay::handle_relay_request_data(send, &data, &backend).await
+                                // Build the per-stream auth context from the
+                                // peer's mTLS-verified pubkey. Drop the stream
+                                // if we cannot extract it (would otherwise
+                                // bypass the trust policy entirely).
+                                let peer_key = conn_clone.peer_identity().and_then(
+                                    |certs: Box<dyn std::any::Any>| {
+                                        let certs = certs
+                                            .downcast::<Vec<CertificateDer<'static>>>()
+                                            .ok()?;
+                                        certs.first().and_then(NodeCert::extract_public_key)
+                                    },
+                                );
+                                let Some(peer_key) = peer_key else {
+                                    tracing::warn!(
+                                        remote_addr = %remote_addr,
+                                        "dropping inbound relay stream: could not extract peer public key",
+                                    );
+                                    return;
+                                };
+                                let auth = relay::PeerAuth {
+                                    peer: peer_key,
+                                    policy: Arc::clone(&trust_policy),
+                                    rate_limiter: Arc::clone(&rate_limiter),
+                                };
+                                if let Err(e) = relay::handle_relay_request_data(
+                                    send,
+                                    &data,
+                                    &backend,
+                                    Some(&auth),
+                                )
+                                .await
                                 {
                                     tracing::error!(error = %e, "error handling relay request");
                                 }
