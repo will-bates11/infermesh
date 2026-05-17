@@ -16,7 +16,8 @@ use std::sync::Arc;
 use tokio_stream::StreamExt;
 
 use crate::handlers::common::{
-    OaiErrorResponse, chat_completion_id, extract_request_id, now_unix, oai_error, pop_ndjson_line,
+    OaiErrorResponse, chat_completion_id, extract_request_id, map_relay_read_to_end_error,
+    now_unix, oai_error, pop_ndjson_line,
 };
 use crate::proxy::{AppState, OaiJson};
 
@@ -563,8 +564,19 @@ async fn try_mesh_chat_peer(
                     }
                     Ok(None) => break,
                     Err(e) => {
+                        let (msg, ty) = match meshgpu_net::relay::classify_read_error(&e) {
+                            Some(meshgpu_net::relay::RelayDenialKind::Denied) => (
+                                "Peer denied this request (trust policy)".to_string(),
+                                "permission_denied",
+                            ),
+                            Some(meshgpu_net::relay::RelayDenialKind::RateLimited) => (
+                                "Peer rate-limited this request".to_string(),
+                                "rate_limit_exceeded",
+                            ),
+                            None => (format!("Stream error: {e}"), "stream_error"),
+                        };
                         let err_payload = serde_json::json!({
-                            "error": {"message": format!("Stream error: {e}"), "type": "stream_error"}
+                            "error": {"message": msg, "type": ty}
                         });
                         match serde_json::to_string(&err_payload) {
                             Ok(json) => yield Ok::<_, std::convert::Infallible>(
@@ -584,14 +596,7 @@ async fn try_mesh_chat_peer(
         let data = recv
             .read_to_end(MAX_RELAY_RESPONSE_BYTES)
             .await
-            .map_err(|e| {
-                oai_error(
-                    StatusCode::BAD_GATEWAY,
-                    format!("Error reading peer response: {e}"),
-                    "mesh_error",
-                    None,
-                )
-            })?;
+            .map_err(|e| map_relay_read_to_end_error(&e))?;
 
         let ollama_resp: OllamaChatResponse = serde_json::from_slice(&data).map_err(|e| {
             oai_error(

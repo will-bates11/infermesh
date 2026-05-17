@@ -11,7 +11,9 @@ use meshgpu_net::mesh::Mesh;
 use meshgpu_net::relay::{MAX_RELAY_RESPONSE_BYTES, RelayHeader, RelayMethod};
 use std::sync::Arc;
 
-use crate::handlers::common::{OaiErrorResponse, extract_request_id, oai_error};
+use crate::handlers::common::{
+    OaiErrorResponse, extract_request_id, map_relay_read_to_end_error, oai_error,
+};
 use crate::proxy::{AppState, OaiJson};
 
 pub async fn embeddings(
@@ -135,12 +137,7 @@ async fn mesh_embeddings(
             Ok(d) => d,
             Err(e) => {
                 peer.metrics.record_failure(guard);
-                last_error = Some(oai_error(
-                    StatusCode::BAD_GATEWAY,
-                    format!("Error reading peer response: {e}"),
-                    "mesh_error",
-                    None,
-                ));
+                last_error = Some(map_relay_read_to_end_error(&e));
                 continue;
             }
         };
