@@ -34,7 +34,7 @@ pub struct MeshModelEntry {
 }
 
 pub async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
-    let local_models = match state.ollama.list_models().await {
+    let local_models = match state.backend.list_models().await {
         Ok(tags) => tags.models.iter().map(|m| m.name.clone()).collect(),
         Err(_) => Vec::new(),
     };

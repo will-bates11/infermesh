@@ -5,6 +5,12 @@ use std::path::Path;
 pub struct Config {
     pub proxy: ProxyConfig,
     pub ollama: OllamaConfig,
+    /// Inference-backend selection. Optional; when absent, the daemon
+    /// uses the kind/url implied by the `[ollama]` block to preserve
+    /// pre-Phase-B behavior. New deployments should configure
+    /// `[backend]` explicitly.
+    #[serde(default)]
+    pub backend: BackendConfig,
     #[serde(default)]
     pub timeouts: TimeoutsConfig,
     #[serde(default)]
@@ -24,6 +30,66 @@ pub struct ProxyConfig {
 #[derive(Debug, Deserialize)]
 pub struct OllamaConfig {
     pub url: String,
+}
+
+/// Inference-backend configuration.
+///
+/// Decoupled from [`OllamaConfig`] so a daemon can point at any
+/// OpenAI-compatible server (vLLM, llama.cpp's `llama-server`,
+/// mlx-lm.server, LiteLLM, LM Studio, etc.) without renaming
+/// `[ollama]` for everyone with an existing config file.
+///
+/// When `[backend]` is omitted, MeshGPU behaves as before: it talks
+/// Ollama protocol at the URL from `[ollama]`. When `[backend]` is
+/// present, its values take precedence.
+#[derive(Debug, Deserialize, Clone)]
+pub struct BackendConfig {
+    /// Backend kind. One of:
+    ///   * `"ollama"` — talk Ollama's native /api/* endpoints
+    ///   * `"openai"` — talk any OpenAI-compatible server (default for `[backend]`)
+    ///   * `"auto"`   — probe known ports and pick the first that responds
+    #[serde(default = "default_backend_kind")]
+    pub kind: String,
+    /// Backend base URL. Optional; when None, falls back to `[ollama] url`
+    /// for ollama backends, or auto-detect defaults for openai backends.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Bearer token for OpenAI-compatible servers that require auth
+    /// (hosted endpoints, etc). Local servers usually leave this empty.
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+fn default_backend_kind() -> String {
+    // When the [backend] section is present without an explicit kind,
+    // default to ollama so omitting kind in a fresh config still works.
+    "ollama".to_string()
+}
+
+impl Default for BackendConfig {
+    fn default() -> Self {
+        Self {
+            kind: default_backend_kind(),
+            url: None,
+            api_key: None,
+        }
+    }
+}
+
+impl BackendConfig {
+    /// Resolve the effective URL for the backend, honoring `[ollama] url`
+    /// as a fallback for the ollama kind and a sensible default for
+    /// openai when nothing is configured.
+    pub fn resolved_url(&self, ollama: &OllamaConfig) -> String {
+        if let Some(u) = &self.url {
+            return u.trim_end_matches('/').to_string();
+        }
+        match self.kind.as_str() {
+            "openai" => "http://localhost:8000".to_string(),
+            // ollama or any unknown kind we don't recognize yet
+            _ => ollama.url.trim_end_matches('/').to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,6 +231,7 @@ impl Default for Config {
             ollama: OllamaConfig {
                 url: "http://localhost:11434".to_string(),
             },
+            backend: BackendConfig::default(),
             timeouts: TimeoutsConfig::default(),
             auth: AuthConfig::default(),
             cors: CorsConfig::default(),
@@ -305,5 +372,52 @@ mod tests {
         assert_eq!(cfg.mesh.routing.active_request_penalty_ms, 50);
         assert_eq!(cfg.mesh.routing.lifetime_failure_weight, 2000);
         assert_eq!(cfg.mesh.routing.recent_failure_penalty_ms, 100);
+    }
+
+    #[test]
+    fn default_backend_is_ollama_with_ollama_url() {
+        let cfg = Config::default();
+        assert_eq!(cfg.backend.kind, "ollama");
+        // resolved_url for the ollama kind falls back to [ollama].url
+        let resolved = cfg.backend.resolved_url(&cfg.ollama);
+        assert_eq!(resolved, "http://localhost:11434");
+    }
+
+    #[test]
+    fn backend_openai_default_url_is_vllm_port() {
+        let bc = BackendConfig {
+            kind: "openai".to_string(),
+            url: None,
+            api_key: None,
+        };
+        let ollama = OllamaConfig {
+            url: "http://localhost:11434".to_string(),
+        };
+        assert_eq!(bc.resolved_url(&ollama), "http://localhost:8000");
+    }
+
+    #[test]
+    fn backend_explicit_url_wins() {
+        let bc = BackendConfig {
+            kind: "openai".to_string(),
+            url: Some("http://10.0.0.5:9999/".to_string()),
+            api_key: None,
+        };
+        let ollama = OllamaConfig {
+            url: "http://localhost:11434".to_string(),
+        };
+        // The trailing slash is stripped to match how URLs are joined.
+        assert_eq!(bc.resolved_url(&ollama), "http://10.0.0.5:9999");
+    }
+
+    #[test]
+    fn from_toml_with_backend_openai() {
+        let dir = TempDir::new().unwrap();
+        let toml = "[proxy]\nhost = \"127.0.0.1\"\nport = 8080\n\n[ollama]\nurl = \"http://localhost:11434\"\n\n[backend]\nkind = \"openai\"\nurl = \"http://localhost:8000\"\napi_key = \"sk-test\"\n";
+        std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
+        let cfg = Config::load_or_default(dir.path());
+        assert_eq!(cfg.backend.kind, "openai");
+        assert_eq!(cfg.backend.url.as_deref(), Some("http://localhost:8000"));
+        assert_eq!(cfg.backend.api_key.as_deref(), Some("sk-test"));
     }
 }

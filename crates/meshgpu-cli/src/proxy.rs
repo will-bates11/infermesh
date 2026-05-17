@@ -5,7 +5,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use meshgpu_core::ollama_client::OllamaClient;
+use meshgpu_core::backend::Backend;
 use meshgpu_core::openai_types::{ErrorBody, ErrorResponse};
 use meshgpu_net::mesh::Mesh;
 use serde::de::DeserializeOwned;
@@ -29,7 +29,10 @@ use crate::prom_metrics;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub ollama: OllamaClient,
+    /// Inference backend the proxy speaks to for local /v1/* requests.
+    /// Boxed as a trait object so callers can swap Ollama for an
+    /// OpenAI-compatible server (vLLM, llama.cpp, MLX, ...) at startup.
+    pub backend: Arc<dyn Backend>,
     pub mesh: Option<Arc<Mesh>>,
     /// Optional Bearer token that clients must supply for /v1/* routes.
     pub api_key: Option<String>,

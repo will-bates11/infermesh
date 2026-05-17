@@ -1,7 +1,7 @@
 use axum::Router;
 use axum::routing::{get, post};
 use meshgpu::proxy::{AppState, RouterConfig, create_router_with_config};
-use meshgpu_core::ollama_client::OllamaClient;
+use meshgpu_core::backend_ollama::OllamaBackend;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -12,7 +12,7 @@ fn init_crypto() {
 
 fn no_mesh_state(ollama_url: &str) -> AppState {
     AppState {
-        ollama: OllamaClient::new(ollama_url),
+        backend: Arc::new(OllamaBackend::new(ollama_url)),
         mesh: None,
         api_key: None,
         node_name: "test-node".to_string(),
@@ -289,7 +289,7 @@ async fn test_chat_falls_back_to_mesh_peer_when_local_lacks_model() {
 
     // Build A's HTTP server with mesh attached.
     let state = AppState {
-        ollama: OllamaClient::new(&format!("http://{ollama_a}")),
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
         mesh: Some(Arc::clone(&mesh_a)),
         api_key: None,
         node_name: "node-a".to_string(),
@@ -353,7 +353,7 @@ async fn test_chat_falls_back_to_mesh_when_local_ollama_down() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     let state = AppState {
-        ollama: OllamaClient::new("http://127.0.0.1:1"),
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
         mesh: Some(Arc::clone(&mesh_a)),
         api_key: None,
         node_name: "node-a".to_string(),
@@ -604,7 +604,7 @@ async fn test_chat_fails_over_to_second_peer_when_first_is_broken() {
 
     // Build origin's HTTP proxy.
     let state = AppState {
-        ollama: OllamaClient::new("http://127.0.0.1:1"),
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
         mesh: Some(Arc::clone(&mesh_origin)),
         api_key: None,
         node_name: "origin".to_string(),
