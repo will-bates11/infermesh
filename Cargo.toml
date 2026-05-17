@@ -52,6 +52,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 async-stream = "0.3"
 tokio-stream = "0.1"
 futures-core = "0.3"
+async-trait = "0.1"
 
 # Errors
 thiserror = "2"
