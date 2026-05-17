@@ -5,9 +5,15 @@ mod self_update;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
+use meshgpu_core::backend::Backend;
+use meshgpu_core::backend_ollama::OllamaBackend;
+use meshgpu_core::backend_openai::OpenAiBackend;
 use meshgpu_core::capability::ModelCapability;
 use meshgpu_core::config::Config;
 use meshgpu_core::ollama_client::OllamaClient;
+// Models subcommand keeps its hand-rolled Ollama path for `meshgpu models`
+// since that subcommand has its own --ollama-url flag and predates the
+// backend trait; it isn't worth special-casing through build_backend.
 use meshgpu_crypto::identity::NodeIdentity;
 use meshgpu_crypto::invite::InviteData;
 use meshgpu_net::mesh::Mesh;
@@ -265,6 +271,92 @@ fn friendly_fallback_name(public_key: &[u8; 32]) -> String {
     format!("{a}-{n}")
 }
 
+/// Construct the configured inference backend.
+///
+/// Resolution rules:
+///   * `kind = "ollama"` (or absent): build an [`OllamaBackend`] at the
+///     supplied URL.
+///   * `kind = "openai"`: build an [`OpenAiBackend`] at the supplied
+///     URL, optionally with bearer auth.
+///   * `kind = "auto"`: probe well-known local ports in order
+///     (Ollama 11434, vLLM 8000, llama.cpp 8081) and use the first one
+///     that answers. Falls back to Ollama if nothing answers, so a
+///     freshly installed Ollama is still served on first launch.
+async fn build_backend(
+    kind: &str,
+    url: &str,
+    api_key: &str,
+    timeout_secs: u64,
+) -> Arc<dyn Backend> {
+    match kind {
+        "openai" => Arc::new(OpenAiBackend::with_timeout_and_key(
+            url,
+            timeout_secs,
+            api_key,
+        )),
+        "auto" => detect_backend(timeout_secs).await,
+        // ollama or unknown -> historical behavior
+        _ => Arc::new(OllamaBackend::with_timeout(url, timeout_secs)),
+    }
+}
+
+/// One probe candidate: base URL, factory that builds the backend at
+/// that URL, and the path to GET to confirm liveness.
+type BackendProbe = (
+    &'static str,
+    fn(&str, u64) -> Arc<dyn Backend>,
+    &'static str,
+);
+
+/// Probe known local backends in priority order. The first one that
+/// answers /api/tags or /v1/models within 500ms wins. Order is chosen
+/// so an existing Ollama install keeps working without operator action,
+/// then vLLM (which sometimes runs locally for testing), then
+/// llama-server. Anything else needs an explicit [backend] kind+url.
+async fn detect_backend(timeout_secs: u64) -> Arc<dyn Backend> {
+    let candidates: [BackendProbe; 3] = [
+        (
+            "http://localhost:11434",
+            |url, t| Arc::new(OllamaBackend::with_timeout(url, t)),
+            "/api/tags",
+        ),
+        (
+            "http://localhost:8000",
+            |url, t| Arc::new(OpenAiBackend::with_timeout(url, t)),
+            "/v1/models",
+        ),
+        (
+            "http://localhost:8081",
+            |url, t| Arc::new(OpenAiBackend::with_timeout(url, t)),
+            "/v1/models",
+        ),
+    ];
+    let probe_client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(500))
+        .build()
+        .expect("probe http client");
+    for (url, build, probe_path) in candidates {
+        let probe_url = format!("{url}{probe_path}");
+        if probe_client
+            .get(&probe_url)
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+        {
+            tracing::info!(backend_url = url, "auto-detected local backend");
+            return build(url, timeout_secs);
+        }
+    }
+    tracing::warn!(
+        "no local backend responded to probe; defaulting to Ollama at http://localhost:11434"
+    );
+    Arc::new(OllamaBackend::with_timeout(
+        "http://localhost:11434",
+        timeout_secs,
+    ))
+}
+
 /// Read the saved node name from node_name.txt, falling back to a
 /// fingerprint-derived friendly name. If `identity` is None (early CLI
 /// paths), falls back to the hostname.
@@ -436,21 +528,40 @@ async fn run() -> Result<()> {
 
             let port = port.unwrap_or(config.proxy.port);
             let host = host.unwrap_or(config.proxy.host);
-            let ollama_url = ollama_url.unwrap_or(config.ollama.url);
+            let ollama_url = ollama_url.unwrap_or_else(|| config.ollama.url.clone());
             let mesh_port = mesh_port.unwrap_or(config.mesh.port);
             let peer_timeout = Duration::from_secs(config.timeouts.peer_connect_secs);
 
             let identity = load_identity(&identity_path)?;
             eprintln!("Node fingerprint: {}", identity.fingerprint());
 
-            let ollama_client =
-                OllamaClient::with_timeout(&ollama_url, config.timeouts.ollama_request_secs);
+            // Resolve the backend kind and URL with the following
+            // precedence (highest first):
+            //   1. --ollama-url overrides the URL but only when the
+            //      backend kind is ollama (it's an Ollama-specific flag).
+            //   2. [backend] kind + url from config.
+            //   3. Fallback to [ollama] url for the ollama kind.
+            let backend_kind = config.backend.kind.clone();
+            let backend_url = if backend_kind == "ollama" {
+                ollama_url.clone()
+            } else {
+                config.backend.resolved_url(&config.ollama)
+            };
+            let backend_key = config.backend.api_key.clone().unwrap_or_default();
+            let backend = build_backend(
+                &backend_kind,
+                &backend_url,
+                &backend_key,
+                config.timeouts.ollama_request_secs,
+            )
+            .await;
+            tracing::info!(kind = backend.kind(), "selected inference backend",);
 
-            // Query Ollama for local models
-            let local_models = match ollama_client.list_models().await {
+            // Query the backend for local models
+            let local_models = match backend.list_models().await {
                 Ok(tags) => {
                     let count = tags.models.len();
-                    tracing::info!(count, url = %ollama_url, "connected to Ollama");
+                    tracing::info!(count, kind = backend.kind(), "connected to backend");
                     tags.models
                         .iter()
                         .map(|m| {
@@ -470,7 +581,7 @@ async fn run() -> Result<()> {
                         .collect::<Vec<_>>()
                 }
                 Err(e) => {
-                    tracing::warn!(url = %ollama_url, error = %e, "cannot reach Ollama");
+                    tracing::warn!(kind = backend.kind(), error = %e, "cannot reach backend");
                     Vec::new()
                 }
             };
@@ -549,7 +660,7 @@ async fn run() -> Result<()> {
 
             // Start HTTP proxy with mesh-aware state
             let state = AppState {
-                ollama: ollama_client,
+                backend: Arc::clone(&backend),
                 mesh: Some(Arc::clone(&mesh)),
                 api_key: config.auth.api_key.clone(),
                 node_name,
@@ -683,26 +794,38 @@ async fn run() -> Result<()> {
 
             let port = port.unwrap_or(config.proxy.port);
             let host = host.unwrap_or(config.proxy.host);
-            let ollama_url = ollama_url.unwrap_or(config.ollama.url);
+            let ollama_url = ollama_url.unwrap_or_else(|| config.ollama.url.clone());
             // Proxy mode has no mesh, but the identity is still consulted for
             // the friendly fallback name if node_name.txt is absent.
             let identity_for_name = NodeIdentity::load(&identity_path).ok();
             let node_name = resolve_node_name(&data_dir, identity_for_name.as_ref());
 
-            let client =
-                OllamaClient::with_timeout(&ollama_url, config.timeouts.ollama_request_secs);
-            match client.list_models().await {
+            let backend_kind = config.backend.kind.clone();
+            let backend_url = if backend_kind == "ollama" {
+                ollama_url.clone()
+            } else {
+                config.backend.resolved_url(&config.ollama)
+            };
+            let backend_key = config.backend.api_key.clone().unwrap_or_default();
+            let backend = build_backend(
+                &backend_kind,
+                &backend_url,
+                &backend_key,
+                config.timeouts.ollama_request_secs,
+            )
+            .await;
+            match backend.list_models().await {
                 Ok(tags) => {
                     let count = tags.models.len();
-                    eprintln!("Connected to Ollama ({count} models)");
+                    eprintln!("Connected to {} backend ({count} models)", backend.kind());
                 }
                 Err(e) => {
-                    tracing::warn!(url = %ollama_url, error = %e, "cannot reach Ollama");
+                    tracing::warn!(kind = backend.kind(), error = %e, "cannot reach backend");
                 }
             }
 
             let state = AppState {
-                ollama: client,
+                backend,
                 mesh: None,
                 api_key: config.auth.api_key.clone(),
                 node_name,

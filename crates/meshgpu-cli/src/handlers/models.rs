@@ -10,9 +10,9 @@ use crate::proxy::AppState;
 pub async fn list_models(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, OaiErrorResponse> {
-    let ollama_result = state.ollama.list_models().await;
+    let backend_result = state.backend.list_models().await;
 
-    let mut response = match &ollama_result {
+    let mut response = match &backend_result {
         Ok(tags) => ollama_models_to_openai(tags),
         Err(_) => ModelsResponse {
             object: "list".to_string(),
@@ -35,12 +35,13 @@ pub async fn list_models(
         }
     }
 
-    // If Ollama is unreachable and no models are available anywhere, tell the
-    // client the service is degraded rather than returning a misleading empty list.
-    if ollama_result.is_err() && response.data.is_empty() {
+    // If the local backend is unreachable and no models are available anywhere,
+    // tell the client the service is degraded rather than returning a
+    // misleading empty list.
+    if backend_result.is_err() && response.data.is_empty() {
         return Err(oai_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Ollama is unreachable and no mesh models are available",
+            "local backend is unreachable and no mesh models are available",
             "service_unavailable",
             None,
         ));

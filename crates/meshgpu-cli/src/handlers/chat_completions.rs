@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use bytes::BytesMut;
-use meshgpu_core::ollama_client::OllamaError;
+use meshgpu_core::backend::BackendError;
 use meshgpu_core::ollama_types::OllamaChatResponse;
 use meshgpu_core::openai_types::*;
 use meshgpu_core::translate::{
@@ -75,18 +75,41 @@ async fn handle_non_streaming(
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let ollama_req = chat_request_to_ollama(&req, false);
 
-    let resp = state.ollama.chat(&ollama_req).await.map_err(|e| {
+    let stream = state.backend.chat(&ollama_req).await.map_err(|e| {
         let status = match &e {
-            OllamaError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
+            BackendError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
             _ => StatusCode::BAD_GATEWAY,
         };
-        oai_error(status, format!("Ollama error: {e}"), "upstream_error", None)
+        oai_error(
+            status,
+            format!("backend error: {e}"),
+            "upstream_error",
+            None,
+        )
     })?;
 
-    let ollama_resp: OllamaChatResponse = resp.json().await.map_err(|e| {
+    let body = collect_backend_stream(stream).await.map_err(|e| {
+        oai_error(
+            StatusCode::BAD_GATEWAY,
+            format!("error reading backend response: {e}"),
+            "upstream_error",
+            None,
+        )
+    })?;
+
+    // Non-streaming chat returns exactly one NDJSON line from the backend.
+    let line = first_ndjson_line(&body).ok_or_else(|| {
+        oai_error(
+            StatusCode::BAD_GATEWAY,
+            "backend returned no response line",
+            "upstream_error",
+            None,
+        )
+    })?;
+    let ollama_resp: OllamaChatResponse = serde_json::from_slice(line).map_err(|e| {
         oai_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to parse Ollama response: {e}"),
+            format!("Failed to parse backend response: {e}"),
             "internal_error",
             None,
         )
@@ -98,18 +121,58 @@ async fn handle_non_streaming(
     Ok(Json(response).into_response())
 }
 
+/// Drain a BackendStream into a single Vec<u8> for non-streaming callers.
+async fn collect_backend_stream(
+    mut stream: meshgpu_core::backend::BackendStream,
+) -> Result<Vec<u8>, std::io::Error> {
+    let mut out = Vec::with_capacity(8192);
+    while let Some(chunk) = stream.next().await {
+        out.extend_from_slice(&chunk?);
+    }
+    Ok(out)
+}
+
+/// Pick the first non-empty NDJSON line from a byte buffer.
+fn first_ndjson_line(buf: &[u8]) -> Option<&[u8]> {
+    for line in buf.split(|&b| b == b'\n') {
+        let trimmed = trim_ascii_whitespace(line);
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
+fn trim_ascii_whitespace(s: &[u8]) -> &[u8] {
+    let start = s
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(s.len());
+    let end = s
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(start);
+    &s[start..end]
+}
+
 async fn handle_streaming(
     state: AppState,
     req: ChatCompletionRequest,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let ollama_req = chat_request_to_ollama(&req, true);
 
-    let resp = state.ollama.chat(&ollama_req).await.map_err(|e| {
+    let byte_stream = state.backend.chat(&ollama_req).await.map_err(|e| {
         let status = match &e {
-            OllamaError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
+            BackendError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
             _ => StatusCode::BAD_GATEWAY,
         };
-        oai_error(status, format!("Ollama error: {e}"), "upstream_error", None)
+        oai_error(
+            status,
+            format!("backend error: {e}"),
+            "upstream_error",
+            None,
+        )
     })?;
 
     let id = chat_completion_id();
@@ -120,8 +183,6 @@ async fn handle_streaming(
         .as_ref()
         .and_then(|o| o.include_usage)
         .unwrap_or(false);
-
-    let byte_stream = resp.bytes_stream();
 
     let stream = async_stream::stream! {
         // Send initial chunk with role

@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use bytes::BytesMut;
-use meshgpu_core::ollama_client::OllamaError;
+use meshgpu_core::backend::BackendError;
 use meshgpu_core::ollama_types::OllamaGenerateResponse;
 use meshgpu_core::openai_types::*;
 use meshgpu_core::translate::{
@@ -70,18 +70,40 @@ async fn handle_non_streaming(
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let ollama_req = completion_request_to_ollama(&req, false);
 
-    let resp = state.ollama.generate(&ollama_req).await.map_err(|e| {
+    let stream = state.backend.generate(&ollama_req).await.map_err(|e| {
         let status = match &e {
-            OllamaError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
+            BackendError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
             _ => StatusCode::BAD_GATEWAY,
         };
-        oai_error(status, format!("Ollama error: {e}"), "upstream_error", None)
+        oai_error(
+            status,
+            format!("backend error: {e}"),
+            "upstream_error",
+            None,
+        )
     })?;
 
-    let ollama_resp: OllamaGenerateResponse = resp.json().await.map_err(|e| {
+    let body = collect_backend_stream(stream).await.map_err(|e| {
+        oai_error(
+            StatusCode::BAD_GATEWAY,
+            format!("error reading backend response: {e}"),
+            "upstream_error",
+            None,
+        )
+    })?;
+
+    let line = first_ndjson_line(&body).ok_or_else(|| {
+        oai_error(
+            StatusCode::BAD_GATEWAY,
+            "backend returned no response line",
+            "upstream_error",
+            None,
+        )
+    })?;
+    let ollama_resp: OllamaGenerateResponse = serde_json::from_slice(line).map_err(|e| {
         oai_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to parse Ollama response: {e}"),
+            format!("Failed to parse backend response: {e}"),
             "internal_error",
             None,
         )
@@ -93,18 +115,51 @@ async fn handle_non_streaming(
     Ok(Json(response).into_response())
 }
 
+async fn collect_backend_stream(
+    mut stream: meshgpu_core::backend::BackendStream,
+) -> Result<Vec<u8>, std::io::Error> {
+    let mut out = Vec::with_capacity(8192);
+    while let Some(chunk) = stream.next().await {
+        out.extend_from_slice(&chunk?);
+    }
+    Ok(out)
+}
+
+fn first_ndjson_line(buf: &[u8]) -> Option<&[u8]> {
+    for line in buf.split(|&b| b == b'\n') {
+        let start = line
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(line.len());
+        let end = line
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .map(|i| i + 1)
+            .unwrap_or(start);
+        if start < end {
+            return Some(&line[start..end]);
+        }
+    }
+    None
+}
+
 async fn handle_streaming(
     state: AppState,
     req: CompletionRequest,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let ollama_req = completion_request_to_ollama(&req, true);
 
-    let resp = state.ollama.generate(&ollama_req).await.map_err(|e| {
+    let byte_stream = state.backend.generate(&ollama_req).await.map_err(|e| {
         let status = match &e {
-            OllamaError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
+            BackendError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
             _ => StatusCode::BAD_GATEWAY,
         };
-        oai_error(status, format!("Ollama error: {e}"), "upstream_error", None)
+        oai_error(
+            status,
+            format!("backend error: {e}"),
+            "upstream_error",
+            None,
+        )
     })?;
 
     let id = text_completion_id();
@@ -115,8 +170,6 @@ async fn handle_streaming(
         .as_ref()
         .and_then(|o| o.include_usage)
         .unwrap_or(false);
-
-    let byte_stream = resp.bytes_stream();
 
     let stream = async_stream::stream! {
         tokio::pin!(byte_stream);
