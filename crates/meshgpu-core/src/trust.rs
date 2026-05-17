@@ -19,8 +19,9 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::path::Path;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Top-level policy: a list of per-peer grants plus a default-allow
 /// switch that controls what happens to peers without an explicit
@@ -173,9 +174,20 @@ impl TrustPolicy {
 /// Per-peer token-bucket rate limiter. Shared across all relay handlers
 /// so concurrent requests from the same peer compete for the same
 /// bucket. Held by the Mesh and looked up per request.
+///
+/// State is in-memory but optionally snapshotted to disk so the bucket
+/// survives daemon restarts (otherwise an attacker could just send
+/// SIGTERM-then-resume to bypass the cap). Snapshots use wall-clock
+/// `last_refill` so the math reloads against `SystemTime::now()` after
+/// a restart.
 #[derive(Default)]
 pub struct RateLimiter {
     state: Mutex<HashMap<[u8; 32], BucketState>>,
+    /// On-disk snapshot location. None means in-memory only (tests).
+    path: Option<PathBuf>,
+    /// Set true whenever a bucket is mutated so a periodic flush can
+    /// skip writes when nothing changed.
+    dirty: AtomicBool,
 }
 
 struct BucketState {
@@ -183,9 +195,102 @@ struct BucketState {
     last_refill: Instant,
 }
 
+#[derive(Serialize, Deserialize, Default)]
+struct RateLimiterSnapshot {
+    /// Wall-clock seconds at which this snapshot was written. Used to
+    /// sanity-check stored last_refill values against clock skew.
+    written_at_unix_secs: u64,
+    /// Per-peer entries keyed by 64-hex pubkey for human inspection.
+    entries: HashMap<String, BucketSnapshot>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+struct BucketSnapshot {
+    tokens: f64,
+    /// Wall-clock seconds at which this peer's bucket was last refilled.
+    last_refill_unix_secs: u64,
+}
+
 impl RateLimiter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Standard on-disk snapshot filename inside the data directory.
+    pub fn default_path(data_dir: &Path) -> PathBuf {
+        data_dir.join("rate_limiter.json")
+    }
+
+    /// Construct a limiter persisted at `path`, hydrating from any
+    /// existing snapshot. Returns an in-memory limiter when `path` is
+    /// None or the file is missing / malformed.
+    pub fn load_or_new(path: Option<PathBuf>) -> Self {
+        let Some(path) = path else {
+            return Self::new();
+        };
+        let state = match std::fs::read_to_string(&path) {
+            Ok(s) => match serde_json::from_str::<RateLimiterSnapshot>(&s) {
+                Ok(snap) => hydrate_state(snap),
+                Err(e) => {
+                    eprintln!(
+                        "warning: failed to parse {} ({e}); starting fresh",
+                        path.display()
+                    );
+                    HashMap::new()
+                }
+            },
+            Err(_) => HashMap::new(),
+        };
+        Self {
+            state: Mutex::new(state),
+            path: Some(path),
+            dirty: AtomicBool::new(false),
+        }
+    }
+
+    /// Atomically (write-tmp + rename) snapshot the current state. Cheap
+    /// no-op when constructed via `new()` (no path).
+    pub fn save(&self) -> std::io::Result<()> {
+        let Some(path) = self.path.as_ref() else {
+            return Ok(());
+        };
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let now_instant = Instant::now();
+        let snap = {
+            let state = self.state.lock();
+            let entries = state
+                .iter()
+                .map(|(key, bucket)| {
+                    let secs_ago = now_instant.duration_since(bucket.last_refill).as_secs();
+                    (
+                        hex_encode_32(key),
+                        BucketSnapshot {
+                            tokens: bucket.tokens,
+                            last_refill_unix_secs: now_secs.saturating_sub(secs_ago),
+                        },
+                    )
+                })
+                .collect();
+            RateLimiterSnapshot {
+                written_at_unix_secs: now_secs,
+                entries,
+            }
+        };
+        let bytes = serde_json::to_vec_pretty(&snap).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Pull-and-clear the dirty flag. Used by the periodic flush task
+    /// so it can skip writes when no buckets were touched since the
+    /// last save.
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
     }
 
     /// Try to consume one token for `peer`. Returns true if the request
@@ -210,13 +315,49 @@ impl RateLimiter {
         bucket.tokens = (bucket.tokens + elapsed * refill_per_sec).min(cap);
         bucket.last_refill = now;
 
-        if bucket.tokens >= 1.0 {
+        let admitted = if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
             true
         } else {
             false
-        }
+        };
+        self.dirty.store(true, Ordering::Relaxed);
+        admitted
     }
+}
+
+/// Convert a deserialized snapshot back into live BucketState by mapping
+/// each peer's `last_refill_unix_secs` to an `Instant` relative to now.
+/// Values from the future (clock went backward) collapse to `now`;
+/// values older than 24h are dropped since the bucket would be fully
+/// refilled by now anyway.
+fn hydrate_state(snap: RateLimiterSnapshot) -> HashMap<[u8; 32], BucketState> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let now_instant = Instant::now();
+    let mut out = HashMap::with_capacity(snap.entries.len());
+    for (hex, bucket) in snap.entries {
+        let Some(key) = hex_decode_32(&hex) else {
+            continue;
+        };
+        let secs_ago = now_secs.saturating_sub(bucket.last_refill_unix_secs);
+        if secs_ago > 24 * 3600 {
+            continue;
+        }
+        let last_refill = now_instant
+            .checked_sub(Duration::from_secs(secs_ago))
+            .unwrap_or(now_instant);
+        out.insert(
+            key,
+            BucketState {
+                tokens: bucket.tokens,
+                last_refill,
+            },
+        );
+    }
+    out
 }
 
 /// Encode a 32-byte key as 64 lowercase hex chars. Kept in this module
@@ -400,6 +541,50 @@ mod tests {
         assert_eq!(back.grants.len(), 1);
         assert_eq!(back.grants[0].models, vec!["llama*", "qwen2"]);
         assert_eq!(back.grants[0].rate_per_minute, Some(120));
+    }
+
+    #[test]
+    fn rate_limiter_persists_consumed_tokens_across_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = RateLimiter::default_path(dir.path());
+
+        // Burn 5 tokens out of 10, snapshot.
+        let rl1 = RateLimiter::load_or_new(Some(path.clone()));
+        for _ in 0..5 {
+            assert!(rl1.try_acquire(&peer(1), 10));
+        }
+        rl1.save().unwrap();
+
+        // Reload: the saved bucket retains its 5 remaining tokens (give
+        // or take negligible refill from the millis between save+load).
+        let rl2 = RateLimiter::load_or_new(Some(path));
+        let mut admitted = 0;
+        for _ in 0..6 {
+            if rl2.try_acquire(&peer(1), 10) {
+                admitted += 1;
+            }
+        }
+        assert!(
+            (5..=6).contains(&admitted),
+            "expected ~5 remaining tokens after reload, got {admitted}",
+        );
+    }
+
+    #[test]
+    fn rate_limiter_take_dirty_clears_after_read() {
+        let rl = RateLimiter::new();
+        assert!(!rl.take_dirty(), "fresh limiter must be clean");
+        rl.try_acquire(&peer(1), 10);
+        assert!(rl.take_dirty(), "acquire must dirty the limiter");
+        assert!(!rl.take_dirty(), "second read must come back clean");
+    }
+
+    #[test]
+    fn rate_limiter_in_memory_save_is_noop() {
+        // No path -> save() must not error, no file is created.
+        let rl = RateLimiter::new();
+        rl.try_acquire(&peer(1), 10);
+        rl.save().unwrap();
     }
 
     #[test]
