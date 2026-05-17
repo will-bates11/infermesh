@@ -238,6 +238,16 @@ async fn make_mesh_node_with_backend(
     name: &'static str,
     backend: Arc<dyn meshgpu_core::backend::Backend>,
 ) -> (Arc<meshgpu_net::mesh::Mesh>, SocketAddr) {
+    make_mesh_node_with_backend_and_trust(name, backend, None).await
+}
+
+/// Variant that also accepts a trust policy so tests can pin the
+/// auth-denied path.
+async fn make_mesh_node_with_backend_and_trust(
+    name: &'static str,
+    backend: Arc<dyn meshgpu_core::backend::Backend>,
+    trust_policy: Option<Arc<meshgpu_core::trust::TrustPolicy>>,
+) -> (Arc<meshgpu_net::mesh::Mesh>, SocketAddr) {
     let identity = meshgpu_crypto::identity::NodeIdentity::generate();
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let mesh = meshgpu_net::mesh::Mesh::new(
@@ -248,6 +258,7 @@ async fn make_mesh_node_with_backend(
         None,
         true,
         meshgpu_net::metrics::ScoreWeights::default(),
+        trust_policy,
     )
     .await
     .unwrap();
@@ -813,5 +824,163 @@ async fn test_relay_works_across_heterogeneous_backends() {
     assert_eq!(
         content, "from-openai-b",
         "response must come from peer B's OpenAI-compatible backend",
+    );
+}
+
+/// Trust policy: peer B locks down (default_allow=false) with no grants
+/// for peer A's pubkey, so when A asks B (via mesh relay) for a model
+/// only B has, B's relay handler must refuse the request rather than
+/// dispatching it to the local backend. The proxy on A surfaces a 5xx
+/// because the QUIC stream was reset by the responder.
+#[tokio::test]
+async fn test_relay_denied_by_responder_trust_policy() {
+    init_crypto();
+
+    let ollama_a = mock_ollama(vec!["only-on-a"], "from-a").await;
+    let ollama_b = mock_ollama(vec!["only-on-b"], "from-b").await;
+
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+
+    // B uses a deny-all policy with no grants. Peer A's pubkey is not
+    // listed, so every relay attempt from A is refused.
+    let deny_policy = Arc::new(meshgpu_core::trust::TrustPolicy::deny_all());
+    let backend_b: Arc<dyn meshgpu_core::backend::Backend> =
+        Arc::new(OllamaBackend::new(&format!("http://{ollama_b}")));
+    let (mesh_b, addr_b) =
+        make_mesh_node_with_backend_and_trust("node-b", backend_b, Some(deny_policy)).await;
+
+    mesh_a
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "only-on-a".to_string(),
+            parameter_size: None,
+            quantization: None,
+        }])
+        .await;
+    mesh_b
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            parameter_size: None,
+            quantization: None,
+        }])
+        .await;
+
+    let invite =
+        meshgpu_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        api_key: None,
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{proxy_addr}/v1/embeddings"))
+        .json(&serde_json::json!({
+            "model": "only-on-b",
+            "input": "denied please"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !resp.status().is_success(),
+        "relay must fail when responder's trust policy denies the peer",
+    );
+}
+
+/// Same as the deny test but with an explicit grant for peer A. The
+/// request must succeed.
+#[tokio::test]
+async fn test_relay_allowed_by_explicit_grant() {
+    init_crypto();
+
+    let ollama_a = mock_ollama(vec!["only-on-a"], "from-a").await;
+    let ollama_b = mock_ollama(vec!["only-on-b"], "from-b").await;
+
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+    let a_key = mesh_a.identity().public_key_bytes();
+
+    // B's policy is locked-down BUT contains an explicit grant for A
+    // covering the requested model.
+    let policy = meshgpu_core::trust::TrustPolicy {
+        default_allow: false,
+        grants: vec![meshgpu_core::trust::TrustGrant {
+            peer: meshgpu_core::trust::hex_encode_32(&a_key),
+            models: vec!["only-on-b".into()],
+            rate_per_minute: None,
+            expires_at: None,
+            note: Some("test grant".into()),
+        }],
+    };
+    let backend_b: Arc<dyn meshgpu_core::backend::Backend> =
+        Arc::new(OllamaBackend::new(&format!("http://{ollama_b}")));
+    let (mesh_b, addr_b) =
+        make_mesh_node_with_backend_and_trust("node-b", backend_b, Some(Arc::new(policy))).await;
+
+    mesh_b
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            parameter_size: None,
+            quantization: None,
+        }])
+        .await;
+
+    let invite =
+        meshgpu_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        api_key: None,
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "only-on-b",
+            "messages": [{"role": "user", "content": "ping"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "grant should let the relay request succeed",
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"].as_str().unwrap(),
+        "from-b",
     );
 }

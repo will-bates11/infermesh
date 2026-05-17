@@ -250,6 +250,63 @@ After that, no new node can join without you removing `--no-tofu` and
 issuing a fresh invite. This eliminates the only remaining window in
 which a network attacker who reaches the mesh port could try to join.
 
+### Per-peer authorization (trust.toml)
+
+`--no-tofu` controls *who can connect*. The trust policy controls *what
+a connected peer can do*. By default any connected peer can invoke any
+model on you. For mesh-with-strangers (or just to scope what your
+brother's workstation can call on the server), edit `~/.meshgpu/trust.toml`
+or use the `meshgpu trust` subcommand:
+
+```bash
+# Find a peer's 64-hex public key from peers list --json.
+meshgpu peers list --json
+
+# Grant that peer access to llama* models, capped at 60 requests/min:
+meshgpu trust add <64-hex-key> --model 'llama*' --rate 60
+
+# Multiple model patterns, with a 30-day expiry and a note:
+meshgpu trust add <key> --model qwen3:8b --model 'mistral*' \
+  --expires-hours 720 --note "workstation"
+
+# Switch to deny-by-default (only listed peers may invoke anything):
+meshgpu trust default --deny
+
+# Inspect what's loaded:
+meshgpu trust list
+meshgpu trust show     # full TOML
+
+# Revoke a peer (rewrites their entry to deny-all):
+meshgpu trust revoke <key>
+```
+
+Policy changes are picked up on daemon restart. The file format is:
+
+```toml
+default_allow = false
+
+[[grants]]
+peer = "<64-hex public key>"
+models = ["llama*", "qwen3:8b"]
+rate_per_minute = 60
+expires_at = 1900000000
+note = "workstation"
+```
+
+Glob patterns: `"*"` matches anything, `"prefix*"` and `"*suffix"` match
+affixes, anything else is exact. An empty `models = []` is the "explicit
+revoke" shape produced by `trust revoke`.
+
+The rate limiter is per-peer in-memory (one token bucket per pubkey,
+shared across concurrent streams). It resets on daemon restart, so the
+cap is "burst per minute since the daemon started" rather than a
+durable quota.
+
+When a peer is denied, the QUIC stream is reset with a known error code
+(1 = denied, 2 = rate-limited); the responder logs `denied relay
+request peer=... model=... reason=...` and the originator surfaces a
+relay-error response to its caller.
+
 ---
 
 ## Operational notes

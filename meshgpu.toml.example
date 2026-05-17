@@ -57,3 +57,17 @@ ollama_request_secs = 300
 peer_connect_secs = 10
 # Timeout for `meshgpu status` CLI requests in seconds (default: 5).
 status_cli_secs = 5
+
+# Per-peer authorization lives in trust.toml (sibling of this file),
+# not here. Use the `meshgpu trust` subcommand to manage it. Example
+# trust.toml that locks down inbound relays:
+#
+#   default_allow = false
+#
+#   [[grants]]
+#   peer = "<64-hex public key>"
+#   models = ["llama*", "qwen3:8b"]
+#   rate_per_minute = 60
+#   note = "workstation"
+#
+# See docs/DEPLOYMENT.md for the full reference.

@@ -8,3 +8,4 @@ pub mod ollama_types;
 pub mod openai_types;
 pub mod peer_types;
 pub mod translate;
+pub mod trust;
