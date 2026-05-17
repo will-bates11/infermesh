@@ -228,11 +228,13 @@ async fn make_mesh_node(
 ) -> (Arc<meshgpu_net::mesh::Mesh>, SocketAddr) {
     let identity = meshgpu_crypto::identity::NodeIdentity::generate();
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let backend: Arc<dyn meshgpu_core::backend::Backend> =
+        Arc::new(OllamaBackend::new(&ollama_url));
     let mesh = meshgpu_net::mesh::Mesh::new(
         identity,
         bind,
         name.to_string(),
-        ollama_url,
+        backend,
         None,
         true,
         meshgpu_net::metrics::ScoreWeights::default(),
