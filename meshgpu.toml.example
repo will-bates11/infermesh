@@ -5,6 +5,19 @@ port = 8080
 [ollama]
 url = "http://localhost:11434"
 
+# Inference backend the proxy serves /v1/* requests from. Optional;
+# omit the whole section to keep the historical "talk Ollama at the
+# [ollama].url" behavior. Set kind to "openai" to point at any
+# OpenAI-compatible server (vLLM, llama.cpp's llama-server,
+# mlx-lm.server, LiteLLM, LM Studio, ...). kind = "auto" probes known
+# local ports in order (11434 Ollama, 8000 vLLM, 8081 llama-server)
+# and picks the first one that answers.
+#
+# [backend]
+# kind = "openai"
+# url  = "http://localhost:8000"
+# api_key = ""
+
 [mesh]
 # QUIC listener port for peer-to-peer connections.
 port = 9990

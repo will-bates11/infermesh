@@ -2,7 +2,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use meshgpu_core::ollama_client::OllamaError;
+use meshgpu_core::backend::BackendError;
 use meshgpu_core::ollama_types::{OllamaEmbedRequest, OllamaEmbedResponse};
 use meshgpu_core::openai_types::{
     EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage,
@@ -25,11 +25,11 @@ pub async fn embeddings(
     };
     let request_id = extract_request_id(&headers);
 
-    match state.ollama.embed(&ollama_req).await {
+    match state.backend.embed(&ollama_req).await {
         Ok(result) => Ok(Json(embed_response_from_ollama(result))),
         Err(e) => {
             let status = match &e {
-                OllamaError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
+                BackendError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
                 _ => StatusCode::BAD_GATEWAY,
             };
 
@@ -39,7 +39,7 @@ pub async fn embeddings(
                 tracing::info!(
                     model = %ollama_req.model,
                     status = %status,
-                    "local Ollama failed for embeddings, trying mesh peers",
+                    "local backend failed for embeddings, trying mesh peers",
                 );
                 return mesh_embeddings(mesh, &ollama_req, request_id.as_deref())
                     .await
@@ -48,7 +48,7 @@ pub async fn embeddings(
 
             Err(oai_error(
                 status,
-                format!("Ollama embed error: {e}"),
+                format!("backend embed error: {e}"),
                 "upstream_error",
                 None,
             ))
