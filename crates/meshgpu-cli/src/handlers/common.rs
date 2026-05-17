@@ -26,6 +26,33 @@ pub fn oai_error(
     )
 }
 
+/// Translate a quinn `ReadToEndError` (the variant used by non-streaming
+/// embed / chat / completions handlers) into an OpenAI-format error,
+/// surfacing the relay denial reset codes as 403/429 instead of 502.
+pub fn map_relay_read_to_end_error(e: &meshgpu_net::relay::ReadToEndError) -> OaiErrorResponse {
+    use meshgpu_net::relay::RelayDenialKind;
+    match meshgpu_net::relay::classify_read_to_end_error(e) {
+        Some(RelayDenialKind::Denied) => oai_error(
+            StatusCode::FORBIDDEN,
+            "Peer denied this request (trust policy)",
+            "permission_denied",
+            None,
+        ),
+        Some(RelayDenialKind::RateLimited) => oai_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Peer rate-limited this request",
+            "rate_limit_exceeded",
+            None,
+        ),
+        None => oai_error(
+            StatusCode::BAD_GATEWAY,
+            format!("Error reading peer response: {e}"),
+            "mesh_error",
+            None,
+        ),
+    }
+}
+
 /// Generate a unique chat completion id matching OpenAI's `chatcmpl-...`
 /// shape.
 pub fn chat_completion_id() -> String {

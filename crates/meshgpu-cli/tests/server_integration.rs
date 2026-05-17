@@ -897,9 +897,102 @@ async fn test_relay_denied_by_responder_trust_policy() {
         .send()
         .await
         .unwrap();
-    assert!(
-        !resp.status().is_success(),
-        "relay must fail when responder's trust policy denies the peer",
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "deny should surface as 403, not the generic 502",
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"].as_str().unwrap(), "permission_denied",);
+}
+
+/// Rate-limited relay: peer B grants peer A access to `only-on-b` but
+/// caps the rate at 1 request per minute. The first relay succeeds;
+/// the second hits the bucket and returns 429.
+#[tokio::test]
+async fn test_relay_rate_limit_returns_429_after_quota() {
+    init_crypto();
+
+    let ollama_b = mock_ollama(vec!["only-on-b"], "from-b").await;
+
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".into()).await;
+    let a_key = mesh_a.identity().public_key_bytes();
+
+    let policy = meshgpu_core::trust::TrustPolicy {
+        default_allow: false,
+        grants: vec![meshgpu_core::trust::TrustGrant {
+            peer: meshgpu_core::trust::hex_encode_32(&a_key),
+            models: vec!["only-on-b".into()],
+            rate_per_minute: Some(1),
+            expires_at: None,
+            note: None,
+        }],
+    };
+    let backend_b: Arc<dyn meshgpu_core::backend::Backend> =
+        Arc::new(OllamaBackend::new(&format!("http://{ollama_b}")));
+    let (mesh_b, addr_b) =
+        make_mesh_node_with_backend_and_trust("node-b", backend_b, Some(Arc::new(policy))).await;
+
+    mesh_b
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            parameter_size: None,
+            quantization: None,
+        }])
+        .await;
+
+    let invite =
+        meshgpu_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        mesh: Some(Arc::clone(&mesh_a)),
+        api_key: None,
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({
+        "model": "only-on-b",
+        "messages": [{"role": "user", "content": "ping"}]
+    });
+
+    let first = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200, "first request must succeed");
+
+    let second = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        second.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "second request inside the 1/min window must 429",
+    );
+    let err: serde_json::Value = second.json().await.unwrap();
+    assert_eq!(
+        err["error"]["type"].as_str().unwrap(),
+        "rate_limit_exceeded"
     );
 }
 

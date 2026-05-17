@@ -84,6 +84,34 @@ pub struct Mesh {
 /// start, short enough that an operator-visible state change persists quickly.
 const SAVE_PEERS_DEBOUNCE: Duration = Duration::from_millis(500);
 
+/// How often the periodic flusher checks whether the rate limiter
+/// has dirty buckets to snapshot. Tight enough that a kill+restart
+/// won't reset more than a few seconds of consumed tokens; loose
+/// enough that idle peers don't churn the disk.
+const RATE_LIMITER_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Spawn the background task that snapshots the rate limiter to disk
+/// when its dirty flag is set. No-op for in-memory limiters (those have
+/// no path), but the task still spins so the limiter Arc is owned by
+/// exactly one place.
+fn spawn_rate_limiter_flusher(rate_limiter: Arc<meshgpu_core::trust::RateLimiter>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(RATE_LIMITER_FLUSH_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // First tick fires immediately; skip it so we don't write a
+        // fresh-but-empty snapshot on startup.
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            if rate_limiter.take_dirty()
+                && let Err(e) = rate_limiter.save()
+            {
+                tracing::warn!(error = %e, "failed to persist rate limiter snapshot");
+            }
+        }
+    });
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum StreamKind {
     Relay,
@@ -295,6 +323,14 @@ impl Mesh {
             pending: AtomicBool::new(false),
         });
 
+        let rate_limiter_path = data_dir
+            .as_ref()
+            .map(|d| meshgpu_core::trust::RateLimiter::default_path(d));
+        let rate_limiter = Arc::new(meshgpu_core::trust::RateLimiter::load_or_new(
+            rate_limiter_path,
+        ));
+        spawn_rate_limiter_flusher(Arc::clone(&rate_limiter));
+
         Ok(Self {
             identity: Arc::new(identity),
             node_cert,
@@ -310,7 +346,7 @@ impl Mesh {
             directory_registry: None,
             trust_policy: trust_policy
                 .unwrap_or_else(|| Arc::new(meshgpu_core::trust::TrustPolicy::allow_all())),
-            rate_limiter: Arc::new(meshgpu_core::trust::RateLimiter::new()),
+            rate_limiter,
         })
     }
 

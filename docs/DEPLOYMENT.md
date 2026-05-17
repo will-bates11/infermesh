@@ -297,15 +297,29 @@ Glob patterns: `"*"` matches anything, `"prefix*"` and `"*suffix"` match
 affixes, anything else is exact. An empty `models = []` is the "explicit
 revoke" shape produced by `trust revoke`.
 
-The rate limiter is per-peer in-memory (one token bucket per pubkey,
-shared across concurrent streams). It resets on daemon restart, so the
-cap is "burst per minute since the daemon started" rather than a
-durable quota.
+The rate limiter is per-peer (one token bucket per pubkey, shared
+across concurrent streams). State is snapshotted to
+`~/.meshgpu/rate_limiter.json` every ~10 seconds when buckets change,
+so a daemon restart preserves consumed-token state instead of giving
+attackers a free reset. Buckets idle for more than 24 hours are
+discarded on reload (they'd be fully refilled anyway).
 
-When a peer is denied, the QUIC stream is reset with a known error code
-(1 = denied, 2 = rate-limited); the responder logs `denied relay
-request peer=... model=... reason=...` and the originator surfaces a
-relay-error response to its caller.
+When a peer is denied, the QUIC stream is reset with a typed code
+(1 = denied, 2 = rate-limited). The originator's proxy decodes that
+and returns a clean HTTP status:
+
+- `403 Forbidden` with `error.type = "permission_denied"` when the
+  responder's trust policy refused the request.
+- `429 Too Many Requests` with `error.type = "rate_limit_exceeded"`
+  when the per-peer bucket was empty.
+- `502 Bad Gateway` only for unrelated relay failures (connection
+  reset, malformed response, etc.).
+
+For SSE streaming endpoints (`/v1/chat/completions` and `/v1/completions`
+with `stream: true`), the HTTP status is locked to 200 once the stream
+opens, so denial is signalled in-band as an `error` SSE event whose
+payload carries the same `permission_denied` / `rate_limit_exceeded`
+type tag.
 
 ---
 

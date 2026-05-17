@@ -59,6 +59,45 @@ pub enum RelayError {
 pub const RESET_DENIED: u32 = 1;
 pub const RESET_RATE_LIMITED: u32 = 2;
 
+/// Why a peer reset our stream. Decoded from the QUIC reset code so
+/// the proxy can return 403/429 instead of a generic 502.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayDenialKind {
+    /// Responder's trust policy refused the request.
+    Denied,
+    /// Responder's per-peer rate limit was exhausted.
+    RateLimited,
+}
+
+/// Re-exported so callers in other crates can classify quinn errors
+/// without depending on quinn directly.
+pub use quinn::{ReadError, ReadToEndError};
+
+/// If `e` is a stream reset with a recognized denial code, return
+/// the corresponding kind. All other read errors return None and
+/// the caller falls back to the generic 502 path.
+pub fn classify_read_error(e: &quinn::ReadError) -> Option<RelayDenialKind> {
+    if let quinn::ReadError::Reset(code) = e {
+        let code = code.into_inner() as u32;
+        if code == RESET_DENIED {
+            return Some(RelayDenialKind::Denied);
+        }
+        if code == RESET_RATE_LIMITED {
+            return Some(RelayDenialKind::RateLimited);
+        }
+    }
+    None
+}
+
+/// Same classification for `read_to_end` errors. Unwraps the inner
+/// `ReadError` when present.
+pub fn classify_read_to_end_error(e: &quinn::ReadToEndError) -> Option<RelayDenialKind> {
+    if let quinn::ReadToEndError::Read(inner) = e {
+        return classify_read_error(inner);
+    }
+    None
+}
+
 /// Authorization context attached to one inbound relay stream. Mesh
 /// builds this per accepted bi-stream using the peer's mTLS-verified
 /// public key plus the node's shared policy + rate-limiter state.
