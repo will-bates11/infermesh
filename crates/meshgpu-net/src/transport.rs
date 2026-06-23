@@ -288,3 +288,134 @@ impl ClientCertVerifier for TrustedClientsVerifier {
         vec![SignatureScheme::ED25519]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meshgpu_crypto::identity::NodeIdentity;
+    use std::time::Duration;
+
+    fn cert_for(id: &NodeIdentity) -> CertificateDer<'static> {
+        NodeCert::generate(id).unwrap().cert_der()
+    }
+
+    fn client_verifier(
+        trusted: &[[u8; 32]],
+        pending: &[([u8; 32], Instant)],
+        accept_any: bool,
+    ) -> TrustedClientsVerifier {
+        TrustedClientsVerifier {
+            trusted_keys: Arc::new(RwLock::new(trusted.iter().copied().collect())),
+            pending_punch_keys: Arc::new(RwLock::new(pending.iter().copied().collect())),
+            accept_any: Arc::new(AtomicBool::new(accept_any)),
+        }
+    }
+
+    #[test]
+    fn admits_trusted_key_when_tofu_disabled() {
+        let id = NodeIdentity::generate();
+        let cert = cert_for(&id);
+        let v = client_verifier(&[id.public_key_bytes()], &[], false);
+        assert!(v.verify_client_cert(&cert, &[], UnixTime::now()).is_ok());
+    }
+
+    #[test]
+    fn rejects_untrusted_key_when_tofu_disabled() {
+        // This is the --no-tofu hardened path: an unknown key must be denied.
+        let id = NodeIdentity::generate();
+        let cert = cert_for(&id);
+        let v = client_verifier(&[], &[], false);
+        assert!(v.verify_client_cert(&cert, &[], UnixTime::now()).is_err());
+    }
+
+    #[test]
+    fn admits_unknown_key_under_tofu_bootstrap() {
+        let id = NodeIdentity::generate();
+        let cert = cert_for(&id);
+        let v = client_verifier(&[], &[], true);
+        assert!(v.verify_client_cert(&cert, &[], UnixTime::now()).is_ok());
+    }
+
+    #[test]
+    fn admits_via_unexpired_pending_punch_grant_even_when_tofu_disabled() {
+        // A rendezvous-brokered punch grant must admit the requester's
+        // handshake for its window without the key being permanently trusted.
+        let id = NodeIdentity::generate();
+        let cert = cert_for(&id);
+        let v = client_verifier(
+            &[],
+            &[(
+                id.public_key_bytes(),
+                Instant::now() + Duration::from_secs(30),
+            )],
+            false,
+        );
+        assert!(v.verify_client_cert(&cert, &[], UnixTime::now()).is_ok());
+    }
+
+    #[test]
+    fn rejects_expired_pending_punch_grant_when_tofu_disabled() {
+        let id = NodeIdentity::generate();
+        let cert = cert_for(&id);
+        let v = client_verifier(
+            &[],
+            &[(
+                id.public_key_bytes(),
+                Instant::now() - Duration::from_secs(1),
+            )],
+            false,
+        );
+        assert!(v.verify_client_cert(&cert, &[], UnixTime::now()).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_client_cert_even_under_tofu() {
+        let v = client_verifier(&[], &[], true);
+        let bad = CertificateDer::from(vec![1, 2, 3, 4]);
+        assert!(v.verify_client_cert(&bad, &[], UnixTime::now()).is_err());
+    }
+
+    #[test]
+    fn client_verifier_supports_only_ed25519() {
+        let v = client_verifier(&[], &[], false);
+        assert_eq!(v.supported_verify_schemes(), vec![SignatureScheme::ED25519]);
+    }
+
+    #[test]
+    fn peer_key_verifier_admits_matching_and_rejects_mismatched_server_cert() {
+        let id = NodeIdentity::generate();
+        let cert = cert_for(&id);
+        let server_name = ServerName::try_from("meshgpu.local").unwrap();
+
+        let matching = PeerKeyVerifier {
+            expected_peer_key: id.public_key_bytes(),
+        };
+        assert!(
+            matching
+                .verify_server_cert(&cert, &[], &server_name, &[], UnixTime::now())
+                .is_ok()
+        );
+
+        let mismatched = PeerKeyVerifier {
+            expected_peer_key: [0u8; 32],
+        };
+        assert!(
+            mismatched
+                .verify_server_cert(&cert, &[], &server_name, &[], UnixTime::now())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn peer_key_verifier_rejects_malformed_server_cert() {
+        let v = PeerKeyVerifier {
+            expected_peer_key: [7u8; 32],
+        };
+        let server_name = ServerName::try_from("meshgpu.local").unwrap();
+        let bad = CertificateDer::from(vec![9, 9, 9]);
+        assert!(
+            v.verify_server_cert(&bad, &[], &server_name, &[], UnixTime::now())
+                .is_err()
+        );
+    }
+}
