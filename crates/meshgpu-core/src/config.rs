@@ -1,9 +1,29 @@
 use serde::Deserialize;
 use std::path::Path;
 
-#[derive(Debug, Deserialize)]
+/// Error returned by [`Config::load`]. A missing config file is not an error
+/// (defaults apply); a present-but-unreadable or malformed file is, so the
+/// daemon fails closed instead of silently running with default (open)
+/// settings.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("failed to read config {path}: {source}")]
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("failed to parse config {path}: {source}")]
+    Parse {
+        path: String,
+        source: toml::de::Error,
+    },
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct Config {
+    #[serde(default)]
     pub proxy: ProxyConfig,
+    #[serde(default)]
     pub ollama: OllamaConfig,
     /// Inference-backend selection. Optional; when absent, the daemon
     /// uses the kind/url implied by the `[ollama]` block to preserve
@@ -23,13 +43,45 @@ pub struct Config {
 
 #[derive(Debug, Deserialize)]
 pub struct ProxyConfig {
+    #[serde(default = "default_proxy_host")]
     pub host: String,
+    #[serde(default = "default_proxy_port")]
     pub port: u16,
+}
+
+fn default_proxy_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_proxy_port() -> u16 {
+    8080
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            host: default_proxy_host(),
+            port: default_proxy_port(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
 pub struct OllamaConfig {
+    #[serde(default = "default_ollama_url")]
     pub url: String,
+}
+
+fn default_ollama_url() -> String {
+    "http://localhost:11434".to_string()
+}
+
+impl Default for OllamaConfig {
+    fn default() -> Self {
+        Self {
+            url: default_ollama_url(),
+        }
+    }
 }
 
 /// Inference-backend configuration.
@@ -221,36 +273,32 @@ impl Default for TimeoutsConfig {
     }
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            proxy: ProxyConfig {
-                host: "127.0.0.1".to_string(),
-                port: 8080,
-            },
-            ollama: OllamaConfig {
-                url: "http://localhost:11434".to_string(),
-            },
-            backend: BackendConfig::default(),
-            timeouts: TimeoutsConfig::default(),
-            auth: AuthConfig::default(),
-            cors: CorsConfig::default(),
-            mesh: MeshConfig::default(),
-        }
-    }
-}
-
 impl Config {
-    /// Load from meshgpu.toml in the given directory, falling back to defaults if absent.
-    pub fn load_or_default(data_dir: &Path) -> Self {
+    /// Load from `meshgpu.toml` in the given directory.
+    ///
+    /// Fails **closed**: a missing file yields defaults, but a file that
+    /// exists and cannot be read or parsed returns an error instead of
+    /// silently reverting to defaults. The default config has no API key and
+    /// permissive CORS, so a typo must not be allowed to quietly strip an
+    /// operator's `[auth]`/`[cors]` settings. Individual sections are
+    /// `#[serde(default)]`, so a partial config merges over defaults rather
+    /// than being rejected wholesale.
+    pub fn load(data_dir: &Path) -> Result<Self, ConfigError> {
         let path = data_dir.join("meshgpu.toml");
-        match std::fs::read_to_string(&path) {
-            Ok(content) => toml::from_str(&content).unwrap_or_else(|e| {
-                eprintln!("Warning: Failed to parse {}: {e}", path.display());
-                Self::default()
-            }),
-            Err(_) => Self::default(),
-        }
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: path.display().to_string(),
+                    source,
+                });
+            }
+        };
+        toml::from_str(&content).map_err(|source| ConfigError::Parse {
+            path: path.display().to_string(),
+            source,
+        })
     }
 }
 
@@ -301,8 +349,55 @@ mod tests {
     #[test]
     fn load_or_default_returns_defaults_when_no_file() {
         let dir = TempDir::new().unwrap();
-        let cfg = Config::load_or_default(dir.path());
+        let cfg = Config::load(dir.path()).unwrap();
         assert_eq!(cfg.proxy.port, 8080);
+    }
+
+    #[test]
+    fn malformed_config_fails_closed_instead_of_reverting_to_defaults() {
+        let dir = TempDir::new().unwrap();
+        // A genuine syntax error must NOT silently drop the operator's auth.
+        std::fs::write(
+            dir.path().join("meshgpu.toml"),
+            "this is not = valid = toml",
+        )
+        .unwrap();
+        let result = Config::load(dir.path());
+        assert!(matches!(result, Err(ConfigError::Parse { .. })));
+    }
+
+    #[test]
+    fn partial_config_missing_proxy_and_ollama_keeps_auth_key() {
+        // A config that sets [auth] but omits [proxy]/[ollama] must merge over
+        // defaults (preserving the api_key), not be rejected wholesale.
+        let dir = TempDir::new().unwrap();
+        let toml = "[auth]\napi_key = \"secret123\"\n";
+        std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
+        let cfg = Config::load(dir.path()).unwrap();
+        assert_eq!(cfg.auth.api_key.as_deref(), Some("secret123"));
+        // The omitted sections fall back to defaults.
+        assert_eq!(cfg.proxy.port, 8080);
+        assert_eq!(cfg.ollama.url, "http://localhost:11434");
+    }
+
+    #[test]
+    fn partial_proxy_section_merges_missing_fields() {
+        // [proxy] present but missing `host` should default the host, not fail.
+        let dir = TempDir::new().unwrap();
+        let toml = "[proxy]\nport = 9999\n";
+        std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
+        let cfg = Config::load(dir.path()).unwrap();
+        assert_eq!(cfg.proxy.port, 9999);
+        assert_eq!(cfg.proxy.host, "127.0.0.1");
+    }
+
+    #[test]
+    fn empty_config_file_is_all_defaults() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("meshgpu.toml"), "").unwrap();
+        let cfg = Config::load(dir.path()).unwrap();
+        assert_eq!(cfg.proxy.port, 8080);
+        assert!(cfg.auth.api_key.is_none());
     }
 
     #[test]
@@ -311,7 +406,7 @@ mod tests {
         let toml =
             "[proxy]\nhost = \"0.0.0.0\"\nport = 9999\n\n[ollama]\nurl = \"http://remote:11434\"\n";
         std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
-        let cfg = Config::load_or_default(dir.path());
+        let cfg = Config::load(dir.path()).unwrap();
         assert_eq!(cfg.proxy.host, "0.0.0.0");
         assert_eq!(cfg.proxy.port, 9999);
         assert_eq!(cfg.ollama.url, "http://remote:11434");
@@ -322,7 +417,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let toml = "[proxy]\nhost = \"127.0.0.1\"\nport = 8080\n\n[ollama]\nurl = \"http://localhost:11434\"\n\n[timeouts]\nollama_request_secs = 60\npeer_connect_secs = 5\nstatus_cli_secs = 3\n";
         std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
-        let cfg = Config::load_or_default(dir.path());
+        let cfg = Config::load(dir.path()).unwrap();
         assert_eq!(cfg.timeouts.ollama_request_secs, 60);
         assert_eq!(cfg.timeouts.peer_connect_secs, 5);
         assert_eq!(cfg.timeouts.status_cli_secs, 3);
@@ -333,7 +428,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let toml = "[proxy]\nhost = \"127.0.0.1\"\nport = 8080\n\n[ollama]\nurl = \"http://localhost:11434\"\n\n[auth]\napi_key = \"secret123\"\n";
         std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
-        let cfg = Config::load_or_default(dir.path());
+        let cfg = Config::load(dir.path()).unwrap();
         assert_eq!(cfg.auth.api_key.as_deref(), Some("secret123"));
     }
 
@@ -342,7 +437,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let toml = "[proxy]\nhost = \"127.0.0.1\"\nport = 8080\n\n[ollama]\nurl = \"http://localhost:11434\"\n\n[cors]\nallowed_origins = [\"https://myapp.example.com\"]\n";
         std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
-        let cfg = Config::load_or_default(dir.path());
+        let cfg = Config::load(dir.path()).unwrap();
         assert_eq!(cfg.cors.allowed_origins, vec!["https://myapp.example.com"]);
     }
 
@@ -351,7 +446,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let toml = "[proxy]\nhost = \"127.0.0.1\"\nport = 8080\n\n[ollama]\nurl = \"http://localhost:11434\"\n\n[mesh]\nport = 19990\n";
         std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
-        let cfg = Config::load_or_default(dir.path());
+        let cfg = Config::load(dir.path()).unwrap();
         assert_eq!(cfg.mesh.port, 19990);
     }
 
@@ -368,7 +463,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let toml = "[proxy]\nhost = \"127.0.0.1\"\nport = 8080\n\n[ollama]\nurl = \"http://localhost:11434\"\n\n[mesh]\nport = 9990\n[mesh.routing]\nactive_request_penalty_ms = 50\nlifetime_failure_weight = 2000\nrecent_failure_penalty_ms = 100\n";
         std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
-        let cfg = Config::load_or_default(dir.path());
+        let cfg = Config::load(dir.path()).unwrap();
         assert_eq!(cfg.mesh.routing.active_request_penalty_ms, 50);
         assert_eq!(cfg.mesh.routing.lifetime_failure_weight, 2000);
         assert_eq!(cfg.mesh.routing.recent_failure_penalty_ms, 100);
@@ -415,7 +510,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let toml = "[proxy]\nhost = \"127.0.0.1\"\nport = 8080\n\n[ollama]\nurl = \"http://localhost:11434\"\n\n[backend]\nkind = \"openai\"\nurl = \"http://localhost:8000\"\napi_key = \"sk-test\"\n";
         std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
-        let cfg = Config::load_or_default(dir.path());
+        let cfg = Config::load(dir.path()).unwrap();
         assert_eq!(cfg.backend.kind, "openai");
         assert_eq!(cfg.backend.url.as_deref(), Some("http://localhost:8000"));
         assert_eq!(cfg.backend.api_key.as_deref(), Some("sk-test"));

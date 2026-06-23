@@ -627,7 +627,7 @@ async fn run() -> Result<()> {
             enable_directory,
             rendezvous,
         } => {
-            let config = Config::load_or_default(&data_dir);
+            let config = Config::load(&data_dir).context("failed to load meshgpu.toml")?;
 
             let port = port.unwrap_or(config.proxy.port);
             let host = host.unwrap_or(config.proxy.host);
@@ -960,7 +960,7 @@ async fn run() -> Result<()> {
             host,
             ollama_url,
         } => {
-            let config = Config::load_or_default(&data_dir);
+            let config = Config::load(&data_dir).context("failed to load meshgpu.toml")?;
 
             let port = port.unwrap_or(config.proxy.port);
             let host = host.unwrap_or(config.proxy.host);
@@ -1070,7 +1070,7 @@ async fn run() -> Result<()> {
         }
 
         Commands::Status { host, port } => {
-            let config = Config::load_or_default(&data_dir);
+            let config = Config::load(&data_dir).context("failed to load meshgpu.toml")?;
             let url = format!("http://{host}:{port}/v1/status");
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(config.timeouts.status_cli_secs))
