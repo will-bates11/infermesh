@@ -362,7 +362,11 @@ struct OpenAiChatRequest {
 #[derive(Debug, Serialize)]
 struct OpenAiChatMessageOut {
     role: String,
-    content: String,
+    /// Either a plain string (text-only) or an array of OpenAI content
+    /// parts (`{type:"text",...}` + `{type:"image_url",...}`) for
+    /// multimodal/vision messages. Kept as `Value` so both shapes
+    /// serialize correctly on the wire.
+    content: serde_json::Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -390,7 +394,7 @@ fn ollama_chat_to_openai(req: &OllamaChatRequest) -> OpenAiChatRequest {
             .iter()
             .map(|m| OpenAiChatMessageOut {
                 role: m.role.clone(),
-                content: m.content.clone(),
+                content: openai_message_content(m),
             })
             .collect(),
         stream: req.stream,
@@ -398,6 +402,52 @@ fn ollama_chat_to_openai(req: &OllamaChatRequest) -> OpenAiChatRequest {
         top_p: req.options.as_ref().and_then(|o| o.top_p),
         max_tokens: req.options.as_ref().and_then(|o| o.num_predict),
         stop: req.options.as_ref().and_then(|o| o.stop.clone()),
+    }
+}
+
+/// Build the OpenAI `content` field for one message. When the message
+/// carries images, emit the multimodal array form (a text part plus one
+/// `image_url` part per image) so vision requests reach OpenAI-compatible
+/// backends; otherwise emit the plain string form.
+///
+/// Images arrive as raw base64 (the `data:<mime>;base64,` wrapper was
+/// stripped during the OpenAI -> Ollama translation), so we rebuild a data
+/// URI and recover the mime type by sniffing the base64 prefix.
+fn openai_message_content(m: &OllamaChatMessage) -> serde_json::Value {
+    match &m.images {
+        Some(images) if !images.is_empty() => {
+            let mut parts: Vec<serde_json::Value> = Vec::with_capacity(images.len() + 1);
+            // Keep the text alongside the images. Skip an empty text part so
+            // image-only messages don't carry a useless `{text:""}`.
+            if !m.content.is_empty() {
+                parts.push(serde_json::json!({ "type": "text", "text": m.content }));
+            }
+            for img in images {
+                let mime = sniff_image_mime(img);
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:{mime};base64,{img}") },
+                }));
+            }
+            serde_json::Value::Array(parts)
+        }
+        _ => serde_json::Value::String(m.content.clone()),
+    }
+}
+
+/// Best-effort image mime sniff from a base64 payload's leading characters.
+/// The first few base64 chars encode the file's magic bytes, so we can
+/// recognize the common formats without decoding. Defaults to `image/jpeg`,
+/// which also covers JPEG's own `/9j/` prefix and any unrecognized input.
+fn sniff_image_mime(b64: &str) -> &'static str {
+    if b64.starts_with("iVBORw0KGgo") {
+        "image/png"
+    } else if b64.starts_with("R0lGOD") {
+        "image/gif"
+    } else if b64.starts_with("UklGR") {
+        "image/webp"
+    } else {
+        "image/jpeg"
     }
 }
 
@@ -659,6 +709,75 @@ mod tests {
         assert_eq!(ollama.done_reason.as_deref(), Some("stop"));
         assert_eq!(ollama.prompt_eval_count, Some(5));
         assert_eq!(ollama.eval_count, Some(1));
+    }
+
+    fn user_message(content: &str, images: Option<Vec<String>>) -> OllamaChatRequest {
+        OllamaChatRequest {
+            model: "m".into(),
+            messages: vec![OllamaChatMessage {
+                role: "user".into(),
+                content: content.into(),
+                images,
+                tool_calls: None,
+            }],
+            stream: false,
+            options: None,
+            tools: None,
+        }
+    }
+
+    #[test]
+    fn chat_translation_emits_multimodal_parts_when_images_present() {
+        // base64 of a PNG header so the mime sniff picks image/png.
+        let req = user_message("what is this?", Some(vec!["iVBORw0KGgoFAKE".into()]));
+        let oa = ollama_chat_to_openai(&req);
+        let arr = oa.messages[0]
+            .content
+            .as_array()
+            .expect("content must be a multimodal parts array");
+        assert_eq!(arr.len(), 2, "one text part + one image part");
+        assert_eq!(arr[0]["type"], "text");
+        assert_eq!(arr[0]["text"], "what is this?");
+        assert_eq!(arr[1]["type"], "image_url");
+        assert_eq!(
+            arr[1]["image_url"]["url"]
+                .as_str()
+                .expect("image url must be a string"),
+            "data:image/png;base64,iVBORw0KGgoFAKE",
+        );
+    }
+
+    #[test]
+    fn chat_translation_keeps_plain_string_when_no_images() {
+        let req = user_message("hi", None);
+        let oa = ollama_chat_to_openai(&req);
+        assert_eq!(
+            oa.messages[0].content,
+            serde_json::Value::String("hi".into()),
+        );
+    }
+
+    #[test]
+    fn chat_translation_emits_image_only_array_when_text_empty() {
+        let req = user_message("", Some(vec!["/9j/4AAQ".into()]));
+        let oa = ollama_chat_to_openai(&req);
+        let arr = oa.messages[0].content.as_array().unwrap();
+        assert_eq!(arr.len(), 1, "no empty text part for an image-only message");
+        assert_eq!(arr[0]["type"], "image_url");
+        assert_eq!(
+            arr[0]["image_url"]["url"].as_str().unwrap(),
+            "data:image/jpeg;base64,/9j/4AAQ",
+        );
+    }
+
+    #[test]
+    fn sniff_image_mime_detects_common_formats() {
+        assert_eq!(sniff_image_mime("iVBORw0KGgoAAA"), "image/png");
+        assert_eq!(sniff_image_mime("R0lGODlhAQ"), "image/gif");
+        assert_eq!(sniff_image_mime("UklGRiQAAA"), "image/webp");
+        assert_eq!(sniff_image_mime("/9j/4AAQSkZ"), "image/jpeg");
+        // Unknown payloads default to jpeg rather than dropping the image.
+        assert_eq!(sniff_image_mime("zzzzunknown"), "image/jpeg");
     }
 
     #[test]
