@@ -30,9 +30,44 @@ All notable changes to MeshGPU are documented here.
 
 ---
 
-## [0.1.0] - Phase 5 (Performance and Observability)
+## [0.1.0]
+
+The initial release, developed across five phases.
 
 ### Added
+
+**Phase 1 (Local OpenAI Proxy)**
+
+- OpenAI-compatible HTTP proxy for local Ollama instances.
+- `POST /v1/chat/completions` with streaming and non-streaming support.
+- `POST /v1/completions` (legacy) with streaming and non-streaming support.
+- `GET /v1/models` listing local Ollama models.
+- `GET /health` health check.
+- `meshgpu init`, `meshgpu start`, `meshgpu proxy`, `meshgpu models`, `meshgpu status` commands.
+
+**Phase 2 (Two-Node Encrypted Mesh)**
+
+- QUIC/mTLS peer-to-peer transport with Ed25519 identity pinning.
+- `meshgpu invite create` and `meshgpu invite accept` for pairing nodes.
+- Capability exchange: nodes advertise available models on connect.
+- Mesh fallback: requests for models not available locally are routed to mesh peers.
+
+**Phase 3 (Persistent Multi-Node Mesh)**
+
+- Persistent peer storage in `~/.meshgpu/peers.json`.
+- Auto-reconnect to saved peers on daemon startup.
+- `meshgpu peers list` and `meshgpu peers remove` commands.
+- `meshgpu start --connect` to connect to a peer on startup.
+- Mesh streaming: token-by-token SSE streaming works through peer relay.
+
+**Phase 4 (Smart Routing)**
+
+- Per-peer routing score based on latency, active requests, and failure rate.
+- Automatic retry on peer failure with fallback to next-best peer.
+- Health monitor that detects dead connections and attempts reconnection every 30 seconds.
+- QUIC keep-alive (10-second ping interval, 5-minute idle timeout).
+
+**Phase 5 (Performance and Observability)**
 
 - Prometheus metrics endpoint at `/metrics` with HTTP request counters, latency histograms, and connected peer gauge.
 - Embedding support (`POST /v1/embeddings`) backed by Ollama's embed API.
@@ -42,50 +77,3 @@ All notable changes to MeshGPU are documented here.
 - Optional API key authentication (`[auth] api_key`).
 - Per-peer routing metrics with exponential moving average latency, failure penalty, and active request load.
 - Smart routing: requests are scored and sent to the best available peer; failed peers are retried automatically.
-
----
-
-## [0.1.0] - Phase 4 (Smart Routing)
-
-### Added
-
-- Per-peer routing score based on latency, active requests, and failure rate.
-- Automatic retry on peer failure with fallback to next-best peer.
-- Health monitor that detects dead connections and attempts reconnection every 30 seconds.
-- QUIC keep-alive (10-second ping interval, 5-minute idle timeout).
-
----
-
-## [0.1.0] - Phase 3 (Persistent Multi-Node Mesh)
-
-### Added
-
-- Persistent peer storage in `~/.meshgpu/peers.json`.
-- Auto-reconnect to saved peers on daemon startup.
-- `meshgpu peers list` and `meshgpu peers remove` commands.
-- `meshgpu start --connect` to connect to a peer on startup.
-- Mesh streaming: token-by-token SSE streaming works through peer relay.
-
----
-
-## [0.1.0] - Phase 2 (Two-Node Encrypted Mesh)
-
-### Added
-
-- QUIC/mTLS peer-to-peer transport with Ed25519 identity pinning.
-- `meshgpu invite create` and `meshgpu invite accept` for pairing nodes.
-- Capability exchange: nodes advertise available models on connect.
-- Mesh fallback: requests for models not available locally are routed to mesh peers.
-
----
-
-## [0.1.0] - Phase 1 (Local OpenAI Proxy)
-
-### Added
-
-- OpenAI-compatible HTTP proxy for local Ollama instances.
-- `POST /v1/chat/completions` with streaming and non-streaming support.
-- `POST /v1/completions` (legacy) with streaming and non-streaming support.
-- `GET /v1/models` listing local Ollama models.
-- `GET /health` health check.
-- `meshgpu init`, `meshgpu start`, `meshgpu proxy`, `meshgpu models`, `meshgpu status` commands.
