@@ -33,6 +33,11 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio_stream::StreamExt;
 
+/// Connect-phase timeout for backend HTTP calls. Bounds how long we wait to
+/// establish a connection, independent of how long an in-flight generation
+/// is then allowed to stream.
+const CONNECT_TIMEOUT_SECS: u64 = 30;
+
 #[derive(Clone)]
 pub struct OpenAiBackend {
     client: Client,
@@ -41,6 +46,9 @@ pub struct OpenAiBackend {
     /// string means no auth header is sent, which is what local
     /// llama.cpp / vLLM / MLX servers normally want.
     api_key: String,
+    /// Total-deadline applied (per request) to the quick metadata calls
+    /// (`list_models`, `embed`). Inference calls deliberately omit it.
+    timeout_secs: u64,
 }
 
 impl OpenAiBackend {
@@ -53,14 +61,20 @@ impl OpenAiBackend {
     }
 
     pub fn with_timeout_and_key(base_url: &str, timeout_secs: u64, api_key: &str) -> Self {
+        // See OllamaBackend::with_timeout: no total `.timeout()` so streamed
+        // chat/completions are not aborted mid-generation; a connect timeout
+        // plus a per-read idle timeout bound the failure modes that matter,
+        // and the quick metadata calls re-apply a total deadline per request.
         let client = Client::builder()
-            .timeout(Duration::from_secs(timeout_secs))
+            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+            .read_timeout(Duration::from_secs(timeout_secs))
             .build()
             .expect("failed to build HTTP client");
         Self {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
+            timeout_secs,
         }
     }
 
@@ -81,7 +95,11 @@ impl Backend for OpenAiBackend {
 
     async fn list_models(&self) -> Result<OllamaTagsResponse, BackendError> {
         let resp = self
-            .authed(self.client.get(format!("{}/v1/models", self.base_url)))
+            .authed(
+                self.client
+                    .get(format!("{}/v1/models", self.base_url))
+                    .timeout(Duration::from_secs(self.timeout_secs)),
+            )
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -195,6 +213,7 @@ impl Backend for OpenAiBackend {
             .authed(
                 self.client
                     .post(format!("{}/v1/embeddings", self.base_url))
+                    .timeout(Duration::from_secs(self.timeout_secs))
                     .json(&oa_req),
             )
             .send()
