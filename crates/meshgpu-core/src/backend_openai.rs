@@ -266,6 +266,57 @@ struct OpenAiChatChoice {
 struct OpenAiChatMessage {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<OpenAiToolCall>>,
+}
+
+/// Tool call as an OpenAI-compatible backend returns it (non-streaming).
+/// `arguments` is a JSON *string* per the OpenAI spec.
+#[derive(Debug, Deserialize)]
+struct OpenAiToolCall {
+    #[serde(default)]
+    function: Option<OpenAiToolCallFunction>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiToolCallFunction {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+/// Tool-call fragment in a streaming delta. OpenAI streams a call's name in
+/// the first fragment and its `arguments` string across many fragments,
+/// correlated by `index`.
+#[derive(Debug, Deserialize)]
+struct OpenAiToolCallChunk {
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    function: Option<OpenAiToolCallFunction>,
+}
+
+/// Convert finished `(name, arguments-string)` tool calls into the
+/// Ollama-shaped `[{function:{name, arguments}}]` JSON the rest of the
+/// system expects, where `arguments` is a JSON *object* (re-parsed from the
+/// OpenAI string so `translate::ollama_tool_calls_to_openai` re-stringifies
+/// it cleanly). Calls with no name are dropped; empty arguments become `{}`.
+fn ollama_tool_calls_from_parts(parts: &[(String, String)]) -> Option<Vec<serde_json::Value>> {
+    let calls: Vec<serde_json::Value> = parts
+        .iter()
+        .filter(|(name, _)| !name.is_empty())
+        .map(|(name, args)| {
+            let arguments = if args.trim().is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str::<serde_json::Value>(args)
+                    .unwrap_or_else(|_| serde_json::Value::String(args.clone()))
+            };
+            serde_json::json!({ "function": { "name": name, "arguments": arguments } })
+        })
+        .collect();
+    if calls.is_empty() { None } else { Some(calls) }
 }
 
 #[derive(Debug, Deserialize)]
@@ -324,6 +375,8 @@ struct OpenAiChatChunkChoice {
 struct OpenAiChatDelta {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<OpenAiToolCallChunk>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -357,6 +410,11 @@ struct OpenAiChatRequest {
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stop: Option<Vec<String>>,
+    /// Tool definitions, forwarded verbatim. Ollama and OpenAI share the
+    /// `[{type:"function", function:{...}}]` shape, and `translate.rs`
+    /// already carries the originating request's tools through as raw JSON.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -402,6 +460,7 @@ fn ollama_chat_to_openai(req: &OllamaChatRequest) -> OpenAiChatRequest {
         top_p: req.options.as_ref().and_then(|o| o.top_p),
         max_tokens: req.options.as_ref().and_then(|o| o.num_predict),
         stop: req.options.as_ref().and_then(|o| o.stop.clone()),
+        tools: req.tools.clone(),
     }
 }
 
@@ -465,9 +524,28 @@ fn ollama_generate_to_openai(req: &OllamaGenerateRequest) -> OpenAiCompletionReq
 
 fn openai_chat_resp_to_ollama(resp: OpenAiChatResponse, model: &str) -> OllamaChatResponse {
     let first = resp.choices.into_iter().next();
-    let (content, done_reason) = match first {
-        Some(c) => (c.message.content.unwrap_or_default(), c.finish_reason),
-        None => (String::new(), None),
+    let (content, done_reason, tool_calls) = match first {
+        Some(c) => {
+            let parts: Vec<(String, String)> = c
+                .message
+                .tool_calls
+                .unwrap_or_default()
+                .into_iter()
+                .map(|tc| {
+                    let f = tc.function.unwrap_or(OpenAiToolCallFunction {
+                        name: None,
+                        arguments: None,
+                    });
+                    (f.name.unwrap_or_default(), f.arguments.unwrap_or_default())
+                })
+                .collect();
+            (
+                c.message.content.unwrap_or_default(),
+                c.finish_reason,
+                ollama_tool_calls_from_parts(&parts),
+            )
+        }
+        None => (String::new(), None, None),
     };
     OllamaChatResponse {
         model: model.to_string(),
@@ -475,7 +553,7 @@ fn openai_chat_resp_to_ollama(resp: OpenAiChatResponse, model: &str) -> OllamaCh
             role: "assistant".to_string(),
             content,
             images: None,
-            tool_calls: None,
+            tool_calls,
         },
         done: true,
         done_reason,
@@ -504,9 +582,15 @@ fn openai_completion_resp_to_ollama(
 }
 
 /// Convert an OpenAI SSE `data: {...}\n\n` chat-completions stream into
-/// Ollama NDJSON. Each non-`[DONE]` data event becomes one
-/// OllamaChatResponse line. A synthetic `done: true` line is emitted on
-/// `[DONE]` so the downstream parser sees a clean termination.
+/// Ollama NDJSON.
+///
+/// Content deltas are emitted as non-terminal (`done: false`) lines as they
+/// arrive, including any content that shares a chunk with a `finish_reason`
+/// (so the trailing token is never dropped). Streamed tool-call fragments
+/// are accumulated by index across chunks and emitted, fully assembled, on a
+/// single terminal (`done: true`) line. Exactly one terminal line is
+/// produced — on the first `finish_reason`, or on `[DONE]`, or at stream end
+/// — so downstream never sees a duplicate or missing termination.
 fn openai_sse_to_ollama_chat<S>(
     upstream: S,
     model: String,
@@ -517,6 +601,9 @@ where
     stream! {
         let mut buffer: Vec<u8> = Vec::new();
         let mut last_usage: Option<OpenAiUsage> = None;
+        // Accumulated (name, arguments) per tool-call index.
+        let mut tool_parts: Vec<(String, String)> = Vec::new();
+        let mut finished = false;
         tokio::pin!(upstream);
         while let Some(chunk) = upstream.next().await {
             let chunk = match chunk {
@@ -538,24 +625,22 @@ where
                 }
                 let payload = line[5..].trim();
                 if payload == "[DONE]" {
-                    // Emit a synthetic Ollama "done" final line.
-                    let final_resp = OllamaChatResponse {
-                        model: model.clone(),
-                        message: OllamaChatMessage {
-                            role: "assistant".to_string(),
-                            content: String::new(),
-                            images: None,
-                            tool_calls: None,
-                        },
-                        done: true,
-                        done_reason: Some("stop".to_string()),
-                        prompt_eval_count: last_usage.as_ref().map(|u| u.prompt_tokens),
-                        eval_count: last_usage.as_ref().map(|u| u.completion_tokens),
-                    };
-                    let mut out = serde_json::to_vec(&final_resp).map_err(std::io::Error::other)?;
-                    out.push(b'\n');
-                    yield Ok(Bytes::from(out));
+                    if !finished {
+                        let mut out = serde_json::to_vec(&chat_terminal_line(
+                            &model,
+                            ollama_tool_calls_from_parts(&tool_parts),
+                            "stop",
+                            last_usage.as_ref(),
+                        ))
+                        .map_err(std::io::Error::other)?;
+                        out.push(b'\n');
+                        yield Ok(Bytes::from(out));
+                    }
                     return;
+                }
+                // Once terminated, ignore any trailing data events until [DONE].
+                if finished {
+                    continue;
                 }
                 let chunk: OpenAiChatChunk = match serde_json::from_str(payload) {
                     Ok(c) => c,
@@ -564,28 +649,105 @@ where
                 if chunk.usage.is_some() {
                     last_usage = chunk.usage;
                 }
-                let (content, finish_reason) = match chunk.choices.into_iter().next() {
-                    Some(c) => (c.delta.content.unwrap_or_default(), c.finish_reason),
-                    None => (String::new(), None),
+                let (content, finish_reason, tool_calls) = match chunk.choices.into_iter().next() {
+                    Some(c) => (
+                        c.delta.content.unwrap_or_default(),
+                        c.finish_reason,
+                        c.delta.tool_calls,
+                    ),
+                    None => (String::new(), None, None),
                 };
-                let resp = OllamaChatResponse {
-                    model: model.clone(),
-                    message: OllamaChatMessage {
-                        role: "assistant".to_string(),
-                        content,
-                        images: None,
-                        tool_calls: None,
-                    },
-                    done: finish_reason.is_some(),
-                    done_reason: finish_reason,
-                    prompt_eval_count: None,
-                    eval_count: None,
-                };
-                let mut out = serde_json::to_vec(&resp).map_err(std::io::Error::other)?;
-                out.push(b'\n');
-                yield Ok(Bytes::from(out));
+
+                // Merge any streamed tool-call fragments into the accumulator.
+                if let Some(frags) = tool_calls {
+                    for frag in frags {
+                        let idx = frag.index.unwrap_or(0);
+                        if tool_parts.len() <= idx {
+                            tool_parts.resize(idx + 1, (String::new(), String::new()));
+                        }
+                        if let Some(f) = frag.function {
+                            if let Some(name) = f.name.filter(|n| !n.is_empty()) {
+                                tool_parts[idx].0 = name;
+                            }
+                            if let Some(args) = f.arguments {
+                                tool_parts[idx].1.push_str(&args);
+                            }
+                        }
+                    }
+                }
+
+                // Emit content (if any) as a non-terminal line, even when this
+                // chunk also carries the finish_reason.
+                if !content.is_empty() {
+                    let resp = OllamaChatResponse {
+                        model: model.clone(),
+                        message: OllamaChatMessage {
+                            role: "assistant".to_string(),
+                            content,
+                            images: None,
+                            tool_calls: None,
+                        },
+                        done: false,
+                        done_reason: None,
+                        prompt_eval_count: None,
+                        eval_count: None,
+                    };
+                    let mut out = serde_json::to_vec(&resp).map_err(std::io::Error::other)?;
+                    out.push(b'\n');
+                    yield Ok(Bytes::from(out));
+                }
+
+                // The finish_reason chunk produces the single terminal line.
+                if let Some(reason) = finish_reason {
+                    finished = true;
+                    let mut out = serde_json::to_vec(&chat_terminal_line(
+                        &model,
+                        ollama_tool_calls_from_parts(&tool_parts),
+                        &reason,
+                        last_usage.as_ref(),
+                    ))
+                    .map_err(std::io::Error::other)?;
+                    out.push(b'\n');
+                    yield Ok(Bytes::from(out));
+                }
             }
         }
+
+        // Stream closed without an explicit finish_reason or [DONE]: still
+        // emit a terminal line so downstream sees a clean termination.
+        if !finished {
+            let mut out = serde_json::to_vec(&chat_terminal_line(
+                &model,
+                ollama_tool_calls_from_parts(&tool_parts),
+                "stop",
+                last_usage.as_ref(),
+            ))
+            .map_err(std::io::Error::other)?;
+            out.push(b'\n');
+            yield Ok(Bytes::from(out));
+        }
+    }
+}
+
+/// Build the single terminal Ollama chat line for a streamed response.
+fn chat_terminal_line(
+    model: &str,
+    tool_calls: Option<Vec<serde_json::Value>>,
+    done_reason: &str,
+    usage: Option<&OpenAiUsage>,
+) -> OllamaChatResponse {
+    OllamaChatResponse {
+        model: model.to_string(),
+        message: OllamaChatMessage {
+            role: "assistant".to_string(),
+            content: String::new(),
+            images: None,
+            tool_calls,
+        },
+        done: true,
+        done_reason: Some(done_reason.to_string()),
+        prompt_eval_count: usage.map(|u| u.prompt_tokens),
+        eval_count: usage.map(|u| u.completion_tokens),
     }
 }
 
@@ -599,6 +761,7 @@ where
     stream! {
         let mut buffer: Vec<u8> = Vec::new();
         let mut last_usage: Option<OpenAiUsage> = None;
+        let mut finished = false;
         tokio::pin!(upstream);
         while let Some(chunk) = upstream.next().await {
             let chunk = match chunk {
@@ -616,18 +779,20 @@ where
                 }
                 let payload = line[5..].trim();
                 if payload == "[DONE]" {
-                    let final_resp = OllamaGenerateResponse {
-                        model: model.clone(),
-                        response: String::new(),
-                        done: true,
-                        done_reason: Some("stop".to_string()),
-                        prompt_eval_count: last_usage.as_ref().map(|u| u.prompt_tokens),
-                        eval_count: last_usage.as_ref().map(|u| u.completion_tokens),
-                    };
-                    let mut out = serde_json::to_vec(&final_resp).map_err(std::io::Error::other)?;
-                    out.push(b'\n');
-                    yield Ok(Bytes::from(out));
+                    if !finished {
+                        let mut out = serde_json::to_vec(&generate_terminal_line(
+                            &model,
+                            "stop",
+                            last_usage.as_ref(),
+                        ))
+                        .map_err(std::io::Error::other)?;
+                        out.push(b'\n');
+                        yield Ok(Bytes::from(out));
+                    }
                     return;
+                }
+                if finished {
+                    continue;
                 }
                 let chunk: OpenAiCompletionChunk = match serde_json::from_str(payload) {
                     Ok(c) => c,
@@ -640,19 +805,63 @@ where
                     Some(c) => (c.text, c.finish_reason),
                     None => (String::new(), None),
                 };
-                let resp = OllamaGenerateResponse {
-                    model: model.clone(),
-                    response: text,
-                    done: finish_reason.is_some(),
-                    done_reason: finish_reason,
-                    prompt_eval_count: None,
-                    eval_count: None,
-                };
-                let mut out = serde_json::to_vec(&resp).map_err(std::io::Error::other)?;
-                out.push(b'\n');
-                yield Ok(Bytes::from(out));
+
+                // Emit text (if any) as a non-terminal line, even when this
+                // chunk also carries the finish_reason.
+                if !text.is_empty() {
+                    let resp = OllamaGenerateResponse {
+                        model: model.clone(),
+                        response: text,
+                        done: false,
+                        done_reason: None,
+                        prompt_eval_count: None,
+                        eval_count: None,
+                    };
+                    let mut out = serde_json::to_vec(&resp).map_err(std::io::Error::other)?;
+                    out.push(b'\n');
+                    yield Ok(Bytes::from(out));
+                }
+
+                if let Some(reason) = finish_reason {
+                    finished = true;
+                    let mut out = serde_json::to_vec(&generate_terminal_line(
+                        &model,
+                        &reason,
+                        last_usage.as_ref(),
+                    ))
+                    .map_err(std::io::Error::other)?;
+                    out.push(b'\n');
+                    yield Ok(Bytes::from(out));
+                }
             }
         }
+
+        if !finished {
+            let mut out = serde_json::to_vec(&generate_terminal_line(
+                &model,
+                "stop",
+                last_usage.as_ref(),
+            ))
+            .map_err(std::io::Error::other)?;
+            out.push(b'\n');
+            yield Ok(Bytes::from(out));
+        }
+    }
+}
+
+/// Build the single terminal Ollama generate line for a streamed response.
+fn generate_terminal_line(
+    model: &str,
+    done_reason: &str,
+    usage: Option<&OpenAiUsage>,
+) -> OllamaGenerateResponse {
+    OllamaGenerateResponse {
+        model: model.to_string(),
+        response: String::new(),
+        done: true,
+        done_reason: Some(done_reason.to_string()),
+        prompt_eval_count: usage.map(|u| u.prompt_tokens),
+        eval_count: usage.map(|u| u.completion_tokens),
     }
 }
 
@@ -696,6 +905,7 @@ mod tests {
             choices: vec![OpenAiChatChoice {
                 message: OpenAiChatMessage {
                     content: Some("hello".into()),
+                    tool_calls: None,
                 },
                 finish_reason: Some("stop".into()),
             }],
@@ -781,6 +991,47 @@ mod tests {
     }
 
     #[test]
+    fn chat_translation_forwards_tools() {
+        let mut req = user_message("hi", None);
+        let tools = serde_json::json!([
+            {"type": "function", "function": {"name": "get_weather"}}
+        ]);
+        req.tools = Some(tools.clone());
+        let oa = ollama_chat_to_openai(&req);
+        assert_eq!(oa.tools, Some(tools));
+    }
+
+    #[test]
+    fn non_streaming_response_surfaces_tool_calls_in_ollama_shape() {
+        let resp = OpenAiChatResponse {
+            choices: vec![OpenAiChatChoice {
+                message: OpenAiChatMessage {
+                    content: None,
+                    tool_calls: Some(vec![OpenAiToolCall {
+                        function: Some(OpenAiToolCallFunction {
+                            name: Some("get_weather".into()),
+                            // OpenAI sends arguments as a JSON *string*.
+                            arguments: Some("{\"location\":\"Paris\"}".into()),
+                        }),
+                    }]),
+                },
+                finish_reason: Some("tool_calls".into()),
+            }],
+            usage: None,
+        };
+        let ollama = openai_chat_resp_to_ollama(resp, "m");
+        let calls = ollama
+            .message
+            .tool_calls
+            .expect("tool calls must survive the round-trip");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        // arguments must be re-parsed into an object so the downstream
+        // translate step re-stringifies it cleanly (not double-encoded).
+        assert_eq!(calls[0]["function"]["arguments"]["location"], "Paris");
+    }
+
+    #[test]
     fn openai_completion_response_translation() {
         let oa = OpenAiCompletionResponse {
             choices: vec![OpenAiCompletionChoice {
@@ -795,5 +1046,109 @@ mod tests {
         let ollama = openai_completion_resp_to_ollama(oa, "m");
         assert_eq!(ollama.response, "world");
         assert_eq!(ollama.done_reason.as_deref(), Some("length"));
+    }
+
+    async fn drive_chat_sse(input: &str) -> Vec<OllamaChatResponse> {
+        let upstream = tokio_stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(
+            input.to_string(),
+        ))]);
+        let out = openai_sse_to_ollama_chat(upstream, "m".to_string());
+        tokio::pin!(out);
+        let mut bytes = Vec::new();
+        while let Some(item) = out.next().await {
+            bytes.extend_from_slice(&item.unwrap());
+        }
+        String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<OllamaChatResponse>(l).unwrap())
+            .collect()
+    }
+
+    async fn drive_generate_sse(input: &str) -> Vec<OllamaGenerateResponse> {
+        let upstream = tokio_stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(
+            input.to_string(),
+        ))]);
+        let out = openai_sse_to_ollama_generate(upstream, "m".to_string());
+        tokio::pin!(out);
+        let mut bytes = Vec::new();
+        while let Some(item) = out.next().await {
+            bytes.extend_from_slice(&item.unwrap());
+        }
+        String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<OllamaGenerateResponse>(l).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn streaming_chat_assembles_fragmented_tool_calls_on_terminal_line() {
+        let input = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"location\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Paris\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let lines = drive_chat_sse(input).await;
+        let done: Vec<_> = lines.iter().filter(|l| l.done).collect();
+        assert_eq!(done.len(), 1, "exactly one terminal line");
+        let calls = done[0]
+            .message
+            .tool_calls
+            .as_ref()
+            .expect("assembled tool calls on terminal");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(calls[0]["function"]["arguments"]["location"], "Paris");
+    }
+
+    #[tokio::test]
+    async fn streaming_chat_keeps_content_that_shares_a_chunk_with_finish_reason() {
+        let input = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" world\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let lines = drive_chat_sse(input).await;
+        let content: String = lines.iter().map(|l| l.message.content.as_str()).collect();
+        assert_eq!(
+            content, "Hello world",
+            "the final token must not be dropped"
+        );
+        let done: Vec<_> = lines.iter().filter(|l| l.done).collect();
+        assert_eq!(done.len(), 1, "no duplicate terminal line");
+        assert_eq!(done[0].done_reason.as_deref(), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn streaming_chat_terminates_once_via_done_when_no_finish_reason() {
+        let input = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let lines = drive_chat_sse(input).await;
+        assert_eq!(lines.iter().filter(|l| l.done).count(), 1);
+        let content: String = lines.iter().map(|l| l.message.content.as_str()).collect();
+        assert_eq!(content, "hi");
+    }
+
+    #[tokio::test]
+    async fn streaming_generate_keeps_content_that_shares_a_chunk_with_finish_reason() {
+        let input = concat!(
+            "data: {\"choices\":[{\"text\":\"foo\",\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"text\":\"bar\",\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let lines = drive_generate_sse(input).await;
+        let text: String = lines.iter().map(|l| l.response.as_str()).collect();
+        assert_eq!(text, "foobar");
+        let done: Vec<_> = lines.iter().filter(|l| l.done).collect();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].done_reason.as_deref(), Some("length"));
     }
 }
