@@ -1,0 +1,16 @@
+version: 2
+updates:
+  # Keep GitHub Actions pinned to commit SHAs current. The release workflow
+  # runs with `contents: write`, so a stale or compromised third-party action
+  # is a supply-chain risk; Dependabot opens PRs to bump the pinned SHAs.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+
+  # Surface vulnerable crate advisories as update PRs (complements the
+  # `cargo audit` CI job).
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
