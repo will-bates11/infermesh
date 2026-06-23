@@ -106,3 +106,84 @@ impl NodeCert {
         Some(key)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::NodeIdentity;
+
+    #[test]
+    fn pkcs8_v2_has_expected_structure_and_length() {
+        let seed = [0xABu8; 32];
+        let pubkey = [0xCDu8; 32];
+        let der = build_pkcs8_v2(&seed, &pubkey);
+
+        // 2 (outer header) + 83 (declared body) = 85 bytes total.
+        assert_eq!(der.len(), 85);
+        assert_eq!(&der[0..2], &[0x30, 0x53], "outer SEQUENCE tag + length");
+        assert_eq!(&der[2..5], &[0x02, 0x01, 0x01], "INTEGER version v2 (1)");
+        assert_eq!(
+            &der[5..12],
+            &[0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70],
+            "AlgorithmIdentifier with Ed25519 OID 1.3.101.112",
+        );
+        assert_eq!(
+            &der[12..16],
+            &[0x04, 0x22, 0x04, 0x20],
+            "OCTET STRING wrapping the 32-byte seed",
+        );
+        assert_eq!(&der[16..48], &seed, "private seed bytes");
+        assert_eq!(
+            &der[48..53],
+            &[0xa1, 0x23, 0x03, 0x21, 0x00],
+            "[1] EXPLICIT BIT STRING wrapping the public key",
+        );
+        assert_eq!(&der[53..85], &pubkey, "public key bytes");
+    }
+
+    #[test]
+    fn pkcs8_v2_output_is_accepted_by_rcgen() {
+        // The encoder's whole job is to produce bytes rcgen's KeyPair will
+        // load; if the DER is malformed this round-trip fails.
+        let id = NodeIdentity::generate();
+        let der = build_pkcs8_v2(&id.signing_key().to_bytes(), &id.public_key_bytes());
+        let pkcs8 = PrivatePkcs8KeyDer::from(der);
+        assert!(KeyPair::from_pkcs8_der_and_sign_algo(&pkcs8, &PKCS_ED25519).is_ok());
+    }
+
+    #[test]
+    fn extract_public_key_round_trips_through_generated_cert() {
+        let id = NodeIdentity::generate();
+        let cert = NodeCert::generate(&id).unwrap();
+        let extracted = NodeCert::extract_public_key(&cert.cert_der()).unwrap();
+        assert_eq!(extracted, id.public_key_bytes());
+    }
+
+    #[test]
+    fn extract_public_key_distinguishes_distinct_identities() {
+        let a = NodeCert::generate(&NodeIdentity::generate()).unwrap();
+        let b = NodeCert::generate(&NodeIdentity::generate()).unwrap();
+        assert_ne!(
+            NodeCert::extract_public_key(&a.cert_der()).unwrap(),
+            NodeCert::extract_public_key(&b.cert_der()).unwrap(),
+        );
+    }
+
+    #[test]
+    fn extract_public_key_returns_none_on_malformed_der_without_panicking() {
+        assert!(NodeCert::extract_public_key(&CertificateDer::from(Vec::new())).is_none());
+        assert!(
+            NodeCert::extract_public_key(&CertificateDer::from(b"not a certificate".to_vec()))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn extract_public_key_returns_none_on_truncated_cert() {
+        let cert = NodeCert::generate(&NodeIdentity::generate()).unwrap();
+        let full = cert.cert_der();
+        let bytes = full.as_ref();
+        let truncated = CertificateDer::from(bytes[..bytes.len() / 2].to_vec());
+        assert!(NodeCert::extract_public_key(&truncated).is_none());
+    }
+}
