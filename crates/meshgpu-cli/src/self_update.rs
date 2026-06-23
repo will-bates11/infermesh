@@ -383,7 +383,12 @@ pub fn install_binary(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
 pub async fn run(check_only: bool) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
     let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
+        // No total `.timeout()`: a multi-MB binary on a slow link would
+        // otherwise deterministically miss a 30s total deadline. Bound the
+        // connect phase and the per-read idle gap instead, so a stalled
+        // transfer still aborts but a slow-but-steady one completes.
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(60))
         // Follow GitHub's release-asset redirects, but never to a non-https
         // URL (downgrade) or an off-allowlist host, and cap the chain.
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
