@@ -22,6 +22,7 @@ All notable changes to MeshGPU are documented here.
 ### Fixed
 
 - `/v1/status` `node_name` field now correctly reflects the name set via `meshgpu init --name` instead of always returning the system hostname.
+- Directory service hardening: inbound directory operations (REGISTER / LOOKUP / RequestConnect) now require an authenticated client identity and are rate-limited per peer, closing a path that bypassed the relay trust policy and per-peer caps. REGISTER is bound to the requester's mTLS-verified key so a peer can no longer register an arbitrary victim key (registry poisoning). The directory registry is now pruned of expired entries on an interval and capped to a maximum number of live entries, bounding memory on long-running directory nodes.
 
 ### Removed
 

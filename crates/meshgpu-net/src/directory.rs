@@ -29,6 +29,7 @@
 //! the same enum without breaking compatibility.
 
 use crate::relay::{KIND_DIRECTORY, KIND_PUNCH_HINT};
+use meshgpu_core::trust::RateLimiter;
 use parking_lot::RwLock;
 use quinn::SendStream;
 use serde::{Deserialize, Serialize};
@@ -165,6 +166,20 @@ impl PunchHint {
 const DEFAULT_TTL_SECONDS: u32 = 300;
 const MAX_TTL_SECONDS: u32 = 3600;
 
+/// Per-requester directory operation budget, in requests per minute. Every
+/// directory stream (REGISTER / LOOKUP / RequestConnect) consumes one token
+/// from the requester's bucket; when the bucket is empty the directory
+/// answers `Error` instead of doing work. This caps the rate at which any
+/// single connected peer can drive registry churn or PunchHint pushes.
+const DIRECTORY_RATE_PER_MINUTE: u32 = 60;
+
+/// Hard ceiling on the number of live registry entries. With per-cert
+/// REGISTER (a peer may only register its own key) this is bounded by the
+/// number of distinct peers, but the cap is a backstop against memory
+/// exhaustion if that invariant ever regresses. New registrations beyond
+/// the cap are rejected after an inline prune of expired entries.
+const MAX_REGISTRY_ENTRIES: usize = 4096;
+
 /// In-memory registry. Keyed by public key; values carry the address and
 /// the wall-clock instant at which the entry expires.
 #[derive(Debug, Default)]
@@ -183,14 +198,30 @@ impl DirectoryRegistry {
         Arc::new(Self::default())
     }
 
-    pub fn register(&self, public_key: [u8; 32], addr: SocketAddr, ttl: Duration) {
-        self.entries.write().insert(
+    /// Record (or refresh) a registration. Returns `false` without
+    /// inserting when the registry is at `MAX_REGISTRY_ENTRIES` and the
+    /// key is new even after reclaiming expired entries; refreshing an
+    /// existing key always succeeds.
+    pub fn register(&self, public_key: [u8; 32], addr: SocketAddr, ttl: Duration) -> bool {
+        let now = Instant::now();
+        let mut entries = self.entries.write();
+        if !entries.contains_key(&public_key) && entries.len() >= MAX_REGISTRY_ENTRIES {
+            // At capacity with a new key: reclaim expired entries before
+            // giving up, so a registry full of stale entries still admits
+            // fresh registrants.
+            entries.retain(|_, e| e.expires_at > now);
+            if entries.len() >= MAX_REGISTRY_ENTRIES {
+                return false;
+            }
+        }
+        entries.insert(
             public_key,
             DirectoryEntry {
                 addr,
-                expires_at: Instant::now() + ttl,
+                expires_at: now + ttl,
             },
         );
+        true
     }
 
     /// Look up a peer. Returns Some(addr) only if an entry exists and is
@@ -246,14 +277,18 @@ pub type PunchPusher =
 ///   source address; the directory uses (remote_addr.ip,
 ///   request.listen_port_or_remote_port) as the registered address.
 /// * `requester_public_key` is the peer's Ed25519 identity, extracted
-///   from the QUIC peer cert by the caller. The directory uses this on
-///   `RequestConnect` to tell the target who's coming, so the target
-///   can pre-trust the key and pass the mTLS verifier. None means the
-///   caller could not extract a peer identity; only Register and
-///   Lookup are honored in that mode.
+///   from the QUIC peer cert by the caller. Every directory operation
+///   requires it: REGISTER pins the registered key to it (a peer may
+///   only register its own identity), RequestConnect tells the target
+///   who is coming so the target can pre-trust the key, and the
+///   per-requester rate limiter is keyed on it. `None` means the caller
+///   could not extract a peer identity; the request is refused.
 /// * `punch_pusher` is consulted only on RequestConnect; it must return
 ///   the target peer's currently open Connection so the directory can
 ///   push a PunchHint on it.
+/// * `rate_limiter` enforces a per-requester budget (`DIRECTORY_RATE_PER_MINUTE`)
+///   across all directory operations so no single peer can drive
+///   unbounded registry churn or PunchHint amplification.
 pub async fn handle_directory_stream(
     send: SendStream,
     data: &[u8],
@@ -261,17 +296,49 @@ pub async fn handle_directory_stream(
     requester_public_key: Option<[u8; 32]>,
     registry: &DirectoryRegistry,
     punch_pusher: Option<&PunchPusher>,
+    rate_limiter: &RateLimiter,
 ) -> Result<(), DirectoryError> {
+    // Every directory op is authenticated and rate-limited. Without a
+    // cert-derived identity we cannot key the rate limiter or bind a
+    // REGISTER to its registrant, so refuse outright rather than fall
+    // back to an unauthenticated mode.
+    let requester_key = match requester_public_key {
+        Some(k) => k,
+        None => {
+            return write_response(
+                send,
+                &DirectoryResponse::Error {
+                    reason: "directory requests require an authenticated client cert".to_string(),
+                },
+            )
+            .await;
+        }
+    };
+
+    if !rate_limiter.try_acquire(&requester_key, DIRECTORY_RATE_PER_MINUTE) {
+        tracing::warn!(
+            requester = %short_fp(&requester_key),
+            "directory: rate limited request",
+        );
+        return write_response(
+            send,
+            &DirectoryResponse::Error {
+                reason: "directory rate limit exceeded".to_string(),
+            },
+        )
+        .await;
+    }
+
     let pos = data.iter().position(|&b| b == b'\n').unwrap_or(data.len());
     let request: DirectoryRequest = serde_json::from_slice(&data[..pos])?;
     let response = match request.op {
-        DirectoryOp::Register => handle_register(&request, remote_addr, registry),
+        DirectoryOp::Register => handle_register(&request, remote_addr, requester_key, registry),
         DirectoryOp::Lookup => handle_lookup(&request, registry),
         DirectoryOp::RequestConnect => {
             handle_request_connect(
                 &request,
                 remote_addr,
-                requester_public_key,
+                requester_key,
                 registry,
                 punch_pusher,
             )
@@ -284,23 +351,13 @@ pub async fn handle_directory_stream(
 async fn handle_request_connect(
     req: &DirectoryRequest,
     requester_remote: SocketAddr,
-    requester_public_key: Option<[u8; 32]>,
+    requester_key: [u8; 32],
     registry: &DirectoryRegistry,
     punch_pusher: Option<&PunchPusher>,
 ) -> DirectoryResponse {
-    // We refuse to coordinate a punch without an authenticated requester
-    // identity. If we accepted RequestConnect with no pubkey, a network
-    // attacker could trick the target into pre-trusting a key they
-    // chose. Requiring mTLS-derived identity closes that gap.
-    let requester_key = match requester_public_key {
-        Some(k) => k,
-        None => {
-            return DirectoryResponse::Error {
-                reason: "request_connect requires an authenticated client cert".to_string(),
-            };
-        }
-    };
-
+    // The requester identity is the mTLS-verified cert key resolved by
+    // the caller, so the target only ever pre-trusts a key the requester
+    // actually proved control of.
     let target_addr = match registry.lookup(&req.public_key) {
         Some(a) => a,
         None => {
@@ -364,8 +421,25 @@ async fn push_punch_hint(
 fn handle_register(
     req: &DirectoryRequest,
     remote_addr: SocketAddr,
+    requester_key: [u8; 32],
     registry: &DirectoryRegistry,
 ) -> DirectoryResponse {
+    // A peer may only register its own mTLS-verified identity. Accepting
+    // an arbitrary body key would let any connected peer poison the
+    // registry with a victim key pointed at an address it controls, so
+    // that later LOOKUP / RequestConnect hand other peers a redirected
+    // address. Bind the entry to the cert key instead.
+    if req.public_key != requester_key {
+        tracing::warn!(
+            requester = %short_fp(&requester_key),
+            claimed = %short_fp(&req.public_key),
+            "directory: rejecting register for a key that is not the requester's identity",
+        );
+        return DirectoryResponse::Error {
+            reason: "register public_key must match the authenticated client identity".to_string(),
+        };
+    }
+
     let ttl_seconds = req
         .ttl_seconds
         .filter(|t| *t > 0)
@@ -376,13 +450,21 @@ fn handle_register(
     // directory observed. Falls back to the observed port if none given.
     let port = req.listen_port.unwrap_or_else(|| remote_addr.port());
     let addr = SocketAddr::new(remote_addr.ip(), port);
-    registry.register(
-        req.public_key,
+    if !registry.register(
+        requester_key,
         addr,
         Duration::from_secs(ttl_seconds as u64),
-    );
+    ) {
+        tracing::warn!(
+            fingerprint = %short_fp(&requester_key),
+            "directory: registry at capacity, rejecting registration",
+        );
+        return DirectoryResponse::Error {
+            reason: "directory registry is at capacity".to_string(),
+        };
+    }
     tracing::debug!(
-        fingerprint = %short_fp(&req.public_key),
+        fingerprint = %short_fp(&requester_key),
         registered_addr = %addr,
         ttl_seconds,
         "directory: peer registered"
@@ -554,7 +636,7 @@ mod tests {
             ttl_seconds: Some(60),
             listen_port: Some(9990),
         };
-        let resp = handle_register(&req, observed, &r);
+        let resp = handle_register(&req, observed, key, &r);
         assert!(matches!(
             resp,
             DirectoryResponse::Registered {
@@ -579,7 +661,7 @@ mod tests {
             ttl_seconds: None,
             listen_port: None,
         };
-        let _ = handle_register(&req, observed, &r);
+        let _ = handle_register(&req, observed, key, &r);
         let found = r.lookup(&key).unwrap();
         assert_eq!(found, observed);
     }
@@ -596,7 +678,7 @@ mod tests {
             listen_port: None,
         };
         let observed = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9990);
-        let resp = handle_register(&req, observed, &r);
+        let resp = handle_register(&req, observed, key, &r);
         match resp {
             DirectoryResponse::Registered {
                 effective_ttl_seconds,
@@ -620,7 +702,7 @@ mod tests {
                 ttl_seconds: ttl,
                 listen_port: None,
             };
-            let resp = handle_register(&req, observed, &r);
+            let resp = handle_register(&req, observed, key, &r);
             match resp {
                 DirectoryResponse::Registered {
                     effective_ttl_seconds,
@@ -630,6 +712,64 @@ mod tests {
                 other => panic!("unexpected response: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn register_rejects_key_other_than_requester_identity() {
+        let r = registry();
+        let requester = [1u8; 32];
+        let victim = [2u8; 32];
+        let observed = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9990);
+        let req = DirectoryRequest {
+            kind: KIND_DIRECTORY.to_string(),
+            op: DirectoryOp::Register,
+            public_key: victim,
+            ttl_seconds: Some(60),
+            listen_port: Some(9990),
+        };
+        // Registrant authenticated as `requester` tries to register `victim`.
+        let resp = handle_register(&req, observed, requester, &r);
+        assert!(matches!(resp, DirectoryResponse::Error { .. }));
+        // Neither key ends up in the registry.
+        assert!(r.lookup(&victim).is_none());
+        assert!(r.lookup(&requester).is_none());
+    }
+
+    #[test]
+    fn register_is_bound_to_requester_identity_not_body_key() {
+        let r = registry();
+        let requester = [3u8; 32];
+        let observed = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 4444);
+        let req = DirectoryRequest {
+            kind: KIND_DIRECTORY.to_string(),
+            op: DirectoryOp::Register,
+            public_key: requester,
+            ttl_seconds: Some(60),
+            listen_port: Some(9990),
+        };
+        let resp = handle_register(&req, observed, requester, &r);
+        assert!(matches!(resp, DirectoryResponse::Registered { .. }));
+        assert!(r.lookup(&requester).is_some());
+    }
+
+    #[test]
+    fn register_rejects_new_keys_once_registry_is_full() {
+        let r = registry();
+        let addr: SocketAddr = "127.0.0.1:9990".parse().unwrap();
+        // Fill to capacity with live entries.
+        for i in 0..MAX_REGISTRY_ENTRIES {
+            let mut key = [0u8; 32];
+            key[0] = (i & 0xff) as u8;
+            key[1] = (i >> 8) as u8;
+            assert!(r.register(key, addr, Duration::from_secs(600)));
+        }
+        assert_eq!(r.size(), MAX_REGISTRY_ENTRIES);
+        // A brand-new key is refused.
+        assert!(!r.register([0xffu8; 32], addr, Duration::from_secs(600)));
+        // Refreshing an existing key still works.
+        let mut existing = [0u8; 32];
+        existing[0] = 1;
+        assert!(r.register(existing, addr, Duration::from_secs(600)));
     }
 
     #[test]
