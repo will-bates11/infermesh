@@ -18,6 +18,12 @@ pub struct OllamaChatRequest {
     /// API has no equivalent and ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<serde_json::Value>,
+    /// OpenAI `stream_options` (e.g. `{"include_usage": true}`), carried as
+    /// raw JSON so the OpenAI-compatible backend can ask the upstream server
+    /// to emit a final usage chunk. Ollama reports token counts natively and
+    /// ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -58,6 +64,10 @@ pub struct OllamaGenerateRequest {
     pub system: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<OllamaOptions>,
+    /// OpenAI `stream_options`, carried as raw JSON for the OpenAI-compatible
+    /// backend. Ignored by the native Ollama backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -180,6 +180,25 @@ fn compute_repeat_penalty(
     Some(1.0 + combined)
 }
 
+/// Build the upstream `stream_options` payload when the client requested
+/// usage on a streaming request. Only emitted for streaming requests with
+/// `include_usage == true`, mirroring how OpenAI-compatible servers gate the
+/// final usage chunk. Carried as raw JSON; the Ollama backend ignores it.
+fn forward_stream_options(
+    stream: bool,
+    stream_options: &Option<StreamOptions>,
+) -> Option<serde_json::Value> {
+    let include_usage = stream_options
+        .as_ref()
+        .and_then(|o| o.include_usage)
+        .unwrap_or(false);
+    if stream && include_usage {
+        Some(serde_json::json!({ "include_usage": true }))
+    } else {
+        None
+    }
+}
+
 /// Build Ollama options from common OpenAI parameters
 fn build_options(
     temperature: Option<f64>,
@@ -259,6 +278,7 @@ pub fn chat_request_to_ollama(req: &ChatCompletionRequest, stream: bool) -> Olla
         // Carried for backends that understand it (the OpenAI-compatible
         // backend); the Ollama backend has no tool_choice concept.
         tool_choice: req.tool_choice.clone(),
+        stream_options: forward_stream_options(stream, &req.stream_options),
     }
 }
 
@@ -344,6 +364,7 @@ pub fn completion_request_to_ollama(
             req.presence_penalty,
             req.frequency_penalty,
         ),
+        stream_options: forward_stream_options(stream, &req.stream_options),
     }
 }
 
@@ -927,6 +948,69 @@ mod tests {
         let req = make_chat_req("m", vec![make_chat_msg("user", "hi")], false);
         let ollama = chat_request_to_ollama(&req, false);
         assert!(ollama.messages[0].tool_calls.is_none());
+    }
+
+    #[test]
+    fn stream_options_forwarded_for_streaming_usage_request() {
+        let mut req = make_chat_req("m", vec![make_chat_msg("user", "hi")], true);
+        req.stream_options = Some(StreamOptions {
+            include_usage: Some(true),
+        });
+        let ollama = chat_request_to_ollama(&req, true);
+        assert_eq!(
+            ollama.stream_options,
+            Some(serde_json::json!({ "include_usage": true }))
+        );
+    }
+
+    #[test]
+    fn stream_options_not_forwarded_unless_streaming_with_include_usage() {
+        // include_usage = false
+        let mut req = make_chat_req("m", vec![make_chat_msg("user", "hi")], true);
+        req.stream_options = Some(StreamOptions {
+            include_usage: Some(false),
+        });
+        assert!(chat_request_to_ollama(&req, true).stream_options.is_none());
+
+        // streaming but no stream_options at all
+        let req2 = make_chat_req("m", vec![make_chat_msg("user", "hi")], true);
+        assert!(chat_request_to_ollama(&req2, true).stream_options.is_none());
+
+        // include_usage = true but the request is non-streaming
+        let mut req3 = make_chat_req("m", vec![make_chat_msg("user", "hi")], false);
+        req3.stream_options = Some(StreamOptions {
+            include_usage: Some(true),
+        });
+        assert!(
+            chat_request_to_ollama(&req3, false)
+                .stream_options
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn completion_stream_options_forwarded() {
+        let req = CompletionRequest {
+            model: "m".to_string(),
+            prompt: "hi".to_string(),
+            stream: Some(true),
+            temperature: None,
+            top_p: None,
+            n: None,
+            max_tokens: None,
+            stop: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            user: None,
+            stream_options: Some(StreamOptions {
+                include_usage: Some(true),
+            }),
+        };
+        let ollama = completion_request_to_ollama(&req, true);
+        assert_eq!(
+            ollama.stream_options,
+            Some(serde_json::json!({ "include_usage": true }))
+        );
     }
 
     #[test]

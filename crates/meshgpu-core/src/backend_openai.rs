@@ -419,6 +419,10 @@ struct OpenAiChatRequest {
     /// "required" / a specific function object).
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<serde_json::Value>,
+    /// `stream_options` (e.g. `{"include_usage": true}`), forwarded so the
+    /// upstream server emits a final usage chunk for streaming requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -444,6 +448,10 @@ struct OpenAiCompletionRequest {
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stop: Option<Vec<String>>,
+    /// `stream_options` forwarded so the upstream server emits a final usage
+    /// chunk for streaming requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<serde_json::Value>,
 }
 
 // ── Translation helpers ──
@@ -466,6 +474,7 @@ fn ollama_chat_to_openai(req: &OllamaChatRequest) -> OpenAiChatRequest {
         stop: req.options.as_ref().and_then(|o| o.stop.clone()),
         tools: req.tools.clone(),
         tool_choice: req.tool_choice.clone(),
+        stream_options: req.stream_options.clone(),
     }
 }
 
@@ -524,6 +533,7 @@ fn ollama_generate_to_openai(req: &OllamaGenerateRequest) -> OpenAiCompletionReq
         top_p: req.options.as_ref().and_then(|o| o.top_p),
         max_tokens: req.options.as_ref().and_then(|o| o.num_predict),
         stop: req.options.as_ref().and_then(|o| o.stop.clone()),
+        stream_options: req.stream_options.clone(),
     }
 }
 
@@ -608,7 +618,11 @@ where
         let mut last_usage: Option<OpenAiUsage> = None;
         // Accumulated (name, arguments) per tool-call index.
         let mut tool_parts: Vec<(String, String)> = Vec::new();
-        let mut finished = false;
+        // Captured from the finish_reason chunk; the terminal line is deferred
+        // until [DONE]/stream end so a trailing usage-only chunk (which OpenAI
+        // sends after finish_reason when stream_options.include_usage is set)
+        // is still folded into the token counts.
+        let mut done_reason: Option<String> = None;
         tokio::pin!(upstream);
         while let Some(chunk) = upstream.next().await {
             let chunk = match chunk {
@@ -630,22 +644,16 @@ where
                 }
                 let payload = line[5..].trim();
                 if payload == "[DONE]" {
-                    if !finished {
-                        let mut out = serde_json::to_vec(&chat_terminal_line(
-                            &model,
-                            ollama_tool_calls_from_parts(&tool_parts),
-                            "stop",
-                            last_usage.as_ref(),
-                        ))
-                        .map_err(std::io::Error::other)?;
-                        out.push(b'\n');
-                        yield Ok(Bytes::from(out));
-                    }
+                    let mut out = serde_json::to_vec(&chat_terminal_line(
+                        &model,
+                        ollama_tool_calls_from_parts(&tool_parts),
+                        done_reason.as_deref().unwrap_or("stop"),
+                        last_usage.as_ref(),
+                    ))
+                    .map_err(std::io::Error::other)?;
+                    out.push(b'\n');
+                    yield Ok(Bytes::from(out));
                     return;
-                }
-                // Once terminated, ignore any trailing data events until [DONE].
-                if finished {
-                    continue;
                 }
                 let chunk: OpenAiChatChunk = match serde_json::from_str(payload) {
                     Ok(c) => c,
@@ -702,35 +710,25 @@ where
                     yield Ok(Bytes::from(out));
                 }
 
-                // The finish_reason chunk produces the single terminal line.
+                // Remember the finish reason but defer the terminal line so a
+                // later usage-only chunk can still contribute token counts.
                 if let Some(reason) = finish_reason {
-                    finished = true;
-                    let mut out = serde_json::to_vec(&chat_terminal_line(
-                        &model,
-                        ollama_tool_calls_from_parts(&tool_parts),
-                        &reason,
-                        last_usage.as_ref(),
-                    ))
-                    .map_err(std::io::Error::other)?;
-                    out.push(b'\n');
-                    yield Ok(Bytes::from(out));
+                    done_reason = Some(reason);
                 }
             }
         }
 
-        // Stream closed without an explicit finish_reason or [DONE]: still
-        // emit a terminal line so downstream sees a clean termination.
-        if !finished {
-            let mut out = serde_json::to_vec(&chat_terminal_line(
-                &model,
-                ollama_tool_calls_from_parts(&tool_parts),
-                "stop",
-                last_usage.as_ref(),
-            ))
-            .map_err(std::io::Error::other)?;
-            out.push(b'\n');
-            yield Ok(Bytes::from(out));
-        }
+        // Stream closed without a [DONE] sentinel: still emit one terminal
+        // line so downstream sees a clean termination.
+        let mut out = serde_json::to_vec(&chat_terminal_line(
+            &model,
+            ollama_tool_calls_from_parts(&tool_parts),
+            done_reason.as_deref().unwrap_or("stop"),
+            last_usage.as_ref(),
+        ))
+        .map_err(std::io::Error::other)?;
+        out.push(b'\n');
+        yield Ok(Bytes::from(out));
     }
 }
 
@@ -766,7 +764,7 @@ where
     stream! {
         let mut buffer: Vec<u8> = Vec::new();
         let mut last_usage: Option<OpenAiUsage> = None;
-        let mut finished = false;
+        let mut done_reason: Option<String> = None;
         tokio::pin!(upstream);
         while let Some(chunk) = upstream.next().await {
             let chunk = match chunk {
@@ -784,20 +782,15 @@ where
                 }
                 let payload = line[5..].trim();
                 if payload == "[DONE]" {
-                    if !finished {
-                        let mut out = serde_json::to_vec(&generate_terminal_line(
-                            &model,
-                            "stop",
-                            last_usage.as_ref(),
-                        ))
-                        .map_err(std::io::Error::other)?;
-                        out.push(b'\n');
-                        yield Ok(Bytes::from(out));
-                    }
+                    let mut out = serde_json::to_vec(&generate_terminal_line(
+                        &model,
+                        done_reason.as_deref().unwrap_or("stop"),
+                        last_usage.as_ref(),
+                    ))
+                    .map_err(std::io::Error::other)?;
+                    out.push(b'\n');
+                    yield Ok(Bytes::from(out));
                     return;
-                }
-                if finished {
-                    continue;
                 }
                 let chunk: OpenAiCompletionChunk = match serde_json::from_str(payload) {
                     Ok(c) => c,
@@ -827,30 +820,22 @@ where
                     yield Ok(Bytes::from(out));
                 }
 
+                // Defer the terminal line so a later usage-only chunk still
+                // contributes token counts.
                 if let Some(reason) = finish_reason {
-                    finished = true;
-                    let mut out = serde_json::to_vec(&generate_terminal_line(
-                        &model,
-                        &reason,
-                        last_usage.as_ref(),
-                    ))
-                    .map_err(std::io::Error::other)?;
-                    out.push(b'\n');
-                    yield Ok(Bytes::from(out));
+                    done_reason = Some(reason);
                 }
             }
         }
 
-        if !finished {
-            let mut out = serde_json::to_vec(&generate_terminal_line(
-                &model,
-                "stop",
-                last_usage.as_ref(),
-            ))
-            .map_err(std::io::Error::other)?;
-            out.push(b'\n');
-            yield Ok(Bytes::from(out));
-        }
+        let mut out = serde_json::to_vec(&generate_terminal_line(
+            &model,
+            done_reason.as_deref().unwrap_or("stop"),
+            last_usage.as_ref(),
+        ))
+        .map_err(std::io::Error::other)?;
+        out.push(b'\n');
+        yield Ok(Bytes::from(out));
     }
 }
 
@@ -895,6 +880,7 @@ mod tests {
             }),
             tools: None,
             tool_choice: None,
+            stream_options: None,
         };
         let oa = ollama_chat_to_openai(&req);
         assert_eq!(oa.model, "m");
@@ -940,6 +926,7 @@ mod tests {
             options: None,
             tools: None,
             tool_choice: None,
+            stream_options: None,
         }
     }
 
@@ -1014,6 +1001,17 @@ mod tests {
         req.tool_choice = Some(serde_json::json!("required"));
         let oa = ollama_chat_to_openai(&req);
         assert_eq!(oa.tool_choice, Some(serde_json::json!("required")));
+    }
+
+    #[test]
+    fn chat_translation_forwards_stream_options() {
+        let mut req = user_message("hi", None);
+        req.stream_options = Some(serde_json::json!({ "include_usage": true }));
+        let oa = ollama_chat_to_openai(&req);
+        assert_eq!(
+            oa.stream_options,
+            Some(serde_json::json!({ "include_usage": true }))
+        );
     }
 
     #[test]
@@ -1150,6 +1148,40 @@ mod tests {
         assert_eq!(lines.iter().filter(|l| l.done).count(), 1);
         let content: String = lines.iter().map(|l| l.message.content.as_str()).collect();
         assert_eq!(content, "hi");
+    }
+
+    #[tokio::test]
+    async fn streaming_chat_folds_in_trailing_usage_chunk() {
+        // OpenAI sends usage in a separate chunk *after* the finish_reason
+        // chunk (when stream_options.include_usage is set), before [DONE].
+        // The terminal line must reflect those token counts, not zero.
+        let input = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let lines = drive_chat_sse(input).await;
+        let done: Vec<_> = lines.iter().filter(|l| l.done).collect();
+        assert_eq!(done.len(), 1, "exactly one terminal line");
+        assert_eq!(done[0].prompt_eval_count, Some(7));
+        assert_eq!(done[0].eval_count, Some(3));
+        assert_eq!(done[0].done_reason.as_deref(), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn streaming_generate_folds_in_trailing_usage_chunk() {
+        let input = concat!(
+            "data: {\"choices\":[{\"text\":\"hi\",\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":4}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let lines = drive_generate_sse(input).await;
+        let done: Vec<_> = lines.iter().filter(|l| l.done).collect();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].prompt_eval_count, Some(11));
+        assert_eq!(done[0].eval_count, Some(4));
     }
 
     #[tokio::test]

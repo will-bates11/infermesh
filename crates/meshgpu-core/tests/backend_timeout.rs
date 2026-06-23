@@ -50,6 +50,7 @@ async fn streaming_generation_outlives_the_total_timeout() {
         stream: true,
         system: None,
         options: None,
+        stream_options: None,
     };
     let mut stream = backend.generate(&req).await.expect("request should start");
 
