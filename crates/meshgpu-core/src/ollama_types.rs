@@ -12,6 +12,12 @@ pub struct OllamaChatRequest {
     /// Tool definitions forwarded from OpenAI-format requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<serde_json::Value>,
+    /// Tool-choice directive forwarded from OpenAI-format requests
+    /// ("none" / "auto" / "required" / a specific function object). Carried
+    /// here so the OpenAI-compatible backend can forward it; Ollama's native
+    /// API has no equivalent and ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

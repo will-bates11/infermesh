@@ -230,7 +230,9 @@ pub fn chat_request_to_ollama(req: &ChatCompletionRequest, stream: bool) -> Olla
                 role: m.role.clone(),
                 content,
                 images,
-                tool_calls: None,
+                // Preserve a prior assistant turn's tool calls so multi-turn
+                // tool conversations keep their history when replayed.
+                tool_calls: openai_tool_calls_to_ollama(m.tool_calls.as_deref()),
             }
         })
         .collect();
@@ -254,7 +256,32 @@ pub fn chat_request_to_ollama(req: &ChatCompletionRequest, stream: bool) -> Olla
             req.frequency_penalty,
         ),
         tools,
+        // Carried for backends that understand it (the OpenAI-compatible
+        // backend); the Ollama backend has no tool_choice concept.
+        tool_choice: req.tool_choice.clone(),
     }
+}
+
+/// Convert OpenAI `ToolCall`s into Ollama's message `tool_calls` shape
+/// (`[{function:{name, arguments}}]`). OpenAI stringifies `arguments`; Ollama
+/// expects the object, so we parse it back (falling back to the raw string if
+/// it is not valid JSON). Returns None when there are no tool calls.
+pub fn openai_tool_calls_to_ollama(calls: Option<&[ToolCall]>) -> Option<Vec<serde_json::Value>> {
+    let calls = calls?;
+    if calls.is_empty() {
+        return None;
+    }
+    let out: Vec<serde_json::Value> = calls
+        .iter()
+        .map(|c| {
+            let arguments = serde_json::from_str::<serde_json::Value>(&c.function.arguments)
+                .unwrap_or_else(|_| serde_json::Value::String(c.function.arguments.clone()));
+            serde_json::json!({
+                "function": { "name": c.function.name, "arguments": arguments }
+            })
+        })
+        .collect();
+    Some(out)
 }
 
 /// Convert Ollama chat response -> OpenAI non-streaming response
@@ -850,6 +877,73 @@ mod tests {
         assert!(ollama_tool_calls_to_openai(None).is_none());
         let empty: Vec<serde_json::Value> = vec![];
         assert!(ollama_tool_calls_to_openai(Some(&empty)).is_none());
+    }
+
+    #[test]
+    fn tool_choice_forwarded_to_ollama_request() {
+        let mut req = make_chat_req("m", vec![make_chat_msg("user", "hi")], false);
+        let choice = serde_json::json!({"type": "function", "function": {"name": "f"}});
+        req.tool_choice = Some(choice.clone());
+        let ollama = chat_request_to_ollama(&req, false);
+        assert_eq!(ollama.tool_choice, Some(choice));
+    }
+
+    #[test]
+    fn tool_choice_absent_stays_none() {
+        let req = make_chat_req("m", vec![make_chat_msg("user", "hi")], false);
+        let ollama = chat_request_to_ollama(&req, false);
+        assert!(ollama.tool_choice.is_none());
+    }
+
+    #[test]
+    fn assistant_tool_calls_history_translated_to_ollama_shape() {
+        let assistant = ChatMessage {
+            role: "assistant".to_string(),
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "call_1".to_string(),
+                call_type: "function".to_string(),
+                function: ToolCallFunction {
+                    name: "get_weather".to_string(),
+                    // OpenAI sends arguments as a JSON string.
+                    arguments: "{\"location\":\"Paris\"}".to_string(),
+                },
+            }]),
+        };
+        let req = make_chat_req("m", vec![assistant], false);
+        let ollama = chat_request_to_ollama(&req, false);
+        let calls = ollama.messages[0]
+            .tool_calls
+            .as_ref()
+            .expect("assistant tool-call history must be preserved");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        // arguments parsed back into an object (not the raw string).
+        assert_eq!(calls[0]["function"]["arguments"]["location"], "Paris");
+    }
+
+    #[test]
+    fn user_message_without_tool_calls_stays_none() {
+        let req = make_chat_req("m", vec![make_chat_msg("user", "hi")], false);
+        let ollama = chat_request_to_ollama(&req, false);
+        assert!(ollama.messages[0].tool_calls.is_none());
+    }
+
+    #[test]
+    fn assistant_tool_calls_round_trip_preserves_name_and_arguments() {
+        // OpenAI -> Ollama (this fix) -> OpenAI (existing path) must be lossless.
+        let original = ToolCall {
+            id: "x".to_string(),
+            call_type: "function".to_string(),
+            function: ToolCallFunction {
+                name: "f".to_string(),
+                arguments: "{\"a\":1}".to_string(),
+            },
+        };
+        let ollama = openai_tool_calls_to_ollama(Some(&[original])).unwrap();
+        let back = ollama_tool_calls_to_openai(Some(&ollama)).unwrap();
+        assert_eq!(back[0].function.name, "f");
+        assert_eq!(back[0].function.arguments, "{\"a\":1}");
     }
 
     #[test]
