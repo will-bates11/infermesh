@@ -13,11 +13,11 @@ use quinn::{Connection, Endpoint};
 use rand::seq::SliceRandom;
 use rustls::pki_types::CertificateDer;
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
 
@@ -84,6 +84,18 @@ pub struct Mesh {
     /// stable per key. In-memory only; directory abuse is a live-traffic
     /// concern, so there is no restart-survival requirement here.
     directory_rate_limiter: Arc<meshgpu_core::trust::RateLimiter>,
+    /// Peer keys this node has registered with as a rendezvous. Only a
+    /// `PunchHint` pushed over a connection from one of these peers is
+    /// honored; a hint from any other connected peer is dropped. This
+    /// closes the `--no-tofu` allowlist bypass where any admitted peer
+    /// could otherwise force us to trust an arbitrary key and dial an
+    /// arbitrary address.
+    rendezvous_keys: Arc<PlRwLock<HashSet<[u8; 32]>>>,
+    /// Short-lived admission grants for hole-punch requesters, shared with
+    /// the TLS client-cert verifier. A brokered punch records its expected
+    /// requester here (with an expiry) instead of in `trusted_keys`, so a
+    /// failed or unused punch leaves no permanent trust grant.
+    pending_punch_keys: transport::PendingPunchKeys,
 }
 
 /// How often the directory registry is pruned of expired entries when a
@@ -143,6 +155,37 @@ fn spawn_rate_limiter_flusher(rate_limiter: Arc<meshgpu_core::trust::RateLimiter
     });
 }
 
+/// How long a rendezvous-brokered punch grant admits the expected
+/// requester. Long enough for the simultaneous-open QUIC handshake to
+/// complete on slow links, short enough that a stale grant does not linger.
+const PUNCH_ADMIT_WINDOW: Duration = Duration::from_secs(30);
+
+/// Extract a connected peer's Ed25519 public key from its QUIC mTLS cert.
+/// Returns `None` when no peer identity is present or the cert cannot be
+/// parsed; callers treat that as "cannot authenticate this connection".
+fn connection_peer_key(conn: &Connection) -> Option<[u8; 32]> {
+    conn.peer_identity().and_then(|certs: Box<dyn std::any::Any>| {
+        let certs = certs.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+        certs.first().and_then(NodeCert::extract_public_key)
+    })
+}
+
+/// Whether an address is one a remote rendezvous must never steer us
+/// toward dialing: loopback, unspecified, or link-local. Private LAN
+/// ranges are intentionally allowed because same-LAN meshes are a primary
+/// use case; the guard only fires when the brokering rendezvous is itself
+/// remote (a local rendezvous legitimately reports loopback in tests and
+/// single-host setups).
+fn is_punch_target_forbidden_from_remote(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            // fe80::/10 is the IPv6 link-local block.
+            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum StreamKind {
     Relay,
@@ -191,17 +234,36 @@ fn classify_incoming_stream(data: &[u8]) -> Option<StreamKind> {
     }
 }
 
-/// Handle a `PunchHint` that the rendezvous pushed to us. Parses the hint,
-/// pre-trusts the requester's public key so the inbound TLS handshake
-/// will admit them even under `--no-tofu`, and immediately initiates an
-/// outbound `connect_with` toward the requester. The outbound packet is
-/// what creates our local NAT binding; the requester is simultaneously
-/// doing the same in the other direction. Whichever direction's
-/// handshake completes first wins; the loser times out harmlessly.
+/// Handle a `PunchHint` that a rendezvous pushed to us. Authenticates the
+/// pusher, sanity-checks the brokered address, grants the requester a
+/// short-lived admission window, and initiates an outbound `connect_with`
+/// toward the requester. The outbound packet is what creates our local NAT
+/// binding; the requester is simultaneously doing the same in the other
+/// direction. Whichever direction's handshake completes first wins; the
+/// loser times out harmlessly.
+///
+/// `pusher_key` is the mTLS-verified identity of the peer that pushed this
+/// hint and `pusher_addr` is its observed remote address. A hint is only
+/// honored when `pusher_key` is a peer we registered with as a rendezvous
+/// (`Mesh::register_with_rendezvous`); otherwise any already-admitted peer
+/// could force us to trust an arbitrary key and dial an arbitrary host.
 async fn handle_punch_hint(
     mesh: Arc<Mesh>,
     data: &[u8],
+    pusher_key: [u8; 32],
+    pusher_addr: SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Only a peer we explicitly registered with as a rendezvous may broker
+    // a punch. This is the authentication the previous unconditional
+    // pre-trust lacked.
+    if !mesh.rendezvous_keys.read().contains(&pusher_key) {
+        tracing::warn!(
+            pusher = %bs58::encode(&pusher_key[..8]).into_string(),
+            "ignoring punch hint from a peer that is not a registered rendezvous",
+        );
+        return Ok(());
+    }
+
     let pos = data.iter().position(|&b| b == b'\n').unwrap_or(data.len());
     let hint: crate::directory::PunchHint = serde_json::from_slice(&data[..pos])?;
     let requester_addr: SocketAddr =
@@ -211,16 +273,44 @@ async fn handle_punch_hint(
                 Box::<dyn std::error::Error + Send + Sync>::from(e.to_string())
             })?;
 
+    // Refuse to be steered at loopback/link-local/unspecified addresses by a
+    // remote rendezvous (an SSRF-style forced dial at internal services). A
+    // local rendezvous legitimately brokers loopback targets, so the guard
+    // only applies when the pusher itself is remote.
+    if !pusher_addr.ip().is_loopback()
+        && is_punch_target_forbidden_from_remote(&requester_addr.ip())
+    {
+        tracing::warn!(
+            requester_addr = %requester_addr,
+            pusher_addr = %pusher_addr,
+            "ignoring punch hint: remote rendezvous brokered a non-routable target address",
+        );
+        return Ok(());
+    }
+
     tracing::info!(
         requester_addr = %requester_addr,
         fingerprint = %bs58::encode(&hint.requester_public_key[..8]).into_string(),
         "received punch hint; opening outbound NAT binding"
     );
 
-    // Pre-trust the requester so the inbound TLS handshake admits.
-    // Even under --no-tofu this is the gate; the requester's pubkey is
-    // supplied by the rendezvous, which is itself a trusted peer.
-    mesh.trusted_keys.write().insert(hint.requester_public_key);
+    // Grant the requester a short-lived admission window so the inbound TLS
+    // handshake is accepted even under --no-tofu, WITHOUT polluting the
+    // permanent trusted set. The grant expires on its own; we also remove
+    // it explicitly when the window closes so a failed punch leaves nothing
+    // behind. A successful handshake promotes the peer through the normal
+    // connect path, which is what makes the trust durable.
+    let expiry = Instant::now() + PUNCH_ADMIT_WINDOW;
+    mesh.pending_punch_keys
+        .write()
+        .insert(hint.requester_public_key, expiry);
+
+    let pending = Arc::clone(&mesh.pending_punch_keys);
+    let requester_key = hint.requester_public_key;
+    tokio::spawn(async move {
+        tokio::time::sleep(PUNCH_ADMIT_WINDOW).await;
+        pending.write().remove(&requester_key);
+    });
 
     // Spawn an outbound connect_with toward the requester. The spawn
     // detaches because we don't care about the result on the caller
@@ -322,6 +412,8 @@ impl Mesh {
         trust_policy: Option<Arc<meshgpu_core::trust::TrustPolicy>>,
     ) -> Result<Self, transport::TransportError> {
         let trusted_keys: transport::TrustedKeys = Arc::new(PlRwLock::new(HashSet::new()));
+        let pending_punch_keys: transport::PendingPunchKeys =
+            Arc::new(PlRwLock::new(HashMap::new()));
         let accept_any_flag = Arc::new(AtomicBool::new(accept_any));
         let node_cert = Arc::new(
             NodeCert::generate(&identity)
@@ -330,6 +422,7 @@ impl Mesh {
         let server_config = transport::build_server_config(
             &node_cert,
             Arc::clone(&trusted_keys),
+            Arc::clone(&pending_punch_keys),
             Arc::clone(&accept_any_flag),
         )?;
         let endpoint = transport::create_endpoint(bind_addr, server_config).await?;
@@ -379,6 +472,8 @@ impl Mesh {
                 .unwrap_or_else(|| Arc::new(meshgpu_core::trust::TrustPolicy::allow_all())),
             rate_limiter,
             directory_rate_limiter: Arc::new(meshgpu_core::trust::RateLimiter::new()),
+            rendezvous_keys: Arc::new(PlRwLock::new(HashSet::new())),
+            pending_punch_keys,
         })
     }
 
@@ -394,6 +489,44 @@ impl Mesh {
         // accumulates never-looked-up registrations stays bounded.
         spawn_directory_pruner(Arc::clone(&r));
         r
+    }
+
+    /// Register this node's identity with a peer acting as a rendezvous and
+    /// remember that peer as a trusted rendezvous. Only after this call does
+    /// the node honor `PunchHint`s pushed over that connection, so callers
+    /// must register before expecting to be brokered.
+    ///
+    /// Requires an already-open connection to `rendezvous_key` (redeem a
+    /// direct invite to the rendezvous first). Returns the TTL the directory
+    /// granted so the caller can schedule its next refresh.
+    pub async fn register_with_rendezvous(
+        &self,
+        rendezvous_key: [u8; 32],
+        listen_port: Option<u16>,
+        ttl_seconds: u32,
+    ) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
+        let conn = {
+            let snapshot = self.peers_snapshot().await;
+            snapshot
+                .get(&rendezvous_key)
+                .map(|p| p.connection.clone())
+                .ok_or_else(|| {
+                    Box::<dyn std::error::Error + Send + Sync>::from(
+                        "no open connection to the rendezvous; redeem a direct invite to it first",
+                    )
+                })?
+        };
+        let granted = crate::directory::send_register(
+            &conn,
+            self.identity.public_key_bytes(),
+            listen_port,
+            ttl_seconds,
+        )
+        .await?;
+        // Trust this peer to broker punches to us only after a successful
+        // registration round-trip.
+        self.rendezvous_keys.write().insert(rendezvous_key);
+        Ok(granted)
     }
 
     /// Closure the directory handler calls to resolve a registered peer's
@@ -500,6 +633,7 @@ impl Mesh {
                 match connection.accept_bi().await {
                     Ok((send, mut recv)) => {
                         let mesh_clone = Arc::clone(&mesh);
+                        let conn_for_hint = connection.clone();
                         tokio::spawn(async move {
                             let data = match recv.read_to_end(relay::MAX_RELAY_BYTES).await {
                                 Ok(d) => d,
@@ -521,7 +655,17 @@ impl Mesh {
                                 }
                             };
                             if matches!(kind, StreamKind::PunchHint) {
-                                if let Err(e) = handle_punch_hint(mesh_clone, &data).await {
+                                let Some(pusher_key) = connection_peer_key(&conn_for_hint) else {
+                                    tracing::warn!(
+                                        "dropping pushed punch hint: could not extract pusher identity",
+                                    );
+                                    return;
+                                };
+                                let pusher_addr = conn_for_hint.remote_address();
+                                if let Err(e) =
+                                    handle_punch_hint(mesh_clone, &data, pusher_key, pusher_addr)
+                                        .await
+                                {
                                     tracing::warn!(error = %e, "error handling pushed punch hint");
                                 }
                                 return;
@@ -709,8 +853,18 @@ impl Mesh {
                             };
 
                             if matches!(kind, StreamKind::PunchHint) {
+                                let Some(pusher_key) = connection_peer_key(&conn_clone) else {
+                                    tracing::warn!(
+                                        remote_addr = %remote_addr,
+                                        "dropping punch hint: could not extract pusher identity",
+                                    );
+                                    return;
+                                };
                                 let target_mesh = Arc::clone(&mesh_clone);
-                                if let Err(e) = handle_punch_hint(target_mesh, &data).await {
+                                if let Err(e) =
+                                    handle_punch_hint(target_mesh, &data, pusher_key, remote_addr)
+                                        .await
+                                {
                                     tracing::warn!(
                                         error = %e,
                                         "error handling punch hint",
@@ -1208,5 +1362,51 @@ mod stream_classification_tests {
     fn invalid_json_returns_none() {
         let data = b"not json\n".to_vec();
         assert_eq!(classify_incoming_stream(&data), None);
+    }
+}
+
+#[cfg(test)]
+mod punch_guard_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn loopback_and_unspecified_and_link_local_are_forbidden() {
+        assert!(is_punch_target_forbidden_from_remote(&IpAddr::V4(
+            Ipv4Addr::LOCALHOST
+        )));
+        assert!(is_punch_target_forbidden_from_remote(&IpAddr::V4(
+            Ipv4Addr::UNSPECIFIED
+        )));
+        // 169.254.0.0/16 link-local.
+        assert!(is_punch_target_forbidden_from_remote(&IpAddr::V4(
+            Ipv4Addr::new(169, 254, 1, 2)
+        )));
+        assert!(is_punch_target_forbidden_from_remote(&IpAddr::V6(
+            Ipv6Addr::LOCALHOST
+        )));
+        assert!(is_punch_target_forbidden_from_remote(&IpAddr::V6(
+            Ipv6Addr::UNSPECIFIED
+        )));
+        // fe80::/10 link-local.
+        assert!(is_punch_target_forbidden_from_remote(&IpAddr::V6(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)
+        )));
+    }
+
+    #[test]
+    fn public_and_private_lan_targets_are_allowed() {
+        // Public address brokered by a remote rendezvous: fine.
+        assert!(!is_punch_target_forbidden_from_remote(&IpAddr::V4(
+            Ipv4Addr::new(203, 0, 113, 7)
+        )));
+        // Private LAN ranges must stay allowed; same-LAN meshes are a
+        // primary use case for hole punching.
+        assert!(!is_punch_target_forbidden_from_remote(&IpAddr::V4(
+            Ipv4Addr::new(192, 168, 1, 50)
+        )));
+        assert!(!is_punch_target_forbidden_from_remote(&IpAddr::V4(
+            Ipv4Addr::new(10, 0, 0, 9)
+        )));
     }
 }

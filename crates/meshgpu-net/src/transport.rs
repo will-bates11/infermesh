@@ -6,17 +6,26 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Shared trust-set type used by the verifier and the mesh manager.
 /// `parking_lot::RwLock` is used so the verifier (called inside rustls' TLS
 /// handshake) cannot deadlock on poisoning and so reads are cheap.
 pub type TrustedKeys = Arc<RwLock<HashSet<[u8; 32]>>>;
+
+/// Short-lived, single-use admission grants for hole-punching, keyed by the
+/// expected requester's Ed25519 public key with a wall-clock expiry. A
+/// rendezvous-brokered PunchHint records its requester here instead of in the
+/// permanent `TrustedKeys` set, so an unused or failed punch never leaves a
+/// lasting trust grant and the `--no-tofu` allowlist is not widened beyond the
+/// punch window. The client-cert verifier consults this in addition to
+/// `TrustedKeys`.
+pub type PendingPunchKeys = Arc<RwLock<HashMap<[u8; 32], Instant>>>;
 
 #[derive(Error, Debug)]
 pub enum TransportError {
@@ -44,10 +53,12 @@ pub enum TransportError {
 pub fn build_server_config(
     node_cert: &NodeCert,
     trusted_keys: TrustedKeys,
+    pending_punch_keys: PendingPunchKeys,
     accept_any: Arc<AtomicBool>,
 ) -> Result<quinn::ServerConfig, TransportError> {
     let client_verifier = Arc::new(TrustedClientsVerifier {
         trusted_keys,
+        pending_punch_keys,
         accept_any,
     });
     let mut tls_config = rustls::ServerConfig::builder()
@@ -201,6 +212,7 @@ impl ServerCertVerifier for PeerKeyVerifier {
 #[derive(Debug)]
 struct TrustedClientsVerifier {
     trusted_keys: TrustedKeys,
+    pending_punch_keys: PendingPunchKeys,
     accept_any: Arc<AtomicBool>,
 }
 
@@ -220,6 +232,19 @@ impl ClientCertVerifier for TrustedClientsVerifier {
         })?;
 
         if self.trusted_keys.read().contains(&peer_key) {
+            return Ok(ClientCertVerified::assertion());
+        }
+
+        // A rendezvous-brokered punch may have pre-authorized this key for a
+        // short window. This grant is time-bounded and never persisted, so it
+        // admits the in-flight punch handshake without permanently widening
+        // the trust set (even under --no-tofu).
+        if self
+            .pending_punch_keys
+            .read()
+            .get(&peer_key)
+            .is_some_and(|expiry| *expiry > Instant::now())
+        {
             return Ok(ClientCertVerified::assertion());
         }
 

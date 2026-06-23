@@ -252,14 +252,11 @@ async fn test_mesh3r_invite_redeems_via_rendezvous() {
         .await
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    let snapshot = mesh_target.peers_snapshot().await;
-    let conn = snapshot
-        .values()
-        .find(|p| p.public_key == dir_key)
-        .unwrap()
-        .connection
-        .clone();
-    meshgpu_net::directory::send_register(&conn, target_key, Some(target_listen_port), 600)
+    // Register with the directory as our rendezvous. This both publishes our
+    // address and marks the directory as a rendezvous we will accept brokered
+    // PunchHints from.
+    mesh_target
+        .register_with_rendezvous(dir_key, Some(target_listen_port), 600)
         .await
         .unwrap();
 
@@ -349,18 +346,12 @@ async fn test_request_connect_brokers_simultaneous_open_punch() {
         .await
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    {
-        let snapshot = mesh_target.peers_snapshot().await;
-        let conn = snapshot
-            .values()
-            .find(|p| p.public_key == dir_key)
-            .unwrap()
-            .connection
-            .clone();
-        meshgpu_net::directory::send_register(&conn, target_key, Some(target_listen_port), 600)
-            .await
-            .unwrap();
-    }
+    // Register with the directory as our rendezvous so brokered PunchHints
+    // pushed over this connection are honored.
+    mesh_target
+        .register_with_rendezvous(dir_key, Some(target_listen_port), 600)
+        .await
+        .unwrap();
 
     // Requester peer. Also connects to the directory first so it can
     // issue RequestConnect over that trusted channel.
