@@ -164,10 +164,11 @@ const PUNCH_ADMIT_WINDOW: Duration = Duration::from_secs(30);
 /// Returns `None` when no peer identity is present or the cert cannot be
 /// parsed; callers treat that as "cannot authenticate this connection".
 fn connection_peer_key(conn: &Connection) -> Option<[u8; 32]> {
-    conn.peer_identity().and_then(|certs: Box<dyn std::any::Any>| {
-        let certs = certs.downcast::<Vec<CertificateDer<'static>>>().ok()?;
-        certs.first().and_then(NodeCert::extract_public_key)
-    })
+    conn.peer_identity()
+        .and_then(|certs: Box<dyn std::any::Any>| {
+            let certs = certs.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+            certs.first().and_then(NodeCert::extract_public_key)
+        })
 }
 
 /// Whether an address is one a remote rendezvous must never steer us

@@ -335,14 +335,8 @@ pub async fn handle_directory_stream(
         DirectoryOp::Register => handle_register(&request, remote_addr, requester_key, registry),
         DirectoryOp::Lookup => handle_lookup(&request, registry),
         DirectoryOp::RequestConnect => {
-            handle_request_connect(
-                &request,
-                remote_addr,
-                requester_key,
-                registry,
-                punch_pusher,
-            )
-            .await
+            handle_request_connect(&request, remote_addr, requester_key, registry, punch_pusher)
+                .await
         }
     };
     write_response(send, &response).await
@@ -450,11 +444,7 @@ fn handle_register(
     // directory observed. Falls back to the observed port if none given.
     let port = req.listen_port.unwrap_or_else(|| remote_addr.port());
     let addr = SocketAddr::new(remote_addr.ip(), port);
-    if !registry.register(
-        requester_key,
-        addr,
-        Duration::from_secs(ttl_seconds as u64),
-    ) {
+    if !registry.register(requester_key, addr, Duration::from_secs(ttl_seconds as u64)) {
         tracing::warn!(
             fingerprint = %short_fp(&requester_key),
             "directory: registry at capacity, rejecting registration",
