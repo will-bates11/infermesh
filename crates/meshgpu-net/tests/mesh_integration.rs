@@ -365,10 +365,7 @@ async fn test_punch_hint_from_non_rendezvous_peer_is_ignored() {
         "target must not dial an address supplied by a non-rendezvous peer",
     );
     assert!(
-        !mesh_target
-            .peers_snapshot()
-            .await
-            .contains_key(&victim_key),
+        !mesh_target.peers_snapshot().await.contains_key(&victim_key),
         "target must not connect to a key pushed by a non-rendezvous peer",
     );
 }
