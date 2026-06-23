@@ -415,6 +415,10 @@ struct OpenAiChatRequest {
     /// already carries the originating request's tools through as raw JSON.
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<serde_json::Value>,
+    /// Tool-choice directive, forwarded verbatim ("none" / "auto" /
+    /// "required" / a specific function object).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -461,6 +465,7 @@ fn ollama_chat_to_openai(req: &OllamaChatRequest) -> OpenAiChatRequest {
         max_tokens: req.options.as_ref().and_then(|o| o.num_predict),
         stop: req.options.as_ref().and_then(|o| o.stop.clone()),
         tools: req.tools.clone(),
+        tool_choice: req.tool_choice.clone(),
     }
 }
 
@@ -889,6 +894,7 @@ mod tests {
                 repeat_penalty: None,
             }),
             tools: None,
+            tool_choice: None,
         };
         let oa = ollama_chat_to_openai(&req);
         assert_eq!(oa.model, "m");
@@ -933,6 +939,7 @@ mod tests {
             stream: false,
             options: None,
             tools: None,
+            tool_choice: None,
         }
     }
 
@@ -999,6 +1006,14 @@ mod tests {
         req.tools = Some(tools.clone());
         let oa = ollama_chat_to_openai(&req);
         assert_eq!(oa.tools, Some(tools));
+    }
+
+    #[test]
+    fn chat_translation_forwards_tool_choice() {
+        let mut req = user_message("hi", None);
+        req.tool_choice = Some(serde_json::json!("required"));
+        let oa = ollama_chat_to_openai(&req);
+        assert_eq!(oa.tool_choice, Some(serde_json::json!("required")));
     }
 
     #[test]

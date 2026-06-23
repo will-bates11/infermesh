@@ -170,7 +170,7 @@ Create a chat completion. Supports both streaming and non-streaming modes. Reque
 | `n` | int | No | `1` | Number of completions. Values greater than `1` return `400 invalid_request_error` (only `1` is implemented). |
 | `user` | string | No | *(none)* | End-user identifier (passed through) |
 | `tools` | array | No | *(none)* | Tool/function definitions |
-| `tool_choice` | string or object | No | *(none)* | Tool choice mode |
+| `tool_choice` | string or object | No | *(none)* | Tool choice mode. Forwarded to OpenAI-compatible backends; the native Ollama backend has no equivalent and ignores it. |
 | `stream_options.include_usage` | bool | No | `false` | When `true` on a streaming request, emits a final SSE chunk with `choices: []` and a populated `usage` object before `[DONE]`. |
 
 ### Tool calls
