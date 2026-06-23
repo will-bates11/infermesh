@@ -23,6 +23,7 @@ All notable changes to MeshGPU are documented here.
 
 - `/v1/status` `node_name` field now correctly reflects the name set via `meshgpu init --name` instead of always returning the system hostname.
 - Directory service hardening: inbound directory operations (REGISTER / LOOKUP / RequestConnect) now require an authenticated client identity and are rate-limited per peer, closing a path that bypassed the relay trust policy and per-peer caps. REGISTER is bound to the requester's mTLS-verified key so a peer can no longer register an arbitrary victim key (registry poisoning). The directory registry is now pruned of expired entries on an interval and capped to a maximum number of live entries, bounding memory on long-running directory nodes.
+- Hole-punch hint hardening: a `PunchHint` is now honored only when pushed over a connection from a peer the node registered with as a rendezvous (`Mesh::register_with_rendezvous`), instead of from any already-connected peer. The brokered requester is admitted through a short-lived, self-expiring grant rather than being inserted permanently into the trusted-keys set, so a failed or unused punch no longer widens the `--no-tofu` allowlist. Hints from a remote rendezvous that point at loopback, unspecified, or link-local addresses are rejected to prevent SSRF-style forced dials at internal services.
 
 ### Removed
 
