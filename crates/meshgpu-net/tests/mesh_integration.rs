@@ -292,6 +292,87 @@ async fn test_mesh3r_invite_redeems_via_rendezvous() {
     assert!(names.iter().any(|n| n == "target"));
 }
 
+/// Security regression guard for the PunchHint hardening (#6). A peer that
+/// is merely connected, but is NOT a registered rendezvous, must not be able
+/// to use a pushed PunchHint to force the target into trusting an arbitrary
+/// key and dialing an arbitrary address. Before the fix the target acted on
+/// the hint unconditionally; now a hint from a non-rendezvous pusher is
+/// dropped. We prove this through observable behavior: the named "victim"
+/// node never sees the target dial it.
+#[tokio::test]
+async fn test_punch_hint_from_non_rendezvous_peer_is_ignored() {
+    init_crypto();
+
+    // The address the attacker will try to make the target dial.
+    let mesh_victim = make_mesh("victim").await;
+    let victim_addr = mesh_victim.local_addr();
+    let victim_key = mesh_victim.identity().public_key_bytes();
+    let mesh_victim = Arc::new(mesh_victim);
+    let victim_listener = Arc::clone(&mesh_victim);
+    tokio::spawn(async move {
+        victim_listener.accept_connections().await;
+    });
+
+    // Target admits inbound peers (TOFU) so the attacker can establish a
+    // connection at all, mirroring an admitted-but-untrusted peer or one
+    // accepted during the bootstrap window.
+    let mesh_target = make_mesh("target").await;
+    let target_addr = mesh_target.local_addr();
+    let target_key = mesh_target.identity().public_key_bytes();
+    let mesh_target = Arc::new(mesh_target);
+    let target_listener = Arc::clone(&mesh_target);
+    tokio::spawn(async move {
+        target_listener.accept_connections().await;
+    });
+
+    // Attacker connects to the target. The target never registered with the
+    // attacker as a rendezvous, so the attacker is not in target's
+    // rendezvous_keys.
+    let mesh_attacker = make_mesh("attacker").await;
+    let mesh_attacker = Arc::new(mesh_attacker);
+    let attacker_listener = Arc::clone(&mesh_attacker);
+    tokio::spawn(async move {
+        attacker_listener.accept_connections().await;
+    });
+    mesh_attacker
+        .connect_to_peer(&InviteData::new(target_addr, target_key))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    // Push a PunchHint over the attacker's connection naming the victim's
+    // key and address, exactly as a rendezvous would broker it.
+    let conn = {
+        let snap = mesh_attacker.peers_snapshot().await;
+        snap.get(&target_key)
+            .expect("attacker must hold a connection to the target")
+            .connection
+            .clone()
+    };
+    let hint = meshgpu_net::directory::PunchHint::new(victim_key, victim_addr);
+    let mut bytes = serde_json::to_vec(&hint).unwrap();
+    bytes.push(b'\n');
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    send.write_all(&bytes).await.unwrap();
+    send.finish().unwrap();
+
+    // Give the target ample time to (not) act on the hint.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    assert_eq!(
+        mesh_victim.peer_count().await,
+        0,
+        "target must not dial an address supplied by a non-rendezvous peer",
+    );
+    assert!(
+        !mesh_target
+            .peers_snapshot()
+            .await
+            .contains_key(&victim_key),
+        "target must not connect to a key pushed by a non-rendezvous peer",
+    );
+}
+
 #[tokio::test]
 async fn test_mesh3r_redemption_fails_cleanly_when_rendezvous_not_already_open() {
     init_crypto();
