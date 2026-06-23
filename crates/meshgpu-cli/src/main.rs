@@ -98,6 +98,13 @@ enum Commands {
         /// this enables.
         #[arg(long)]
         enable_directory: bool,
+        /// Register this node with a rendezvous so other peers can find it
+        /// by public key and broker hole-punched connections to it. Takes a
+        /// direct invite code for the rendezvous (which must be running with
+        /// --enable-directory). The node connects to the rendezvous, then
+        /// periodically re-registers so its advertised address stays fresh.
+        #[arg(long)]
+        rendezvous: Option<String>,
     },
     /// Manage invite codes
     Invite {
@@ -348,6 +355,53 @@ async fn build_backend(
     }
 }
 
+/// TTL (seconds) requested on each rendezvous registration. The directory
+/// clamps this to its own ceiling, so requesting the maximum minimizes how
+/// often we have to re-register. The granted value is what the refresh loop
+/// actually schedules against.
+const RENDEZVOUS_TTL_SECONDS: u32 = 3600;
+
+/// How long to wait before re-registering, given the TTL the directory
+/// granted. Refresh at two-thirds of the lease so a single missed attempt
+/// still leaves a margin before the entry expires; floor at 30s so a small
+/// (or zero, on initial failure) TTL does not busy-loop.
+fn rendezvous_refresh_secs(granted_ttl: u32) -> u64 {
+    ((granted_ttl as u64) * 2 / 3).max(30)
+}
+
+/// Keep this node's rendezvous registration alive. Re-registers shortly
+/// before the current lease expires; on failure (e.g. the connection is
+/// momentarily down while the health monitor reconnects) it retries on the
+/// floor interval so it self-heals without operator action.
+fn spawn_rendezvous_refresh(
+    mesh: Arc<Mesh>,
+    rendezvous_key: [u8; 32],
+    listen_port: u16,
+    initial_ttl: u32,
+) {
+    tokio::spawn(async move {
+        let mut ttl = initial_ttl;
+        loop {
+            tokio::time::sleep(Duration::from_secs(rendezvous_refresh_secs(ttl))).await;
+            match mesh
+                .register_with_rendezvous(rendezvous_key, Some(listen_port), RENDEZVOUS_TTL_SECONDS)
+                .await
+            {
+                Ok(granted) => {
+                    ttl = granted;
+                    tracing::debug!(ttl = granted, "refreshed rendezvous registration");
+                }
+                Err(e) => {
+                    // Retry on the floor interval until the connection is
+                    // back; the health monitor re-dials the saved rendezvous.
+                    ttl = 0;
+                    tracing::warn!(error = %e, "rendezvous re-registration failed; will retry");
+                }
+            }
+        }
+    });
+}
+
 /// One probe candidate: base URL, factory that builds the backend at
 /// that URL, and the path to GET to confirm liveness.
 type BackendProbe = (
@@ -571,6 +625,7 @@ async fn run() -> Result<()> {
             connect,
             no_tofu,
             enable_directory,
+            rendezvous,
         } => {
             let config = Config::load_or_default(&data_dir);
 
@@ -700,6 +755,67 @@ async fn run() -> Result<()> {
                         eprintln!("Use `meshgpu peers remove {fingerprint}` to forget it.");
                     }
                     Err(e) => tracing::warn!(error = %e, "failed to connect to peer"),
+                }
+            }
+
+            // Register with a rendezvous if requested, then keep the
+            // registration refreshed in the background.
+            if let Some(rendezvous_code) = rendezvous {
+                let invite = InviteData::decode(&rendezvous_code)
+                    .context("invalid rendezvous invite code")?;
+                if invite.via_rendezvous {
+                    bail!(
+                        "--rendezvous expects a direct invite to the rendezvous, \
+                         not a rendezvous-brokered (mesh3r-) invite"
+                    );
+                }
+                let rendezvous_key = invite.public_key;
+                let fingerprint = bs58::encode(&rendezvous_key[..8]).into_string();
+
+                // Ensure we have an open connection to the rendezvous before
+                // registering over it.
+                if let Err(e) = mesh.connect_to_peer(&invite).await {
+                    tracing::warn!(error = %e, "failed to connect to rendezvous");
+                }
+
+                match mesh
+                    .register_with_rendezvous(
+                        rendezvous_key,
+                        Some(mesh_port),
+                        RENDEZVOUS_TTL_SECONDS,
+                    )
+                    .await
+                {
+                    Ok(ttl) => {
+                        eprintln!(
+                            "Registered with rendezvous at {} (fingerprint {}); \
+                             re-registering every {}s.",
+                            invite.addr,
+                            fingerprint,
+                            rendezvous_refresh_secs(ttl),
+                        );
+                        spawn_rendezvous_refresh(
+                            Arc::clone(&mesh),
+                            rendezvous_key,
+                            mesh_port,
+                            ttl,
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "initial rendezvous registration failed");
+                        eprintln!(
+                            "Could not register with rendezvous {fingerprint} yet; \
+                             will keep retrying in the background."
+                        );
+                        // Seed the refresh loop with a short retry interval so
+                        // it self-heals once the connection is established.
+                        spawn_rendezvous_refresh(
+                            Arc::clone(&mesh),
+                            rendezvous_key,
+                            mesh_port,
+                            0,
+                        );
+                    }
                 }
             }
 
@@ -1213,5 +1329,38 @@ mod cli_parse_tests {
     #[test]
     fn unknown_subcommand_is_rejected() {
         assert!(Cli::try_parse_from(["meshgpu", "blah"]).is_err());
+    }
+
+    #[test]
+    fn start_parses_rendezvous_invite() {
+        let cli =
+            Cli::try_parse_from(["meshgpu", "start", "--rendezvous", "mesh3-abc"]).unwrap();
+        match cli.command {
+            Commands::Start { rendezvous, .. } => {
+                assert_eq!(rendezvous.as_deref(), Some("mesh3-abc"));
+            }
+            _ => panic!("expected Start"),
+        }
+    }
+
+    #[test]
+    fn start_rendezvous_defaults_to_none() {
+        let cli = Cli::try_parse_from(["meshgpu", "start"]).unwrap();
+        match cli.command {
+            Commands::Start { rendezvous, .. } => assert!(rendezvous.is_none()),
+            _ => panic!("expected Start"),
+        }
+    }
+
+    #[test]
+    fn rendezvous_refresh_interval_is_two_thirds_of_lease_with_a_floor() {
+        // Refresh well before a long lease expires.
+        assert_eq!(rendezvous_refresh_secs(3600), 2400);
+        assert_eq!(rendezvous_refresh_secs(300), 200);
+        // Small or zero leases (e.g. seeded after an initial failure) clamp
+        // to the floor so the loop never busy-spins.
+        assert_eq!(rendezvous_refresh_secs(0), 30);
+        assert_eq!(rendezvous_refresh_secs(30), 30);
+        assert_eq!(rendezvous_refresh_secs(60), 40);
     }
 }
