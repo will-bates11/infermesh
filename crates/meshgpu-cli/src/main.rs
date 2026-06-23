@@ -794,12 +794,7 @@ async fn run() -> Result<()> {
                             fingerprint,
                             rendezvous_refresh_secs(ttl),
                         );
-                        spawn_rendezvous_refresh(
-                            Arc::clone(&mesh),
-                            rendezvous_key,
-                            mesh_port,
-                            ttl,
-                        );
+                        spawn_rendezvous_refresh(Arc::clone(&mesh), rendezvous_key, mesh_port, ttl);
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "initial rendezvous registration failed");
@@ -809,12 +804,7 @@ async fn run() -> Result<()> {
                         );
                         // Seed the refresh loop with a short retry interval so
                         // it self-heals once the connection is established.
-                        spawn_rendezvous_refresh(
-                            Arc::clone(&mesh),
-                            rendezvous_key,
-                            mesh_port,
-                            0,
-                        );
+                        spawn_rendezvous_refresh(Arc::clone(&mesh), rendezvous_key, mesh_port, 0);
                     }
                 }
             }
@@ -1333,8 +1323,7 @@ mod cli_parse_tests {
 
     #[test]
     fn start_parses_rendezvous_invite() {
-        let cli =
-            Cli::try_parse_from(["meshgpu", "start", "--rendezvous", "mesh3-abc"]).unwrap();
+        let cli = Cli::try_parse_from(["meshgpu", "start", "--rendezvous", "mesh3-abc"]).unwrap();
         match cli.command {
             Commands::Start { rendezvous, .. } => {
                 assert_eq!(rendezvous.as_deref(), Some("mesh3-abc"));
