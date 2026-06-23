@@ -704,8 +704,10 @@ async fn run() -> Result<()> {
                 lifetime_failure_weight: config.mesh.routing.lifetime_failure_weight,
                 recent_failure_penalty_ms: config.mesh.routing.recent_failure_penalty_ms,
             };
-            let trust_policy =
-                Arc::new(meshgpu_core::trust::TrustPolicy::load_or_default(&data_dir));
+            let trust_policy = Arc::new(
+                meshgpu_core::trust::TrustPolicy::load(&data_dir)
+                    .context("failed to load trust.toml")?,
+            );
             if !trust_policy.default_allow || !trust_policy.grants.is_empty() {
                 eprintln!(
                     "Trust policy loaded: default_allow={}, {} grant(s)",
@@ -1146,7 +1148,7 @@ async fn run() -> Result<()> {
 fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
     use meshgpu_core::trust::{TrustGrant, TrustPolicy, hex_decode_32, hex_encode_32};
     let path = TrustPolicy::default_path(data_dir);
-    let mut policy = TrustPolicy::load_or_default(data_dir);
+    let mut policy = TrustPolicy::load(data_dir).context("failed to load trust.toml")?;
 
     match action {
         TrustAction::Show => {

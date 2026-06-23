@@ -84,6 +84,24 @@ pub enum TrustDecision {
     Deny(String),
 }
 
+/// Error returned by [`TrustPolicy::load`]. A missing `trust.toml` is not an
+/// error (the open default applies, by design); a present-but-unreadable or
+/// malformed file is, so a typo cannot silently fall back to allow-all and
+/// undo an operator's restrictions.
+#[derive(Debug, thiserror::Error)]
+pub enum TrustError {
+    #[error("failed to read trust policy {path}: {source}")]
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("failed to parse trust policy {path}: {source}")]
+    Parse {
+        path: String,
+        source: toml::de::Error,
+    },
+}
+
 impl TrustPolicy {
     /// Open policy: every peer, every model, no limits. The default
     /// when no `trust.toml` exists.
@@ -107,15 +125,28 @@ impl TrustPolicy {
         data_dir.join("trust.toml")
     }
 
-    pub fn load_or_default(data_dir: &Path) -> Self {
+    /// Load `trust.toml` from the data directory.
+    ///
+    /// Fails **closed**: a missing file yields the open default (so upgrading
+    /// nodes do not lock out existing peers), but a file that exists and
+    /// cannot be read or parsed returns an error instead of silently
+    /// reverting to allow-all and discarding the operator's restrictions.
+    pub fn load(data_dir: &Path) -> Result<Self, TrustError> {
         let path = Self::default_path(data_dir);
-        match std::fs::read_to_string(&path) {
-            Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
-                eprintln!("warning: failed to parse {}: {e}", path.display());
-                Self::default()
-            }),
-            Err(_) => Self::default(),
-        }
+        let content = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(source) => {
+                return Err(TrustError::Io {
+                    path: path.display().to_string(),
+                    source,
+                });
+            }
+        };
+        toml::from_str(&content).map_err(|source| TrustError::Parse {
+            path: path.display().to_string(),
+            source,
+        })
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -541,6 +572,41 @@ mod tests {
         assert_eq!(back.grants.len(), 1);
         assert_eq!(back.grants[0].models, vec!["llama*", "qwen2"]);
         assert_eq!(back.grants[0].rate_per_minute, Some(120));
+    }
+
+    #[test]
+    fn load_missing_file_yields_open_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = TrustPolicy::load(dir.path()).unwrap();
+        assert!(p.default_allow, "absent trust.toml keeps the open default");
+    }
+
+    #[test]
+    fn load_malformed_file_fails_closed() {
+        // A typo must NOT silently fall back to allow-all and undo the
+        // operator's restrictions.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            TrustPolicy::default_path(dir.path()),
+            "default_allow = this is not valid toml",
+        )
+        .unwrap();
+        assert!(matches!(
+            TrustPolicy::load(dir.path()),
+            Err(TrustError::Parse { .. })
+        ));
+    }
+
+    #[test]
+    fn load_reads_a_restrictive_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            TrustPolicy::default_path(dir.path()),
+            "default_allow = false\n",
+        )
+        .unwrap();
+        let p = TrustPolicy::load(dir.path()).unwrap();
+        assert!(!p.default_allow);
     }
 
     #[test]
