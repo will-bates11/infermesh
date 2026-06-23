@@ -237,16 +237,25 @@ meshgpu completions fish > ~/.config/fish/completions/meshgpu.fish
 
 Download the latest released binary for this platform from the
 [Releases page](https://github.com/will-bates11/meshgpu/releases),
-verify its sha256, and replace the running executable in place.
+verify its sha256 (transit integrity) **and its Ed25519 signature against
+the public key embedded in the binary** (authenticity), then replace the
+running executable in place.
 
 | Flag | Description |
 |------|-------------|
 | `--check` | Report whether an update is available without installing it. |
 
-The release workflow publishes both human-friendly archives (`.tar.gz` /
-`.zip`) and raw binaries (`meshgpu-linux-x86_64` etc.). Self-update uses
-the raw binaries so it never has to unpack archives. Restart any running
-daemon after updating to pick up the new code.
+The release workflow publishes human-friendly archives (`.tar.gz` /
+`.zip`), raw binaries (`meshgpu-linux-x86_64` etc.), and a detached
+`.sig` signature for each raw binary. Self-update uses the raw binaries so
+it never has to unpack archives. Restart any running daemon after updating
+to pick up the new code.
+
+Self-update **fails closed**: a build with no embedded release public key
+(the default for source builds) refuses to install rather than trust an
+unverifiable download. See `RELEASE_PUBLIC_KEY_HEX` in
+`crates/meshgpu-cli/src/self_update.rs` for how to provision release
+signing.
 
 ### `meshgpu --version`
 
@@ -406,7 +415,7 @@ cargo build --release
 
 ## Prebuilt Binaries
 
-Each tagged release produces signed binaries for Linux (x86_64), macOS (x86_64 and aarch64), and Windows (x86_64). Pull the latest from the [Releases page](https://github.com/will-bates11/meshgpu/releases) or grab a specific version:
+Each tagged release produces binaries for Linux (x86_64), macOS (x86_64 and aarch64), and Windows (x86_64). The raw binaries are signed with the project's Ed25519 release key, which `meshgpu self-update` verifies. Pull the latest from the [Releases page](https://github.com/will-bates11/meshgpu/releases) or grab a specific version:
 
 ```bash
 curl -L -o meshgpu.tar.gz \
@@ -415,9 +424,9 @@ tar -xzf meshgpu.tar.gz
 ./meshgpu --version
 ```
 
-A `.sha256` companion file is uploaded alongside each archive for verification.
+A `.sha256` companion file is uploaded alongside each archive for integrity checking, and each raw binary additionally ships a detached `.sig` Ed25519 signature for authenticity (used by `meshgpu self-update`).
 
-To cut a new release, push a `v*.*.*` tag and the `release.yml` workflow does the rest.
+To cut a new release, push a `v*.*.*` tag and the `release.yml` workflow does the rest. Signing requires the `MESHGPU_RELEASE_SIGNING_KEY` repository secret; the release fails closed if it is unset.
 
 ## Benchmarks
 
