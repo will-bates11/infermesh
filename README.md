@@ -157,6 +157,8 @@ Start the full daemon: HTTP proxy + mesh listener.
 | `--ollama-url` | `http://localhost:11434` | Ollama server URL |
 | `--connect` | *(none)* | Invite code to connect to on startup |
 | `--no-tofu` | off | Reject inbound peers whose key is not already trusted (disables invite redemption while set) |
+| `--enable-directory` | off | Act as a rendezvous: accept directory REGISTER/LOOKUP traffic from connected peers |
+| `--rendezvous` | *(none)* | Register this node with a rendezvous (a direct invite code) so other peers can discover it by public key. The node connects, registers, and re-registers in the background to stay findable. The rendezvous must run with `--enable-directory`. |
 
 ### `meshgpu proxy`
 

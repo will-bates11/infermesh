@@ -14,6 +14,7 @@ All notable changes to MeshGPU are documented here.
 - `node_name` field in `/v1/status` response now reflects the configured node name (from `meshgpu init --name` or `node_name.txt`) rather than the raw hostname.
 - Peer hostnames received over the network are sanitized (control characters stripped, length capped at 64 characters) before being used in logs or displayed to users.
 - `POST /v1/embeddings` now returns an OpenAI-format error body (`invalid_request_error`) when the request body is malformed, consistent with all other API endpoints.
+- `meshgpu start --rendezvous <invite>` registers the node with a rendezvous so other peers can discover it by public key and broker hole-punched connections to it. The node connects, registers, and keeps the registration refreshed in the background. This wires the registrant side of directory discovery that previously existed only in tests, and is what lets a node accept brokered `PunchHint`s under the hardened trust model.
 
 ### Changed
 
