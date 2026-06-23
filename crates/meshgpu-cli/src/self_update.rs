@@ -1,11 +1,21 @@
 //! `meshgpu self-update` — download the latest released binary, verify its
-//! sha256, and replace the running executable in place.
+//! Ed25519 signature (and sha256), and replace the running executable in
+//! place.
 //!
 //! The release workflow publishes a raw binary alongside the
-//! human-readable tarball for every target triple (see
-//! `.github/workflows/release.yml`). Self-update grabs the raw binary so
-//! it never has to unpack archives, which keeps the dependency surface
-//! small.
+//! human-readable tarball for every target triple, plus a detached Ed25519
+//! signature (`<asset>.sig`) and a `<asset>.sha256` companion (see
+//! `.github/workflows/release.yml`). Self-update grabs the raw binary so it
+//! never has to unpack archives, which keeps the dependency surface small.
+//!
+//! Authenticity vs. integrity: the `.sha256` only proves the bytes survived
+//! transit, and it travels through the same release channel as the binary,
+//! so anyone able to replace release assets could replace both. The detached
+//! signature is the authenticity gate: it is verified against
+//! `RELEASE_PUBLIC_KEY_HEX`, a key baked into this binary at build time, so a
+//! tampered or attacker-substituted download is rejected before install. If
+//! no signing key is embedded (the default for source builds), self-update
+//! fails closed rather than installing an unverifiable binary.
 //!
 //! Replacement strategy is OS-aware:
 //!
@@ -22,6 +32,7 @@
 //!     cleaned up on the next launch.
 
 use anyhow::{Context, Result, anyhow};
+use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -30,11 +41,87 @@ use std::path::{Path, PathBuf};
 const UPDATE_REPO: &str = "will-bates11/meshgpu";
 const USER_AGENT: &str = "meshgpu-self-update";
 
+/// Ed25519 public key (64 lowercase hex chars = 32 bytes) that release
+/// artifacts are signed with. **Empty until an operator provisions release
+/// signing.**
+///
+/// To enable signed self-update, generate a keypair once with
+/// `openssl genpkey -algorithm ed25519 -out meshgpu-release.pem`, extract the
+/// 32-byte public key as hex with
+/// `openssl pkey -in meshgpu-release.pem -pubout -outform DER | tail -c 32 | xxd -p -c 64`
+/// and paste it here, then store the private-key PEM as the
+/// `MESHGPU_RELEASE_SIGNING_KEY` GitHub Actions secret (the release workflow
+/// signs each raw binary with it).
+///
+/// While this is empty, `self-update` refuses to install anything (fail
+/// closed) rather than trusting a binary it cannot authenticate.
+const RELEASE_PUBLIC_KEY_HEX: &str = "";
+
+/// Whether `host` is one the updater will download release assets from.
+/// GitHub serves the releases API from github.com and redirects asset
+/// downloads to `*.githubusercontent.com`, so both must be allowed; anything
+/// else (including an `https`→`http` downgrade target) is refused.
+fn host_is_allowed(host: &str) -> bool {
+    host == "github.com" || host == "api.github.com" || host.ends_with(".githubusercontent.com")
+}
+
+/// Reject a download URL that is not https or whose host is not on the
+/// allowlist, before any request is made.
+fn validate_download_url(url: &str) -> Result<()> {
+    let parsed =
+        reqwest::Url::parse(url).with_context(|| format!("invalid download URL: {url}"))?;
+    if parsed.scheme() != "https" {
+        return Err(anyhow!("refusing non-https download URL: {url}"));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("download URL has no host: {url}"))?;
+    if host_is_allowed(host) {
+        Ok(())
+    } else {
+        Err(anyhow!("refusing download from untrusted host: {host}"))
+    }
+}
+
+/// Parse the embedded release public key. Returns an error (fail closed)
+/// when no key is configured or it is malformed, so callers never proceed to
+/// install an unverifiable binary.
+fn release_public_key() -> Result<VerifyingKey> {
+    let hex = RELEASE_PUBLIC_KEY_HEX.trim();
+    if hex.is_empty() {
+        return Err(anyhow!(
+            "this build has no release signing key embedded, so self-update cannot verify a \
+             download's authenticity. Build from a signed release, or update by reinstalling \
+             from source with `cargo install --path crates/meshgpu-cli`."
+        ));
+    }
+    let bytes = meshgpu_core::trust::hex_decode_32(hex)
+        .ok_or_else(|| anyhow!("embedded release public key is not 64 hex chars"))?;
+    VerifyingKey::from_bytes(&bytes)
+        .map_err(|e| anyhow!("embedded release public key is invalid: {e}"))
+}
+
+/// Verify a detached Ed25519 signature over `binary` using the embedded
+/// release key.
+fn verify_signature(pubkey: &VerifyingKey, binary: &[u8], sig_bytes: &[u8]) -> Result<()> {
+    let sig_array: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+        anyhow!(
+            "release signature is not 64 bytes (got {})",
+            sig_bytes.len()
+        )
+    })?;
+    let signature = Signature::from_bytes(&sig_array);
+    pubkey
+        .verify_strict(binary, &signature)
+        .map_err(|_| anyhow!("release signature verification failed"))
+}
+
 #[derive(Debug)]
 pub struct LatestRelease {
     pub tag: String,
     pub binary_url: String,
     pub sha256_url: String,
+    pub sig_url: String,
 }
 
 /// Hard-coded mapping from build-time target_os / target_arch to the
@@ -112,11 +199,21 @@ pub async fn fetch_latest_release(http: &reqwest::Client) -> Result<LatestReleas
     })?;
     let sha256_url = find_asset_url(assets, &format!("{asset}.sha256"))
         .ok_or_else(|| anyhow!("release {tag} has the binary but no companion .sha256 file"))?;
+    let sig_url = find_asset_url(assets, &format!("{asset}.sig")).ok_or_else(|| {
+        anyhow!("release {tag} has the binary but no companion .sig signature file")
+    })?;
+
+    // Reject any asset URL that is not https on an allowed host before we
+    // fetch it (and the redirect policy enforces the same on every hop).
+    validate_download_url(&binary_url)?;
+    validate_download_url(&sha256_url)?;
+    validate_download_url(&sig_url)?;
 
     Ok(LatestRelease {
         tag,
         binary_url,
         sha256_url,
+        sig_url,
     })
 }
 
@@ -154,14 +251,19 @@ fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
     parse(a).cmp(&parse(b))
 }
 
-/// Download `binary_url`, verify its sha256 against `sha256_url`, and
-/// return the verified bytes. The expected checksum file uses the
-/// `shasum -a 256` format: `<hex>  <filename>\n`. We strip everything
-/// after the first whitespace.
+/// Download `binary_url`, verify its sha256 (transit integrity) and its
+/// detached Ed25519 signature (authenticity) against the embedded release
+/// key, and return the verified bytes. The expected checksum file uses the
+/// `shasum -a 256` format: `<hex>  <filename>\n`; we strip everything after
+/// the first whitespace.
 pub async fn download_and_verify(
     http: &reqwest::Client,
     release: &LatestRelease,
 ) -> Result<Vec<u8>> {
+    // Resolve the signing key first: if this build cannot verify
+    // authenticity, fail before downloading anything.
+    let pubkey = release_public_key()?;
+
     let binary = http
         .get(&release.binary_url)
         .header("User-Agent", USER_AGENT)
@@ -203,6 +305,23 @@ pub async fn download_and_verify(
             "release binary checksum mismatch (expected {expected}, got {actual})"
         ));
     }
+
+    // Authenticity: the detached signature must verify against the key baked
+    // into this binary. This is what a compromised release channel cannot
+    // forge without the private key.
+    let sig = http
+        .get(&release.sig_url)
+        .header("User-Agent", USER_AGENT)
+        .send()
+        .await
+        .context("failed to download release signature")?
+        .error_for_status()
+        .context("release signature returned non-success HTTP status")?
+        .bytes()
+        .await
+        .context("failed to read release signature body")?;
+    verify_signature(&pubkey, &binary, &sig)?;
+
     Ok(binary.to_vec())
 }
 
@@ -265,6 +384,20 @@ pub async fn run(check_only: bool) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        // Follow GitHub's release-asset redirects, but never to a non-https
+        // URL (downgrade) or an off-allowlist host, and cap the chain.
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            if attempt.url().scheme() != "https" {
+                return attempt.error("refusing redirect to a non-https URL");
+            }
+            match attempt.url().host_str() {
+                Some(host) if host_is_allowed(host) => attempt.follow(),
+                _ => attempt.error("refusing redirect to an untrusted host"),
+            }
+        }))
         .build()
         .context("failed to build HTTP client")?;
     let release = fetch_latest_release(&http).await?;
@@ -351,5 +484,79 @@ mod tests {
             Some("https://x/lin.sha"),
         );
         assert!(find_asset_url(arr, "missing").is_none());
+    }
+
+    #[test]
+    fn allowed_hosts_cover_github_release_endpoints() {
+        assert!(host_is_allowed("github.com"));
+        assert!(host_is_allowed("api.github.com"));
+        assert!(host_is_allowed("objects.githubusercontent.com"));
+        assert!(host_is_allowed("release-assets.githubusercontent.com"));
+    }
+
+    #[test]
+    fn disallowed_hosts_are_rejected_including_lookalikes() {
+        assert!(!host_is_allowed("evil.com"));
+        // Suffix/prefix tricks must not slip through the allowlist.
+        assert!(!host_is_allowed("github.com.evil.com"));
+        assert!(!host_is_allowed("evilgithubusercontent.com"));
+        assert!(!host_is_allowed("notgithub.com"));
+    }
+
+    #[test]
+    fn validate_download_url_accepts_https_github_hosts() {
+        assert!(
+            validate_download_url("https://github.com/will-bates11/meshgpu/releases/x").is_ok()
+        );
+        assert!(validate_download_url("https://objects.githubusercontent.com/x").is_ok());
+    }
+
+    #[test]
+    fn validate_download_url_rejects_non_https_and_bad_hosts() {
+        // http downgrade
+        assert!(validate_download_url("http://github.com/x").is_err());
+        // wrong scheme
+        assert!(validate_download_url("ftp://github.com/x").is_err());
+        // untrusted host
+        assert!(validate_download_url("https://evil.com/x").is_err());
+        // malformed
+        assert!(validate_download_url("not a url").is_err());
+    }
+
+    #[test]
+    fn release_public_key_fails_closed_when_unconfigured() {
+        // The shipped constant is empty until an operator provisions signing,
+        // so the verifier must refuse rather than admit an unsigned binary.
+        assert!(RELEASE_PUBLIC_KEY_HEX.is_empty());
+        assert!(release_public_key().is_err());
+    }
+
+    #[test]
+    fn verify_signature_accepts_a_valid_signature_and_rejects_tampering() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let pubkey = signing.verifying_key();
+        let binary = b"the released binary bytes";
+        let sig = signing.sign(binary).to_bytes();
+
+        assert!(verify_signature(&pubkey, binary, &sig).is_ok());
+
+        // A flipped payload byte must fail verification.
+        let mut tampered = binary.to_vec();
+        tampered[0] ^= 0x01;
+        assert!(verify_signature(&pubkey, &tampered, &sig).is_err());
+
+        // A signature from a different key must fail.
+        let other = SigningKey::from_bytes(&[9u8; 32]);
+        let other_sig = other.sign(binary).to_bytes();
+        assert!(verify_signature(&pubkey, binary, &other_sig).is_err());
+    }
+
+    #[test]
+    fn verify_signature_rejects_wrong_length_signature() {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
+        let pubkey = signing.verifying_key();
+        assert!(verify_signature(&pubkey, b"data", &[0u8; 10]).is_err());
     }
 }

@@ -1,27 +1,34 @@
 name: Release
 
 # Builds the meshgpu CLI for Linux, macOS, and Windows whenever a tag of
-# the form vX.Y.Z is pushed, then attaches the binaries to the GitHub
-# Release that the tag creates. To cut a release:
+# the form vX.Y.Z is pushed, signs the raw binaries with the project's
+# Ed25519 release key, then attaches everything to the GitHub Release. To
+# cut a release:
 #
 #   git tag v0.1.0
 #   git push origin v0.1.0
 #
-# The workflow takes ~10 minutes (no caching across triggers) and is the
-# only path that produces downloadable binaries; users who want a build
-# off main can still `cargo install --path crates/meshgpu-cli`.
+# Signing requires the `MESHGPU_RELEASE_SIGNING_KEY` repository secret (an
+# Ed25519 private key in PEM form). The matching public key must be embedded
+# in the binary via RELEASE_PUBLIC_KEY_HEX in crates/meshgpu-cli/src/self_update.rs
+# so `meshgpu self-update` can verify downloads. Without the secret the
+# release job fails closed rather than publishing unsigned binaries.
+#
+# Third-party actions are pinned to commit SHAs (with a version comment);
+# Dependabot (.github/dependabot.yml) keeps the pins current.
 
 on:
   push:
     tags:
       - "v*.*.*"
 
+# Least privilege: only the publish job needs write access to releases.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
-    name: ${{ matrix.target }}
+    name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -49,15 +56,16 @@ jobs:
             archive_asset: meshgpu-windows-x86_64.zip
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Cache cargo registry and target
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -96,14 +104,58 @@ jobs:
           (Get-FileHash -Algorithm SHA256 ${{ matrix.raw_asset }}).Hash + "  " + "${{ matrix.raw_asset }}" `
             | Out-File -Encoding ascii ${{ matrix.raw_asset }}.sha256
 
-      - name: Upload to release
-        uses: softprops/action-gh-release@v2
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          files: |
+          name: ${{ matrix.raw_asset }}
+          path: |
             ${{ matrix.archive_asset }}
             ${{ matrix.archive_asset }}.sha256
             ${{ matrix.raw_asset }}
             ${{ matrix.raw_asset }}.sha256
+          if-no-files-found: error
+
+  release:
+    name: sign and publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Sign raw binaries (Ed25519)
+        env:
+          SIGNING_KEY: ${{ secrets.MESHGPU_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGNING_KEY:-}" ]; then
+            echo "::error::MESHGPU_RELEASE_SIGNING_KEY is not set; refusing to publish an unsigned release."
+            exit 1
+          fi
+          # Keep the private key out of the artifacts dir so it can never be
+          # published with the release.
+          key="${RUNNER_TEMP}/meshgpu-release.pem"
+          printf '%s\n' "${SIGNING_KEY}" > "$key"
+          for raw in meshgpu-linux-x86_64 meshgpu-macos-aarch64 meshgpu-macos-x86_64 meshgpu-windows-x86_64.exe; do
+            f="artifacts/${raw}"
+            [ -f "$f" ] || { echo "::error::missing artifact ${f}"; exit 1; }
+            # Ed25519 is PureEdDSA: -rawin signs the whole file, producing a
+            # detached 64-byte signature that `meshgpu self-update` verifies.
+            openssl pkeyutl -sign -inkey "$key" -rawin -in "$f" -out "${f}.sig"
+            sz=$(wc -c < "${f}.sig")
+            [ "$sz" -eq 64 ] || { echo "::error::unexpected signature size ${sz} for ${raw}"; exit 1; }
+          done
+          rm -f "$key"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: artifacts/meshgpu-*
           generate_release_notes: true
           draft: false
           prerelease: false
