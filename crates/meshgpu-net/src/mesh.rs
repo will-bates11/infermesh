@@ -77,6 +77,37 @@ pub struct Mesh {
     /// Lives on the Mesh so concurrent requests from one peer compete
     /// for the same token bucket.
     rate_limiter: Arc<meshgpu_core::trust::RateLimiter>,
+    /// Per-peer rate-limiter for inbound directory operations. Kept
+    /// separate from the relay limiter because the two paths use
+    /// different per-call caps (relay caps come from the trust policy;
+    /// directory uses a fixed budget) and a token bucket's size must be
+    /// stable per key. In-memory only; directory abuse is a live-traffic
+    /// concern, so there is no restart-survival requirement here.
+    directory_rate_limiter: Arc<meshgpu_core::trust::RateLimiter>,
+}
+
+/// How often the directory registry is pruned of expired entries when a
+/// node runs in directory mode. Lazy expiry on lookup already reclaims
+/// keys that are queried; this task reclaims keys that registered and
+/// were never looked up so memory stays bounded.
+const DIRECTORY_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Spawn the background task that periodically prunes expired entries
+/// from a directory registry. Holds its own Arc clone so it runs for the
+/// lifetime of the process once directory mode is enabled.
+fn spawn_directory_pruner(registry: Arc<crate::directory::DirectoryRegistry>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(DIRECTORY_PRUNE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let dropped = registry.prune();
+            if dropped > 0 {
+                tracing::debug!(dropped, "directory: pruned expired registry entries");
+            }
+        }
+    });
 }
 
 /// Maximum delay between a save request and the actual peers.json write.
@@ -347,6 +378,7 @@ impl Mesh {
             trust_policy: trust_policy
                 .unwrap_or_else(|| Arc::new(meshgpu_core::trust::TrustPolicy::allow_all())),
             rate_limiter,
+            directory_rate_limiter: Arc::new(meshgpu_core::trust::RateLimiter::new()),
         })
     }
 
@@ -358,6 +390,9 @@ impl Mesh {
     pub fn enable_directory(&mut self) -> Arc<crate::directory::DirectoryRegistry> {
         let r = crate::directory::DirectoryRegistry::new();
         self.directory_registry = Some(Arc::clone(&r));
+        // Reclaim expired entries on an interval so a directory node that
+        // accumulates never-looked-up registrations stays bounded.
+        spawn_directory_pruner(Arc::clone(&r));
         r
     }
 
@@ -705,6 +740,7 @@ impl Mesh {
                                         requester_key,
                                         registry,
                                         Some(&pusher),
+                                        &mesh_clone.directory_rate_limiter,
                                     )
                                     .await
                                     {
