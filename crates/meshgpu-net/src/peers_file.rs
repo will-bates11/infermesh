@@ -1,7 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+
+/// Per-process counter that makes each staging temp file name unique, so two
+/// concurrent `save` calls in the same process never share a temp path.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Error, Debug)]
 pub enum PeersFileError {
@@ -37,14 +42,28 @@ impl PeersFile {
     }
 
     /// Save peers to a JSON file using an atomic write (temp file + rename).
+    ///
+    /// The staging temp file has a name unique to this process and call
+    /// (`<name>.tmp.<pid>.<seq>`), not a fixed `peers.tmp`. A fixed name lets
+    /// an out-of-process writer — e.g. the daemon's debounced saver and a
+    /// concurrent `meshgpu peers remove` — stage to the *same* file and clobber
+    /// each other's write, so a partial file could be renamed into place. A
+    /// unique name keeps each writer's staging file private; the rename itself
+    /// is atomic.
     pub async fn save(&self, path: &Path) -> Result<(), PeersFileError> {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
         let data = serde_json::to_string_pretty(self)?;
-        let tmp_path = path.with_extension("tmp");
-        tokio::fs::write(&tmp_path, &data).await?;
-        tokio::fs::rename(&tmp_path, path).await?;
+        let tmp_path = unique_tmp_path(path);
+        if let Err(e) = tokio::fs::write(&tmp_path, &data).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e.into());
+        }
+        if let Err(e) = tokio::fs::rename(&tmp_path, path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -62,6 +81,23 @@ impl PeersFile {
     /// Get the default peers file path for a data directory.
     pub fn default_path(data_dir: &Path) -> PathBuf {
         data_dir.join("peers.json")
+    }
+}
+
+/// Build a staging temp path next to `path` that is unique to this process
+/// (pid) and this call (an atomic sequence). Lives in the same directory as
+/// the target so the subsequent rename stays on one filesystem and is atomic.
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".tmp.{pid}.{seq}"));
+    match path.parent() {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
     }
 }
 
@@ -147,5 +183,54 @@ mod tests {
     fn default_path_ends_with_peers_json() {
         let path = PeersFile::default_path(std::path::Path::new("/home/user/.meshgpu"));
         assert!(path.ends_with("peers.json"));
+    }
+
+    #[test]
+    fn unique_tmp_path_is_distinct_and_in_target_dir() {
+        let target = Path::new("/data/.meshgpu/peers.json");
+        let a = unique_tmp_path(target);
+        let b = unique_tmp_path(target);
+        assert_ne!(a, b, "each call must produce a distinct staging path");
+        assert_ne!(a, target.to_path_buf(), "staging path is not the target");
+        assert_eq!(
+            a.parent(),
+            target.parent(),
+            "staging file must sit beside the target for an atomic rename",
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_saves_never_leave_a_corrupt_file() {
+        // With a fixed `peers.tmp`, unsynchronized writers could clobber the
+        // staging file and rename a partial one into place. Unique temp names
+        // keep each writer's staging file private, so the final file always
+        // parses to exactly one complete save.
+        let dir = TempDir::new().unwrap();
+        let path = std::sync::Arc::new(dir.path().join("peers.json"));
+        let mut handles = Vec::new();
+        for i in 0..16u8 {
+            let path = std::sync::Arc::clone(&path);
+            handles.push(tokio::spawn(async move {
+                let mut pf = PeersFile::default();
+                pf.add_peer(peer(i, 9000 + i as u16));
+                pf.save(&path).await.unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        let loaded = PeersFile::load(&path).await.unwrap();
+        assert_eq!(
+            loaded.peers.len(),
+            1,
+            "final file must be one complete save"
+        );
+
+        // No staging temp files should be left behind in the directory.
+        let mut leftover = tokio::fs::read_dir(dir.path()).await.unwrap();
+        while let Some(entry) = leftover.next_entry().await.unwrap() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp."), "leftover staging file: {name}");
+        }
     }
 }
