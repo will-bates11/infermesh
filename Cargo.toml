@@ -67,6 +67,9 @@ bytes = "1"
 # Hashing (used by self-update for release-artifact verification)
 sha2 = "0.10"
 
+# Semantic version comparison (self-update newer-version check)
+semver = "1"
+
 # UUID
 uuid = { version = "1", features = ["v4"] }
 
