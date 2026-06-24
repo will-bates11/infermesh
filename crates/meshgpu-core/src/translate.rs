@@ -341,7 +341,12 @@ pub fn ollama_chat_to_openai(
         usage: Usage {
             prompt_tokens: ollama.prompt_eval_count.unwrap_or(0),
             completion_tokens: ollama.eval_count.unwrap_or(0),
-            total_tokens: ollama.prompt_eval_count.unwrap_or(0) + ollama.eval_count.unwrap_or(0),
+            // saturating_add: these counts come from an untrusted peer on the
+            // mesh path, so their sum must not overflow u32.
+            total_tokens: ollama
+                .prompt_eval_count
+                .unwrap_or(0)
+                .saturating_add(ollama.eval_count.unwrap_or(0)),
         },
     }
 }
@@ -388,7 +393,12 @@ pub fn ollama_generate_to_openai(
         usage: Usage {
             prompt_tokens: ollama.prompt_eval_count.unwrap_or(0),
             completion_tokens: ollama.eval_count.unwrap_or(0),
-            total_tokens: ollama.prompt_eval_count.unwrap_or(0) + ollama.eval_count.unwrap_or(0),
+            // saturating_add: these counts come from an untrusted peer on the
+            // mesh path, so their sum must not overflow u32.
+            total_tokens: ollama
+                .prompt_eval_count
+                .unwrap_or(0)
+                .saturating_add(ollama.eval_count.unwrap_or(0)),
         },
     }
 }
@@ -611,6 +621,32 @@ mod tests {
         assert_eq!(resp.usage.prompt_tokens, 100);
         assert_eq!(resp.usage.completion_tokens, 50);
         assert_eq!(resp.usage.total_tokens, 150);
+    }
+
+    #[test]
+    fn chat_total_tokens_saturates_on_untrusted_peer_counts() {
+        // On the mesh path these counts come from a remote peer. Their sum
+        // must saturate, not overflow u32 (which panicked in debug / wrapped
+        // in release before the fix).
+        let ollama_resp = make_ollama_chat_resp("hi", Some("stop"), u32::MAX, 100);
+        let resp = ollama_chat_to_openai(&ollama_resp, "id1", 0);
+        assert_eq!(resp.usage.prompt_tokens, u32::MAX);
+        assert_eq!(resp.usage.completion_tokens, 100);
+        assert_eq!(resp.usage.total_tokens, u32::MAX);
+    }
+
+    #[test]
+    fn completion_total_tokens_saturates_on_untrusted_peer_counts() {
+        let ollama = OllamaGenerateResponse {
+            model: "m".to_string(),
+            response: "x".to_string(),
+            done: true,
+            done_reason: Some("stop".to_string()),
+            prompt_eval_count: Some(u32::MAX),
+            eval_count: Some(7),
+        };
+        let resp = ollama_generate_to_openai(&ollama, "id1", 0);
+        assert_eq!(resp.usage.total_tokens, u32::MAX);
     }
 
     #[test]

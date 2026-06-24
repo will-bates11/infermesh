@@ -286,8 +286,10 @@ async fn handle_streaming(
                             usage: Some(Usage {
                                 prompt_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0),
                                 completion_tokens: ollama_chunk.eval_count.unwrap_or(0),
-                                total_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0)
-                                    + ollama_chunk.eval_count.unwrap_or(0),
+                                total_tokens: ollama_chunk
+                                    .prompt_eval_count
+                                    .unwrap_or(0)
+                                    .saturating_add(ollama_chunk.eval_count.unwrap_or(0)),
                             }),
                         };
                         if let Ok(json) = serde_json::to_string(&usage_chunk) {
@@ -519,8 +521,12 @@ async fn try_mesh_chat_peer(
                                         usage: Some(Usage {
                                             prompt_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0),
                                             completion_tokens: ollama_chunk.eval_count.unwrap_or(0),
-                                            total_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0)
-                                                + ollama_chunk.eval_count.unwrap_or(0),
+                                            total_tokens: ollama_chunk
+                                                .prompt_eval_count
+                                                .unwrap_or(0)
+                                                .saturating_add(
+                                                    ollama_chunk.eval_count.unwrap_or(0),
+                                                ),
                                         }),
                                     };
                                     if let Ok(json) = serde_json::to_string(&usage_chunk) {
