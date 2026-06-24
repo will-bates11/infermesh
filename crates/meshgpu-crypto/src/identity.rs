@@ -1,6 +1,8 @@
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -35,16 +37,29 @@ impl NodeIdentity {
     }
 
     /// Save identity to a file (raw 32-byte secret key).
-    /// On Unix the file is created with mode 0o600 (owner read/write only).
+    ///
+    /// On Unix the secret is never world-readable, not even briefly: it is
+    /// staged in a sibling temp file created with mode `0o600` (via
+    /// `O_CREAT | O_EXCL`) and then atomically renamed into place, instead of
+    /// being written with the umask default and chmod-ed afterwards (which
+    /// left a race window where the key was readable by other users).
     pub async fn save(&self, path: &Path) -> Result<(), IdentityError> {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        tokio::fs::write(path, self.signing_key.to_bytes()).await?;
+        let bytes = self.signing_key.to_bytes();
+
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+            write_private_key_unix(path, &bytes).await?;
+        }
+        #[cfg(not(unix))]
+        {
+            // NOTE: Windows does not get an explicit owner-only ACL here yet;
+            // the file inherits the parent directory's ACLs (typically
+            // owner-restricted under the user profile, but not enforced).
+            // Tracked in https://github.com/will-bates11/meshgpu/issues/10.
+            tokio::fs::write(path, bytes).await?;
         }
         Ok(())
     }
@@ -68,6 +83,62 @@ impl NodeIdentity {
     /// Get a reference to the signing key (needed for cert generation).
     pub fn signing_key(&self) -> &SigningKey {
         &self.signing_key
+    }
+}
+
+/// Write `bytes` to `path` with mode `0o600` and no world-readable window.
+///
+/// The file is created `O_CREAT | O_EXCL` with mode `0o600` in the target's
+/// directory, written, then atomically renamed over `path`. The temp name is
+/// per-process so a fresh attempt does not collide with a leftover from a
+/// crashed run.
+#[cfg(unix)]
+async fn write_private_key_unix(path: &Path, bytes: &[u8; 32]) -> Result<(), IdentityError> {
+    use tokio::io::AsyncWriteExt;
+
+    let tmp = temp_sibling(path);
+    // Clear any stale temp from a previous crashed write so create_new succeeds.
+    let _ = tokio::fs::remove_file(&tmp).await;
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .await?;
+    // On any failure after the temp exists, try not to leave it behind.
+    if let Err(e) = async {
+        file.write_all(bytes).await?;
+        file.sync_all().await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await
+    {
+        drop(file);
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e.into());
+    }
+    drop(file);
+
+    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Build a per-process sibling temp path next to `path` (same directory, so
+/// the rename stays on one filesystem and is atomic).
+#[cfg(unix)]
+fn temp_sibling(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".tmp.{}", std::process::id()));
+    match path.parent() {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
     }
 }
 
@@ -146,5 +217,47 @@ mod tests {
         let id1 = NodeIdentity::generate();
         let id2 = NodeIdentity::generate();
         assert_ne!(id1.public_key_bytes(), id2.public_key_bytes());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_creates_key_owner_only_and_leaves_no_temp() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("identity.key");
+        NodeIdentity::generate().save(&path).await.unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "key must be owner read/write only");
+
+        let leftover_temp = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!leftover_temp, "staging temp file must be cleaned up");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_tightens_permissions_when_overwriting_a_loose_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("identity.key");
+        // Simulate a pre-existing world-readable key (e.g. created before the
+        // atomic-permissions fix).
+        std::fs::write(&path, [0u8; 32]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let id = NodeIdentity::generate();
+        id.save(&path).await.unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "atomic replace must leave the key owner-only"
+        );
+        let loaded = NodeIdentity::load(&path).unwrap();
+        assert_eq!(loaded.public_key_bytes(), id.public_key_bytes());
     }
 }
