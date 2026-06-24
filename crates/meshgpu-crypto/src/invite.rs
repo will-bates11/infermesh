@@ -50,6 +50,22 @@ pub struct InviteData {
 const FAMILY_V4: u8 = 4;
 const FAMILY_V6: u8 = 6;
 
+/// XOR-folded into the v3 checksum for rendezvous-brokered invites so a
+/// one-character typo flipping `mesh3-` <-> `mesh3r-` fails the checksum (with
+/// the "possible typo" error) instead of silently flipping direct <->
+/// rendezvous semantics. Direct invites fold in 0, so existing `mesh3-` codes
+/// are byte-for-byte unchanged.
+const RENDEZVOUS_CHECKSUM_TAG: u8 = b'R';
+
+/// The checksum discriminator for an invite's format.
+fn checksum_tag(via_rendezvous: bool) -> u8 {
+    if via_rendezvous {
+        RENDEZVOUS_CHECKSUM_TAG
+    } else {
+        0
+    }
+}
+
 /// Length of the v3 payload for an IPv4 invite: family(1) + ip(4) +
 /// port(2) + key(32) + expiry(8) + checksum(1).
 const V3_V4_LEN: usize = 48;
@@ -106,7 +122,9 @@ impl InviteData {
         buf.extend_from_slice(&self.addr.port().to_be_bytes());
         buf.extend_from_slice(&self.public_key);
         buf.extend_from_slice(&expiry.to_be_bytes());
-        let checksum = buf.iter().fold(0u8, |acc, &b| acc ^ b);
+        // Fold the format discriminator into the checksum so the prefix is
+        // covered, not just the payload bytes.
+        let checksum = buf.iter().fold(0u8, |acc, &b| acc ^ b) ^ checksum_tag(self.via_rendezvous);
         buf.push(checksum);
 
         let prefix = if self.via_rendezvous {
@@ -125,12 +143,10 @@ impl InviteData {
         // with "mesh3-" if we were to strip greedily; explicit ordering
         // avoids the overlap.
         if let Some(b58) = code.strip_prefix("mesh3r-") {
-            let mut decoded = decode_v3(b58)?;
-            decoded.via_rendezvous = true;
-            return Ok(decoded);
+            return decode_v3(b58, true);
         }
         if let Some(b58) = code.strip_prefix("mesh3-") {
-            return decode_v3(b58);
+            return decode_v3(b58, false);
         }
         if let Some(b58) = code.strip_prefix("mesh2-") {
             return decode_v2(b58);
@@ -140,7 +156,7 @@ impl InviteData {
     }
 }
 
-fn decode_v3(b58: &str) -> Result<InviteData, InviteError> {
+fn decode_v3(b58: &str, via_rendezvous: bool) -> Result<InviteData, InviteError> {
     let bytes = bs58::decode(b58)
         .into_vec()
         .map_err(|_| InviteError::InvalidCode)?;
@@ -150,17 +166,17 @@ fn decode_v3(b58: &str) -> Result<InviteData, InviteError> {
     }
 
     match bytes[0] {
-        FAMILY_V4 => decode_v3_v4(&bytes),
-        FAMILY_V6 => decode_v3_v6(&bytes),
+        FAMILY_V4 => decode_v3_v4(&bytes, via_rendezvous),
+        FAMILY_V6 => decode_v3_v6(&bytes, via_rendezvous),
         other => Err(InviteError::UnknownFamily(other)),
     }
 }
 
-fn decode_v3_v4(bytes: &[u8]) -> Result<InviteData, InviteError> {
+fn decode_v3_v4(bytes: &[u8], via_rendezvous: bool) -> Result<InviteData, InviteError> {
     if bytes.len() != V3_V4_LEN {
         return Err(InviteError::InvalidCode);
     }
-    verify_checksum(bytes)?;
+    verify_checksum(bytes, checksum_tag(via_rendezvous))?;
 
     let ip = Ipv4Addr::new(bytes[1], bytes[2], bytes[3], bytes[4]);
     let port = u16::from_be_bytes([bytes[5], bytes[6]]);
@@ -175,15 +191,15 @@ fn decode_v3_v4(bytes: &[u8]) -> Result<InviteData, InviteError> {
         addr: SocketAddr::new(IpAddr::V4(ip), port),
         public_key,
         expires_at: validate_expiry(expiry)?,
-        via_rendezvous: false,
+        via_rendezvous,
     })
 }
 
-fn decode_v3_v6(bytes: &[u8]) -> Result<InviteData, InviteError> {
+fn decode_v3_v6(bytes: &[u8], via_rendezvous: bool) -> Result<InviteData, InviteError> {
     if bytes.len() != V3_V6_LEN {
         return Err(InviteError::InvalidCode);
     }
-    verify_checksum(bytes)?;
+    verify_checksum(bytes, checksum_tag(via_rendezvous))?;
 
     let mut ip_bytes = [0u8; 16];
     ip_bytes.copy_from_slice(&bytes[1..17]);
@@ -200,13 +216,16 @@ fn decode_v3_v6(bytes: &[u8]) -> Result<InviteData, InviteError> {
         addr: SocketAddr::new(IpAddr::V6(ip), port),
         public_key,
         expires_at: validate_expiry(expiry)?,
-        via_rendezvous: false,
+        via_rendezvous,
     })
 }
 
-fn verify_checksum(bytes: &[u8]) -> Result<(), InviteError> {
+/// Verify the trailing XOR checksum. `tag` is folded in so the format
+/// discriminator (direct vs. rendezvous) is covered; pass 0 for formats that
+/// have no discriminator (v2 and earlier).
+fn verify_checksum(bytes: &[u8], tag: u8) -> Result<(), InviteError> {
     let last = bytes.len() - 1;
-    let expected = bytes[..last].iter().fold(0u8, |acc, &b| acc ^ b);
+    let expected = bytes[..last].iter().fold(0u8, |acc, &b| acc ^ b) ^ tag;
     if bytes[last] != expected {
         return Err(InviteError::BadChecksum);
     }
@@ -235,7 +254,7 @@ fn decode_v2(b58: &str) -> Result<InviteData, InviteError> {
     if bytes.len() != 47 {
         return Err(InviteError::InvalidCode);
     }
-    verify_checksum(&bytes)?;
+    verify_checksum(&bytes, 0)?;
 
     let ip = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
     let port = u16::from_be_bytes([bytes[4], bytes[5]]);
@@ -434,6 +453,45 @@ mod tests {
         assert!(matches!(
             InviteData::decode(&code),
             Err(InviteError::UnknownFamily(7))
+        ));
+    }
+
+    #[test]
+    fn rendezvous_invite_roundtrips_and_sets_flag() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 9990);
+        let invite = InviteData::new_via_rendezvous(addr, [4u8; 32]);
+        let code = invite.encode().unwrap();
+        assert!(code.starts_with("mesh3r-"));
+        let decoded = InviteData::decode(&code).unwrap();
+        assert!(decoded.via_rendezvous);
+        assert_eq!(decoded.addr, addr);
+        assert_eq!(decoded.public_key, [4u8; 32]);
+    }
+
+    #[test]
+    fn flipping_direct_prefix_to_rendezvous_fails_checksum() {
+        // A typo turning mesh3- into mesh3r- (same payload) must be caught by
+        // the checksum, not silently reinterpreted as a rendezvous invite.
+        let invite = make_invite([10, 0, 0, 1], 9990, [3u8; 32]);
+        let code = invite.encode().unwrap();
+        let b58 = code.strip_prefix("mesh3-").unwrap();
+        let flipped = format!("mesh3r-{b58}");
+        assert!(matches!(
+            InviteData::decode(&flipped),
+            Err(InviteError::BadChecksum)
+        ));
+    }
+
+    #[test]
+    fn flipping_rendezvous_prefix_to_direct_fails_checksum() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 9990);
+        let invite = InviteData::new_via_rendezvous(addr, [3u8; 32]);
+        let code = invite.encode().unwrap();
+        let b58 = code.strip_prefix("mesh3r-").unwrap();
+        let flipped = format!("mesh3-{b58}");
+        assert!(matches!(
+            InviteData::decode(&flipped),
+            Err(InviteError::BadChecksum)
         ));
     }
 
