@@ -642,3 +642,77 @@ async fn reconcile_trusted_keys_keeps_active_connections() {
         "an active peer must not be de-trusted mid-session",
     );
 }
+
+/// Regression guard for #21: a control stream (here a directory REGISTER)
+/// padded past the 64 KiB non-relay cap must be dropped before the handler
+/// runs — not buffered up to the 32 MiB relay budget — while a normal-size
+/// request over the same connection still succeeds.
+#[tokio::test]
+async fn oversized_control_stream_is_dropped_not_buffered() {
+    use meshgpu_net::directory::{DirectoryOp, DirectoryRequest};
+
+    init_crypto();
+
+    let mut dir_mesh = make_mesh("directory").await;
+    let _registry = dir_mesh.enable_directory();
+    let dir_addr = dir_mesh.local_addr();
+    let dir_key = dir_mesh.identity().public_key_bytes();
+    let dir_mesh = Arc::new(dir_mesh);
+    let dir_listener = Arc::clone(&dir_mesh);
+    tokio::spawn(async move {
+        dir_listener.accept_connections().await;
+    });
+
+    let mesh_b = Arc::new(make_mesh("beta").await);
+    let b_key = mesh_b.identity().public_key_bytes();
+    let b_listener = Arc::clone(&mesh_b);
+    tokio::spawn(async move {
+        b_listener.accept_connections().await;
+    });
+    mesh_b
+        .connect_to_peer(&InviteData::new(dir_addr, dir_key))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let conn = {
+        let snap = mesh_b.peers_snapshot().await;
+        snap.get(&dir_key).unwrap().connection.clone()
+    };
+
+    // A valid directory REGISTER first line, then 128 KiB of padding — over
+    // the 64 KiB non-relay cap.
+    let req = DirectoryRequest {
+        kind: "directory".to_string(),
+        op: DirectoryOp::Register,
+        public_key: b_key,
+        ttl_seconds: Some(60),
+        listen_port: Some(9990),
+    };
+    let mut bytes = serde_json::to_vec(&req).unwrap();
+    bytes.push(b'\n');
+    bytes.extend_from_slice(&vec![0u8; 128 * 1024]);
+
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(&bytes).await.unwrap();
+    send.finish().unwrap();
+
+    // The stream is dropped before handling, so there is no Registered reply.
+    let registered = recv
+        .read_to_end(64 * 1024)
+        .await
+        .ok()
+        .map(|d| String::from_utf8_lossy(&d).contains("registered"))
+        .unwrap_or(false);
+    assert!(
+        !registered,
+        "an oversized control stream must be dropped, not processed",
+    );
+
+    // A normal-size register over the same connection still works, proving the
+    // connection is healthy and the directory path is otherwise intact.
+    let granted = meshgpu_net::directory::send_register(&conn, b_key, Some(9990), 60)
+        .await
+        .expect("a normal-size register must still succeed");
+    assert_eq!(granted, 60);
+}
