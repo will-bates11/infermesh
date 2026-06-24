@@ -104,6 +104,12 @@ pub struct Mesh {
 /// were never looked up so memory stays bounded.
 const DIRECTORY_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How often the trusted-key set is reconciled against the authoritative
+/// sources (saved peers + active connections). Long enough not to churn,
+/// short enough that a `peers remove` or `--no-tofu` change takes effect
+/// without a daemon restart.
+const TRUSTED_KEYS_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Spawn the background task that periodically prunes expired entries
 /// from a directory registry. Holds its own Arc clone so it runs for the
 /// lifetime of the process once directory mode is enabled.
@@ -1230,6 +1236,78 @@ impl Mesh {
     /// Acquires the read lock only long enough to clone the inner Arc.
     pub async fn peers_snapshot(&self) -> PeerTable {
         Arc::clone(&*self.peers.read().await)
+    }
+
+    /// Whether `key` is currently in the in-memory trusted-key set consulted
+    /// by the inbound TLS verifier. Exposed for diagnostics and tests.
+    pub fn is_key_trusted(&self, key: &[u8; 32]) -> bool {
+        self.trusted_keys.read().contains(key)
+    }
+
+    /// Reconcile the in-memory trusted-key set against the authoritative
+    /// sources: peers saved in `peers.json` plus the keys backing currently
+    /// active connections.
+    ///
+    /// `trusted_keys` is otherwise insert-only — TOFU and outbound admissions
+    /// accumulate and are never revoked — so `meshgpu peers remove` (which
+    /// rewrites `peers.json` out-of-process) and a later switch to `--no-tofu`
+    /// have no effect on an already-admitted key until the daemon restarts.
+    /// Pruning to `saved ∪ active` means a key the operator removed (and that
+    /// is not currently connected) stops passing the verifier within one
+    /// reconcile interval, and the set stays bounded on a long-running daemon.
+    ///
+    /// Keys backing live connections are always retained so an in-flight peer
+    /// is never locked out mid-session. A failed/corrupt `peers.json` read is
+    /// treated as "unknown" and skips pruning, so a transient IO error cannot
+    /// transiently de-trust every saved peer.
+    pub async fn reconcile_trusted_keys(&self) {
+        let Some(ref data_dir) = self.data_dir else {
+            return;
+        };
+        let path = PeersFile::default_path(data_dir);
+        let saved: HashSet<[u8; 32]> = match PeersFile::load(&path).await {
+            Ok(file) => file.peers.iter().map(|p| p.public_key).collect(),
+            Err(e) => {
+                tracing::debug!(error = %e, "trusted-key reconcile: cannot read peers file; skipping");
+                return;
+            }
+        };
+        let active: HashSet<[u8; 32]> = self.peers_snapshot().await.keys().copied().collect();
+
+        let mut trusted = self.trusted_keys.write();
+        let before = trusted.len();
+        trusted.retain(|k| saved.contains(k) || active.contains(k));
+        // Defensive: ensure every authoritative key is present even if an
+        // insert was somehow missed.
+        trusted.extend(saved.iter().chain(active.iter()).copied());
+        let removed = before.saturating_sub(trusted.len());
+        if removed > 0 {
+            tracing::debug!(
+                removed,
+                remaining = trusted.len(),
+                "reconciled trusted keys against peers.json + active connections",
+            );
+        }
+    }
+
+    /// Spawn the background task that periodically reconciles the trusted-key
+    /// set (see [`Mesh::reconcile_trusted_keys`]). No-op for in-memory meshes
+    /// (no data directory means no `peers.json` to reconcile against).
+    pub fn spawn_trusted_keys_reconciler(self: &Arc<Self>) {
+        if self.data_dir.is_none() {
+            return;
+        }
+        let mesh = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(TRUSTED_KEYS_RECONCILE_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip the immediate first tick; the set was just built at startup.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                mesh.reconcile_trusted_keys().await;
+            }
+        });
     }
 
     /// Remove a peer from the active peers map without touching the peers
