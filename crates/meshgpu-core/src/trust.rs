@@ -407,7 +407,10 @@ pub fn hex_encode_32(bytes: &[u8; 32]) -> String {
 /// panicking so the CLI can surface a friendly error.
 pub fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
     let s = s.trim();
-    if s.len() != 64 {
+    // `s.len()` is the byte length; require ASCII so a 64-*byte* string of
+    // multibyte UTF-8 cannot pass the gate and then panic on a 2-byte slice
+    // that lands on a non-char boundary.
+    if s.len() != 64 || !s.is_ascii() {
         return None;
     }
     let mut out = [0u8; 32];
@@ -535,6 +538,17 @@ mod tests {
         assert!(hex_decode_32("xyz").is_none());
         assert!(hex_decode_32("zz").is_none());
         assert!(hex_decode_32(&"g".repeat(64)).is_none());
+    }
+
+    #[test]
+    fn hex_decode_rejects_non_ascii_without_panicking() {
+        // A 3-byte char followed by ASCII: 64 bytes total (so the old byte-length
+        // gate passed), but slicing 2-byte windows would cut a non-char boundary
+        // and panic. Must return None instead.
+        let s = format!("\u{20ac}{}", "a".repeat(61)); // '€' is 3 bytes
+        assert_eq!(s.len(), 64);
+        assert!(!s.is_ascii());
+        assert!(hex_decode_32(&s).is_none());
     }
 
     #[test]
