@@ -37,6 +37,26 @@ pub async fn chat_completions(
         ));
     }
 
+    // Local backends take images as base64 data URIs only. A hosted http(s)
+    // image URL can't be fetched server-side (that would be an SSRF vector),
+    // so reject it explicitly instead of dropping the image and answering on
+    // text alone.
+    if let Some(url) = req.messages.iter().find_map(|m| {
+        m.content
+            .as_ref()
+            .and_then(|c| c.first_non_data_image_url())
+    }) {
+        return Err(oai_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "hosted image URLs are not supported ({url}); \
+                 inline the image as a base64 data: URI"
+            ),
+            "invalid_request_error",
+            Some("unsupported_parameter"),
+        ));
+    }
+
     let stream = req.stream.unwrap_or(false);
     let request_id = extract_request_id(&headers);
 

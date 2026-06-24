@@ -358,7 +358,9 @@ pub fn completion_request_to_ollama(
 ) -> OllamaGenerateRequest {
     OllamaGenerateRequest {
         model: req.model.clone(),
-        prompt: req.prompt.clone(),
+        // The handler rejects multi-element batch prompts with a 400, so by
+        // here this is a single prompt; default to empty defensively.
+        prompt: req.prompt.as_single().unwrap_or_default().to_string(),
         stream,
         system: None,
         options: build_options(
@@ -801,7 +803,7 @@ mod tests {
     fn completion_request_maps_model_and_prompt() {
         let req = CompletionRequest {
             model: "codellama".to_string(),
-            prompt: "fn main".to_string(),
+            prompt: Prompt::Single("fn main".to_string()),
             stream: Some(false),
             temperature: None,
             top_p: None,
@@ -1028,7 +1030,7 @@ mod tests {
     fn completion_stream_options_forwarded() {
         let req = CompletionRequest {
             model: "m".to_string(),
-            prompt: "hi".to_string(),
+            prompt: Prompt::Single("hi".to_string()),
             stream: Some(true),
             temperature: None,
             top_p: None,

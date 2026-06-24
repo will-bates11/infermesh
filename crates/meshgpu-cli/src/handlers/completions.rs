@@ -37,6 +37,19 @@ pub async fn completions(
         ));
     }
 
+    // The backend serves a single prompt per request. An array prompt with
+    // zero or several entries is a batch the proxy does not support; reject it
+    // explicitly instead of silently dropping the extra prompts.
+    if req.prompt.as_single().is_none() {
+        return Err(oai_error(
+            StatusCode::BAD_REQUEST,
+            "batch prompts (an array with zero or more than one entry) are not supported; \
+             send a single string prompt or a one-element array",
+            "invalid_request_error",
+            Some("unsupported_parameter"),
+        ));
+    }
+
     let stream = req.stream.unwrap_or(false);
     let request_id = extract_request_id(&headers);
 
