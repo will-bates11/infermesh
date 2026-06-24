@@ -235,20 +235,23 @@ fn find_asset_url(assets: &[serde_json::Value], name: &str) -> Option<String> {
 /// build time) to a release tag. Treats the leading `v` in tags as
 /// optional. Returns true if the tag is strictly newer.
 pub fn is_newer_version(running: &str, tag: &str) -> bool {
-    let tag = tag.strip_prefix('v').unwrap_or(tag);
-    let running = running.strip_prefix('v').unwrap_or(running);
-    compare_semver(tag, running) == std::cmp::Ordering::Greater
+    // Full semver precedence, including pre-release: per the spec a
+    // pre-release (0.2.0-rc1) is *lower* than its release (0.2.0). If either
+    // side fails to parse (a malformed release tag) we fail safe and report
+    // "not newer" rather than guessing — we never replace the binary on an
+    // uncertain comparison.
+    match (parse_version(tag), parse_version(running)) {
+        (Some(tag), Some(running)) => tag > running,
+        _ => false,
+    }
 }
 
-fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
-    let parse = |s: &str| -> (u64, u64, u64) {
-        let mut parts = s.split(['.', '-']).map(|p| p.parse::<u64>().ok());
-        let major = parts.next().flatten().unwrap_or(0);
-        let minor = parts.next().flatten().unwrap_or(0);
-        let patch = parts.next().flatten().unwrap_or(0);
-        (major, minor, patch)
-    };
-    parse(a).cmp(&parse(b))
+/// Parse a version string, tolerating a leading `v` and surrounding
+/// whitespace. Returns None on anything that is not valid semver.
+fn parse_version(s: &str) -> Option<semver::Version> {
+    let s = s.trim();
+    let s = s.strip_prefix('v').unwrap_or(s);
+    semver::Version::parse(s).ok()
 }
 
 /// Download `binary_url`, verify its sha256 (transit integrity) and its
@@ -458,6 +461,26 @@ mod tests {
     #[test]
     fn is_newer_version_handles_v_prefix_both_sides() {
         assert!(is_newer_version("v0.1.0", "v0.1.1"));
+    }
+
+    #[test]
+    fn prerelease_has_lower_precedence_than_its_release() {
+        // Running an rc, stable of the same x.y.z ships -> an update is offered.
+        assert!(is_newer_version("0.2.0-rc1", "0.2.0"));
+        // Running stable, an rc tag must NOT be offered as newer.
+        assert!(!is_newer_version("0.2.0", "0.2.0-rc1"));
+        // rc2 > rc1; rc1 == rc1.
+        assert!(is_newer_version("0.2.0-rc1", "0.2.0-rc2"));
+        assert!(!is_newer_version("0.2.0-rc1", "0.2.0-rc1"));
+        // A pre-release is still newer than a lower release.
+        assert!(is_newer_version("0.1.0", "0.2.0-rc1"));
+    }
+
+    #[test]
+    fn unparseable_tag_is_never_offered_as_newer() {
+        assert!(!is_newer_version("0.1.0", "not-a-version"));
+        assert!(!is_newer_version("0.1.0", "v"));
+        assert!(!is_newer_version("0.1.0", ""));
     }
 
     #[test]
