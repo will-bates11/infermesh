@@ -28,6 +28,26 @@ async fn make_mesh(name: &str) -> Mesh {
     .unwrap()
 }
 
+/// Build a mesh rooted at `data_dir` (so it has a `peers.json` to reconcile
+/// against), with an explicit `accept_any` (TOFU) setting.
+async fn make_mesh_in(name: &str, data_dir: &std::path::Path, accept_any: bool) -> Mesh {
+    let backend: Arc<dyn meshgpu_core::backend::Backend> = Arc::new(
+        meshgpu_core::backend_ollama::OllamaBackend::new("http://localhost:11434"),
+    );
+    Mesh::new(
+        NodeIdentity::generate(),
+        "127.0.0.1:0".parse().unwrap(),
+        name.to_string(),
+        backend,
+        Some(data_dir.to_path_buf()),
+        accept_any,
+        meshgpu_net::metrics::ScoreWeights::default(),
+        None,
+    )
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn test_two_node_capability_exchange() {
     init_crypto();
@@ -519,4 +539,106 @@ async fn remove_peer_active_only_only_evicts_the_snapshotted_connection() {
     // A removal carrying the matching id evicts the dead connection.
     mesh2.remove_peer_active_only(&m1_key, live_id).await;
     assert_eq!(mesh2.peer_count().await, 0);
+}
+
+/// Regression guard for #11: the trusted-key set must be revocable without a
+/// restart. A key that was admitted (here: pre-populated from peers.json at
+/// startup) but is later removed from peers.json and is not currently
+/// connected must be dropped by `reconcile_trusted_keys`, while a still-saved
+/// key is kept.
+#[tokio::test]
+async fn reconcile_trusted_keys_drops_revoked_saved_peers() {
+    use meshgpu_net::peers_file::{PeersFile, SavedPeer};
+
+    init_crypto();
+    let dir = tempfile::tempdir().unwrap();
+
+    // Two saved peers that no listener will answer for, so the startup
+    // reconnect pre-trusts their keys (insert happens before the dial) but
+    // neither becomes an active connection.
+    let k1 = NodeIdentity::generate().public_key_bytes();
+    let k2 = NodeIdentity::generate().public_key_bytes();
+    let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let write_peers = |keys: &[[u8; 32]]| {
+        let mut file = PeersFile::default();
+        for k in keys {
+            file.add_peer(SavedPeer {
+                addr,
+                public_key: *k,
+                node_name: "saved".into(),
+            });
+        }
+        file
+    };
+    let peers_path = PeersFile::default_path(dir.path());
+    write_peers(&[k1, k2]).save(&peers_path).await.unwrap();
+
+    // Build a --no-tofu node (accept_any = false) rooted at this data dir.
+    let mesh = Arc::new(make_mesh_in("node", dir.path(), false).await);
+
+    // Startup reconnect pre-trusts both saved keys (the dials time out fast).
+    Arc::clone(&mesh)
+        .reconnect_saved_peers(std::time::Duration::from_millis(150))
+        .await;
+    assert!(mesh.is_key_trusted(&k1));
+    assert!(mesh.is_key_trusted(&k2));
+
+    // Operator revokes k2 via `meshgpu peers remove` (out-of-process rewrite
+    // of peers.json), leaving only k1.
+    write_peers(&[k1]).save(&peers_path).await.unwrap();
+
+    mesh.reconcile_trusted_keys().await;
+
+    assert!(
+        mesh.is_key_trusted(&k1),
+        "still-saved key must stay trusted"
+    );
+    assert!(
+        !mesh.is_key_trusted(&k2),
+        "revoked, non-active key must be dropped from the trusted set",
+    );
+}
+
+/// A peer with a live connection must never be de-trusted by reconciliation,
+/// even if it was removed from peers.json, so it is not locked out mid-session.
+#[tokio::test]
+async fn reconcile_trusted_keys_keeps_active_connections() {
+    use meshgpu_net::peers_file::PeersFile;
+
+    init_crypto();
+    let dir = tempfile::tempdir().unwrap();
+
+    let mesh1 = Arc::new(make_mesh_in("node1", dir.path(), true).await);
+    let m1_addr = mesh1.local_addr();
+    let m1_key = mesh1.identity().public_key_bytes();
+    let l1 = Arc::clone(&mesh1);
+    tokio::spawn(async move {
+        l1.accept_connections().await;
+    });
+
+    let mesh2 = Arc::new(make_mesh("node2").await);
+    let l2 = Arc::clone(&mesh2);
+    tokio::spawn(async move {
+        l2.accept_connections().await;
+    });
+    mesh2
+        .connect_to_peer(&InviteData::new(m1_addr, m1_key))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let k2 = mesh2.identity().public_key_bytes();
+    assert!(mesh1.is_key_trusted(&k2), "inbound peer should be trusted");
+
+    // Revoke k2 from peers.json while it is still connected, then reconcile.
+    PeersFile::default()
+        .save(&PeersFile::default_path(dir.path()))
+        .await
+        .unwrap();
+    mesh1.reconcile_trusted_keys().await;
+
+    assert!(
+        mesh1.is_key_trusted(&k2),
+        "an active peer must not be de-trusted mid-session",
+    );
 }

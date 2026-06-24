@@ -822,6 +822,11 @@ async fn run() -> Result<()> {
                 meshgpu_net::health::run_health_monitor(mesh_health, Duration::from_secs(30)).await;
             });
 
+            // Periodically reconcile the trusted-key set against peers.json so
+            // `meshgpu peers remove` and `--no-tofu` take effect without a
+            // daemon restart, and the set stays bounded over time.
+            mesh.spawn_trusted_keys_reconciler();
+
             tracing::info!(port = mesh_port, "mesh listening on 0.0.0.0");
 
             // Start HTTP proxy with mesh-aware state
