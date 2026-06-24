@@ -468,3 +468,55 @@ async fn test_request_connect_brokers_simultaneous_open_punch() {
         "target should hold a peer entry for the requester (via the punch-initiated connect)"
     );
 }
+
+/// Regression guard for #16: `remove_peer_active_only` must not evict a peer
+/// whose stored connection differs from the (now stale) one the health
+/// monitor snapshotted. A removal carrying a stale stable_id — what happens
+/// when the peer has reconnected since the snapshot — must be a no-op; only a
+/// matching id evicts.
+#[tokio::test]
+async fn remove_peer_active_only_only_evicts_the_snapshotted_connection() {
+    init_crypto();
+
+    let mesh1 = make_mesh("node1").await;
+    let m1_key = mesh1.identity().public_key_bytes();
+    let m1_addr = mesh1.local_addr();
+    let mesh1 = Arc::new(mesh1);
+    let m1_listener = Arc::clone(&mesh1);
+    tokio::spawn(async move {
+        m1_listener.accept_connections().await;
+    });
+
+    let mesh2 = Arc::new(make_mesh("node2").await);
+    let m2_listener = Arc::clone(&mesh2);
+    tokio::spawn(async move {
+        m2_listener.accept_connections().await;
+    });
+    mesh2
+        .connect_to_peer(&InviteData::new(m1_addr, m1_key))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(mesh2.peer_count().await, 1);
+
+    // The connection id the health monitor would have snapshotted.
+    let live_id = {
+        let snap = mesh2.peers_snapshot().await;
+        snap.get(&m1_key).unwrap().connection.stable_id()
+    };
+
+    // A removal carrying a stale id (as if the peer reconnected since the
+    // snapshot) must leave the live entry untouched.
+    mesh2
+        .remove_peer_active_only(&m1_key, live_id.wrapping_add(1))
+        .await;
+    assert_eq!(
+        mesh2.peer_count().await,
+        1,
+        "stale-id removal must be a no-op"
+    );
+
+    // A removal carrying the matching id evicts the dead connection.
+    mesh2.remove_peer_active_only(&m1_key, live_id).await;
+    assert_eq!(mesh2.peer_count().await, 0);
+}
