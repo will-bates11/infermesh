@@ -241,6 +241,77 @@ fn classify_incoming_stream(data: &[u8]) -> Option<StreamKind> {
     }
 }
 
+/// Maximum size of a non-relay control stream (capability / directory /
+/// punch_hint). These carry a single short JSON line, so cap them well below
+/// the 32 MiB relay budget — a peer must not be able to force large buffers
+/// using the cheap stream kinds. Matches the capability handler's own limit.
+const NON_RELAY_MAX_BYTES: usize = 64 * 1024;
+
+/// Why an inbound stream could not be turned into `(kind, payload)`.
+#[derive(Debug)]
+enum StreamReadError {
+    /// The QUIC recv side errored.
+    Read(quinn::ReadError),
+    /// The payload exceeded the cap for its (provisional) kind before it
+    /// finished. Before classification the cap is `NON_RELAY_MAX_BYTES`, so a
+    /// peer cannot force a large buffer with a control stream or by withholding
+    /// the classifying newline.
+    TooLarge,
+    /// EOF was reached without a classifiable first JSON line.
+    Unclassifiable,
+}
+
+impl std::fmt::Display for StreamReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StreamReadError::Read(e) => write!(f, "read error: {e}"),
+            StreamReadError::TooLarge => {
+                write!(f, "stream exceeded its size cap before classification")
+            }
+            StreamReadError::Unclassifiable => write!(f, "stream had no classifiable first line"),
+        }
+    }
+}
+
+/// Read an inbound bidi stream just far enough to classify it, then read the
+/// rest under a kind-appropriate cap: the full `MAX_RELAY_BYTES` for relay
+/// requests, but only `NON_RELAY_MAX_BYTES` for the tiny control streams
+/// (capability / directory / punch_hint). This stops a connected peer from
+/// forcing 32 MiB buffers with a cheap stream kind, which the old
+/// read-everything-then-classify path allowed.
+async fn read_classified_stream(
+    recv: &mut quinn::RecvStream,
+) -> Result<(StreamKind, Vec<u8>), StreamReadError> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 8 * 1024];
+    let mut kind: Option<StreamKind> = None;
+    // Until the kind is known, bound the read to the small control-stream cap.
+    // A relay header is a tiny first line, so a real relay is classified long
+    // before this matters and its cap is then raised to MAX_RELAY_BYTES.
+    let mut max = NON_RELAY_MAX_BYTES;
+
+    while let Some(n) = recv.read(&mut tmp).await.map_err(StreamReadError::Read)? {
+        buf.extend_from_slice(&tmp[..n]);
+        if kind.is_none()
+            && let Some(k) = classify_incoming_stream(&buf)
+        {
+            max = match k {
+                StreamKind::Relay => relay::MAX_RELAY_BYTES,
+                _ => NON_RELAY_MAX_BYTES,
+            };
+            kind = Some(k);
+        }
+        if buf.len() > max {
+            return Err(StreamReadError::TooLarge);
+        }
+    }
+
+    match kind.or_else(|| classify_incoming_stream(&buf)) {
+        Some(k) => Ok((k, buf)),
+        None => Err(StreamReadError::Unclassifiable),
+    }
+}
+
 /// Handle a `PunchHint` that a rendezvous pushed to us. Authenticates the
 /// pusher, sanity-checks the brokered address, grants the requester a
 /// short-lived admission window, and initiates an outbound `connect_with`
@@ -642,21 +713,12 @@ impl Mesh {
                         let mesh_clone = Arc::clone(&mesh);
                         let conn_for_hint = connection.clone();
                         tokio::spawn(async move {
-                            let data = match recv.read_to_end(relay::MAX_RELAY_BYTES).await {
-                                Ok(d) => d,
+                            let (kind, data) = match read_classified_stream(&mut recv).await {
+                                Ok(kd) => kd,
                                 Err(e) => {
                                     tracing::debug!(
                                         error = %e,
-                                        "failed to read pushed stream on outbound connection",
-                                    );
-                                    return;
-                                }
-                            };
-                            let kind = match classify_incoming_stream(&data) {
-                                Some(k) => k,
-                                None => {
-                                    tracing::warn!(
-                                        "could not classify pushed stream on outbound connection; dropping",
+                                        "dropping pushed stream on outbound connection",
                                     );
                                     return;
                                 }
@@ -833,27 +895,21 @@ impl Mesh {
                         let rate_limiter = Arc::clone(&mesh.rate_limiter);
 
                         tokio::spawn(async move {
-                            // Read all stream data upfront to detect the stream type.
-                            // Relay requests can be up to MAX_RELAY_BYTES; capability messages are tiny.
-                            let data = match recv.read_to_end(relay::MAX_RELAY_BYTES).await {
-                                Ok(d) => d,
-                                Err(e) => {
-                                    tracing::error!(error = %e, "failed to read incoming stream");
-                                    return;
-                                }
-                            };
-
-                            // Decide between relay, directory, and capability streams.
-                            // Modern peers carry an explicit `kind` discriminator in their
-                            // first JSON line; check that first. Legacy peers omit it, in
-                            // which case we fall back to the original structural rule
+                            // Read only enough to classify the stream, then read
+                            // the rest under a kind-appropriate cap: relay gets
+                            // the full MAX_RELAY_BYTES budget; the tiny control
+                            // streams (capability / directory / punch_hint) are
+                            // bounded at NON_RELAY_MAX_BYTES. Modern peers carry an
+                            // explicit `kind` discriminator in their first JSON
+                            // line; legacy peers fall back to the structural rule
                             // (presence of method + stream means relay).
-                            let kind = match classify_incoming_stream(&data) {
-                                Some(k) => k,
-                                None => {
+                            let (kind, data) = match read_classified_stream(&mut recv).await {
+                                Ok(kd) => kd,
+                                Err(e) => {
                                     tracing::warn!(
                                         remote_addr = %remote_addr,
-                                        "could not classify incoming stream; dropping",
+                                        error = %e,
+                                        "dropping incoming stream",
                                     );
                                     return;
                                 }
