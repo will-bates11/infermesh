@@ -24,6 +24,21 @@ impl MessageContent {
         }
     }
 
+    /// The first image part whose `url` is not an inline `data:` base64 URI
+    /// (e.g. a hosted `http(s)` image). Local backends take base64, so the
+    /// proxy rejects such requests rather than silently dropping the image.
+    pub fn first_non_data_image_url(&self) -> Option<&str> {
+        match self {
+            MessageContent::Text(_) => None,
+            MessageContent::Parts(parts) => parts.iter().find_map(|p| {
+                p.image_url
+                    .as_ref()
+                    .map(|u| u.url.as_str())
+                    .filter(|url| !url.starts_with("data:"))
+            }),
+        }
+    }
+
     /// Extract base64 image data from data URIs (data:image/...;base64,<data>).
     pub fn extract_images(&self) -> Vec<String> {
         match self {
@@ -204,10 +219,32 @@ pub struct ChatDelta {
 
 // ── Completions (legacy) ──
 
+/// The `/v1/completions` `prompt` field. The OpenAI legacy API accepts a
+/// single string or an array of strings (a batch). Mirrors [`Stop`].
+#[derive(Debug, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum Prompt {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl Prompt {
+    /// The single prompt string when this represents one prompt: a bare string
+    /// or a one-element array. Returns `None` for an empty or multi-element
+    /// array, which is a batch request the proxy does not support.
+    pub fn as_single(&self) -> Option<&str> {
+        match self {
+            Prompt::Single(s) => Some(s),
+            Prompt::Multiple(v) if v.len() == 1 => Some(&v[0]),
+            Prompt::Multiple(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct CompletionRequest {
     pub model: String,
-    pub prompt: String,
+    pub prompt: Prompt,
     #[serde(default)]
     pub temperature: Option<f64>,
     #[serde(default)]
@@ -332,4 +369,72 @@ pub struct ErrorBody {
     pub message: String,
     pub r#type: String,
     pub code: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_accepts_string_and_single_element_array() {
+        let single: CompletionRequest =
+            serde_json::from_str(r#"{"model":"m","prompt":"hello"}"#).unwrap();
+        assert_eq!(single.prompt.as_single(), Some("hello"));
+
+        let one: CompletionRequest =
+            serde_json::from_str(r#"{"model":"m","prompt":["hello"]}"#).unwrap();
+        assert_eq!(one.prompt.as_single(), Some("hello"));
+    }
+
+    #[test]
+    fn prompt_batch_array_has_no_single() {
+        let many: CompletionRequest =
+            serde_json::from_str(r#"{"model":"m","prompt":["a","b"]}"#).unwrap();
+        assert_eq!(many.prompt.as_single(), None);
+
+        let empty: CompletionRequest =
+            serde_json::from_str(r#"{"model":"m","prompt":[]}"#).unwrap();
+        assert_eq!(empty.prompt.as_single(), None);
+    }
+
+    #[test]
+    fn hosted_image_url_is_detected() {
+        let content = MessageContent::Parts(vec![
+            ContentPart {
+                part_type: "text".to_string(),
+                text: Some("describe this".to_string()),
+                image_url: None,
+            },
+            ContentPart {
+                part_type: "image_url".to_string(),
+                text: None,
+                image_url: Some(ImageUrl {
+                    url: "https://example.com/cat.png".to_string(),
+                }),
+            },
+        ]);
+        assert_eq!(
+            content.first_non_data_image_url(),
+            Some("https://example.com/cat.png")
+        );
+    }
+
+    #[test]
+    fn data_uri_image_is_not_flagged_as_hosted() {
+        let content = MessageContent::Parts(vec![ContentPart {
+            part_type: "image_url".to_string(),
+            text: None,
+            image_url: Some(ImageUrl {
+                url: "data:image/png;base64,AAAA".to_string(),
+            }),
+        }]);
+        assert_eq!(content.first_non_data_image_url(), None);
+        assert_eq!(content.extract_images(), vec!["AAAA".to_string()]);
+    }
+
+    #[test]
+    fn plain_text_content_has_no_image_url() {
+        let content = MessageContent::Text("just text".to_string());
+        assert_eq!(content.first_non_data_image_url(), None);
+    }
 }
