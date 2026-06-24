@@ -1232,11 +1232,23 @@ impl Mesh {
         Arc::clone(&*self.peers.read().await)
     }
 
-    /// Remove a peer from the active peers map without touching the peers file.
-    /// Used by the health monitor when scheduling a reconnect attempt; the
-    /// peers file is updated separately depending on reconnect outcome.
-    pub async fn remove_peer_active_only(&self, key: &[u8; 32]) {
+    /// Remove a peer from the active peers map without touching the peers
+    /// file, but only if the currently-stored connection is still the dead one
+    /// identified by `expected_stable_id`.
+    ///
+    /// The health monitor snapshots the map, then removes dead peers one by
+    /// one while reconnect attempts run. Between the snapshot and the removal,
+    /// the same peer can re-establish via an inbound connection, which
+    /// installs a fresh live `ConnectedPeer` under the same key (with a new
+    /// `Connection`, hence a new `stable_id`). Guarding on the id ensures we
+    /// only evict the connection we actually observed as closed, never a
+    /// freshly-reconnected healthy one.
+    pub async fn remove_peer_active_only(&self, key: &[u8; 32], expected_stable_id: usize) {
         let mut guard = self.peers.write().await;
+        match guard.get(key) {
+            Some(peer) if peer.connection.stable_id() == expected_stable_id => {}
+            _ => return,
+        }
         let mut map = (**guard).clone();
         map.remove(key);
         *guard = Arc::new(map);

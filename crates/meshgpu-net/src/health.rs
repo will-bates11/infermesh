@@ -27,19 +27,23 @@ pub async fn run_health_monitor(mesh: Arc<Mesh>, interval: Duration) {
                     peer.addr,
                     peer.public_key,
                     peer.capabilities.node_name.clone(),
+                    // Identify the specific dead connection so a concurrent
+                    // reconnect that replaces it is not evicted by mistake.
+                    peer.connection.stable_id(),
                 )
             })
             .collect();
 
-        for (key, addr, public_key, node_name) in disconnected {
+        for (key, addr, public_key, node_name, dead_stable_id) in disconnected {
             tracing::info!(
                 peer = %node_name,
                 addr = %addr,
                 "peer disconnected, attempting reconnect"
             );
 
-            // Remove from active map so routing skips this peer immediately.
-            mesh.remove_peer_active_only(&key).await;
+            // Remove from active map so routing skips this peer immediately,
+            // but only if it is still the dead connection we observed.
+            mesh.remove_peer_active_only(&key, dead_stable_id).await;
 
             if mesh
                 .try_reconnect(addr, public_key, RECONNECT_TIMEOUT)
