@@ -20,6 +20,14 @@ MeshGPU lets you pool the GPU/compute of multiple machines into a single OpenAI-
    Open WebUI, Continue, etc.
 ```
 
+## What MeshGPU is (and isn't)
+
+MeshGPU is a **request-level router across your own machines**. It sends each whole request to the best peer that can serve the requested model, behind a single OpenAI-compatible endpoint, over a secure peer-to-peer transport that can traverse NATs (via the rendezvous / hole-punch path) without a VPN or exposed ports.
+
+It is **not** a model-sharding system. It does not split one model's tensors across several machines (the approach of exo, llama.cpp RPC, or Petals). The practical consequence: the mesh can serve any model that fits on at least one peer and routes each request to the best such peer, but it cannot run a model larger than your single biggest machine.
+
+If your goal is "share the models my machines can each already run, across all of them, securely," that is the sweet spot. If your goal is "combine several small GPUs to run one model none of them can hold alone," MeshGPU is not that tool.
+
 ## Features
 
 - **OpenAI-compatible API** - Drop-in replacement. Works with any client that speaks `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, or `/v1/models`.
