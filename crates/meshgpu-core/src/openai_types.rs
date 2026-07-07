@@ -142,6 +142,16 @@ pub struct ChatMessage {
     /// text reply or the model did not invoke any tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
+    /// On a `role: "tool"` result message, the id of the assistant tool call
+    /// this message answers. Preserved through translation so a downstream
+    /// OpenAI-compatible backend can re-link the result to its call; stricter
+    /// servers reject a tool result whose id does not match a prior call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Optional participant / function name. On a tool result message this is
+    /// the function name (Ollama links tool results by name rather than id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// A single tool call in the OpenAI format. Ollama emits `function.arguments`
