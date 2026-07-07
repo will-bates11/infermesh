@@ -17,7 +17,15 @@ pub enum ConfigError {
         path: String,
         source: toml::de::Error,
     },
+    #[error("unrecognized backend kind {kind:?} in {path}; expected one of: ollama, openai, auto")]
+    UnknownBackendKind { path: String, kind: String },
 }
+
+/// Backend kinds the daemon knows how to build. An unrecognized kind (a typo,
+/// or an unsupported name like "vllm") is a configuration error rather than
+/// something to silently coerce to ollama, which would route inference to the
+/// wrong protocol/endpoint with no signal to the operator.
+pub const KNOWN_BACKEND_KINDS: [&str; 3] = ["ollama", "openai", "auto"];
 
 #[derive(Debug, Default, Deserialize)]
 pub struct Config {
@@ -138,7 +146,8 @@ impl BackendConfig {
         }
         match self.kind.as_str() {
             "openai" => "http://localhost:8000".to_string(),
-            // ollama or any unknown kind we don't recognize yet
+            // ollama and auto both base off the ollama URL (auto probes from
+            // there). Config::load rejects any other kind up front.
             _ => ollama.url.trim_end_matches('/').to_string(),
         }
     }
@@ -295,10 +304,23 @@ impl Config {
                 });
             }
         };
-        toml::from_str(&content).map_err(|source| ConfigError::Parse {
+        let config: Config = toml::from_str(&content).map_err(|source| ConfigError::Parse {
             path: path.display().to_string(),
             source,
-        })
+        })?;
+
+        // Fail closed on an unrecognized backend kind. Coercing it to ollama
+        // (the historical catch-all) would silently talk the wrong protocol at
+        // the wrong URL, so a typo like `kind = "vllm"` must stop the daemon
+        // rather than route inference somewhere the operator did not intend.
+        if !KNOWN_BACKEND_KINDS.contains(&config.backend.kind.as_str()) {
+            return Err(ConfigError::UnknownBackendKind {
+                path: path.display().to_string(),
+                kind: config.backend.kind.clone(),
+            });
+        }
+
+        Ok(config)
     }
 }
 
@@ -503,6 +525,32 @@ mod tests {
         };
         // The trailing slash is stripped to match how URLs are joined.
         assert_eq!(bc.resolved_url(&ollama), "http://10.0.0.5:9999");
+    }
+
+    #[test]
+    fn unrecognized_backend_kind_fails_closed() {
+        // A typo'd or unsupported kind must stop the daemon, not silently route
+        // inference to an ollama backend.
+        let dir = TempDir::new().unwrap();
+        let toml = "[backend]\nkind = \"vllm\"\n";
+        std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
+        let result = Config::load(dir.path());
+        assert!(matches!(
+            result,
+            Err(ConfigError::UnknownBackendKind { ref kind, .. }) if kind == "vllm"
+        ));
+    }
+
+    #[test]
+    fn known_backend_kinds_load() {
+        for kind in KNOWN_BACKEND_KINDS {
+            let dir = TempDir::new().unwrap();
+            let toml = format!("[backend]\nkind = \"{kind}\"\n");
+            std::fs::write(dir.path().join("meshgpu.toml"), toml).unwrap();
+            let cfg = Config::load(dir.path())
+                .unwrap_or_else(|e| panic!("kind {kind:?} should load: {e}"));
+            assert_eq!(cfg.backend.kind, kind);
+        }
     }
 
     #[test]
