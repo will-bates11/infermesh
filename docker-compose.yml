@@ -1,0 +1,23 @@
+# Minimal single-node MeshGPU deployment.
+#
+#   docker compose up --build
+#
+# By default this talks to an Ollama instance running on the host. Point
+# --ollama-url at wherever your backend actually runs.
+services:
+  meshgpu:
+    build: .
+    # Or use the published image instead of building locally:
+    # image: ghcr.io/will-bates11/meshgpu:latest
+    ports:
+      - "8080:8080"        # OpenAI-compatible HTTP API
+      - "9990:9990/udp"    # QUIC mesh listener
+    volumes:
+      - meshgpu-data:/home/meshgpu/.meshgpu
+    command: ["start", "--host", "0.0.0.0", "--ollama-url", "http://host.docker.internal:11434"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+volumes:
+  meshgpu-data:

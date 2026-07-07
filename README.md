@@ -64,6 +64,25 @@ cargo install --path crates/meshgpu-cli
 
 This builds the release binary and copies it to `~/.cargo/bin/meshgpu`.
 
+### Docker
+
+Build and run a node in a container. The image auto-generates a node identity
+on first start, so a single command gets you a running proxy:
+
+```bash
+docker build -t meshgpu .
+docker run --rm -p 8080:8080 -p 9990:9990/udp \
+  -v meshgpu-data:/home/meshgpu/.meshgpu \
+  meshgpu start --host 0.0.0.0 --ollama-url http://host.docker.internal:11434
+```
+
+Or with Compose (`docker compose up --build`), which wires the ports, a
+persistent volume for `~/.meshgpu`, and `host.docker.internal` for reaching an
+Ollama backend on the host. See [`docker-compose.yml`](docker-compose.yml).
+
+Mount a volume at `/home/meshgpu/.meshgpu` to persist the identity, saved
+peers, and trust policy across restarts. The QUIC mesh port (`9990`) is UDP.
+
 ### Single node (local proxy only)
 
 ```bash
