@@ -326,6 +326,46 @@ fn friendly_fallback_name(public_key: &[u8; 32]) -> String {
     format!("{a}-{n}")
 }
 
+/// Keep retrying the initial `--connect` peer in the background until it
+/// connects once. The health monitor only re-dials peers that connected at
+/// least once, so a peer that was down at startup (slow to boot, briefly
+/// unreachable, started before this node) would otherwise never be retried and
+/// the daemon would run silently degraded. Backoff doubles from 5s to a 5min
+/// cap; the task exits as soon as one connection succeeds, after which the
+/// health monitor owns reconnection.
+fn spawn_connect_retry(mesh: Arc<Mesh>, invite: InviteData, fingerprint: String) {
+    tokio::spawn(async move {
+        let mut delay = Duration::from_secs(5);
+        let max_delay = Duration::from_secs(300);
+        loop {
+            tokio::time::sleep(delay).await;
+            match mesh.connect_to_peer(&invite).await {
+                Ok(()) => {
+                    tracing::info!(
+                        addr = %invite.addr,
+                        fingerprint = %fingerprint,
+                        "connected to peer on retry",
+                    );
+                    eprintln!(
+                        "Connected to peer at {} (fingerprint {}) after retrying.",
+                        invite.addr, fingerprint,
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        addr = %invite.addr,
+                        retry_in_secs = delay.as_secs(),
+                        "still cannot reach --connect peer; will retry",
+                    );
+                    delay = (delay * 2).min(max_delay);
+                }
+            }
+        }
+    });
+}
+
 /// Construct the configured inference backend.
 ///
 /// Resolution rules:
@@ -735,7 +775,7 @@ async fn run() -> Result<()> {
                 Some(trust_policy),
             )
             .await
-            .context("failed to start mesh")?;
+            .with_context(|| format!("failed to start mesh on {mesh_bind}"))?;
             if no_tofu {
                 eprintln!("Trust-on-first-use is DISABLED. Inbound peers must already be trusted.");
             }
@@ -765,7 +805,21 @@ async fn run() -> Result<()> {
                         );
                         eprintln!("Use `meshgpu peers remove {fingerprint}` to forget it.");
                     }
-                    Err(e) => tracing::warn!(error = %e, "failed to connect to peer"),
+                    Err(e) => {
+                        // Surface the failure prominently (not just a buried log
+                        // line) and keep retrying in the background so the node
+                        // self-heals instead of running silently degraded.
+                        eprintln!(
+                            "WARNING: could not connect to --connect peer at {} (fingerprint {}): {e}",
+                            invite.addr, fingerprint,
+                        );
+                        eprintln!(
+                            "  Serving local models and retrying the peer in the background. \
+                             Common causes: the peer is not up yet, its address/port is wrong \
+                             or firewalled, or the invite has expired.",
+                        );
+                        spawn_connect_retry(Arc::clone(&mesh), invite, fingerprint);
+                    }
                 }
             }
 

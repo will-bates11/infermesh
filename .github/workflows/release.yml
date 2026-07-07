@@ -158,4 +158,8 @@ jobs:
           files: artifacts/meshgpu-*
           generate_release_notes: true
           draft: false
-          prerelease: false
+          # A suffixed tag (e.g. v0.2.0-rc1) is a pre-release. GitHub excludes
+          # pre-releases from /releases/latest, which is what `meshgpu
+          # self-update` queries, so an rc is published but never auto-installed
+          # onto users tracking stable releases.
+          prerelease: ${{ contains(github.ref_name, '-') }}
