@@ -3,6 +3,10 @@ name = "meshgpu-crypto"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Ed25519 identity, TLS certificate, and invite-code primitives for MeshGPU."
 
 [dependencies]
 ed25519-dalek = { workspace = true }

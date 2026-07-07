@@ -8,6 +8,8 @@ All notable changes to MeshGPU are documented here.
 
 ### Added
 
+- Container distribution: a multi-stage `Dockerfile`, `.dockerignore`, and `docker-compose.yml`. The image builds the release binary, runs as an unprivileged user, auto-generates a node identity on first `start` (so a single `docker run` works), exposes the HTTP API (8080/tcp) and QUIC mesh port (9990/udp), and persists `~/.meshgpu` via a volume. Registry publishing automation and package-manager installs (Homebrew, Scoop/winget) are tracked as follow-ups.
+- Crate publish metadata (per-crate `description`, inherited `license`/`repository`/`homepage`, and versioned internal path deps) so the workspace can be published to crates.io and `cargo install meshgpu` works.
 - Shell completions via `meshgpu completions <bash|zsh|fish|powershell|elvish>`.
 - `--debug` flag to enable debug-level log output without setting `RUST_LOG`.
 - `--expires-hours` option for `meshgpu invite create` (default: 24 hours). Invites now include an expiry timestamp by default.

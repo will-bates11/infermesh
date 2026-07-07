@@ -1,0 +1,10 @@
+# Keep the build context small and reproducible: the build only needs the
+# workspace manifests and crate sources.
+target/
+.git/
+.github/
+docs/
+*.tar.gz
+*.zip
+*.sig
+*.sha256

@@ -3,6 +3,12 @@ name = "meshgpu"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Peer-to-peer mesh for sharing local LLM inference across your machines behind one OpenAI-compatible API."
+keywords = ["llm", "inference", "mesh", "openai", "ollama"]
+categories = ["command-line-utilities"]
 
 [lib]
 name = "meshgpu"
@@ -13,9 +19,11 @@ name = "meshgpu"
 path = "src/main.rs"
 
 [dependencies]
-meshgpu-core = { path = "../meshgpu-core" }
-meshgpu-crypto = { path = "../meshgpu-crypto" }
-meshgpu-net = { path = "../meshgpu-net" }
+# Versioned path deps so the workspace can be published to crates.io
+# (cargo requires a version on path dependencies at publish time).
+meshgpu-core = { path = "../meshgpu-core", version = "0.1.0" }
+meshgpu-crypto = { path = "../meshgpu-crypto", version = "0.1.0" }
+meshgpu-net = { path = "../meshgpu-net", version = "0.1.0" }
 home = { workspace = true }
 hostname = { workspace = true }
 axum = { workspace = true }

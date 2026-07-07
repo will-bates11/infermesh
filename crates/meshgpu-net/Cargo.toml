@@ -3,10 +3,14 @@ name = "meshgpu-net"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "QUIC/mTLS peer-to-peer mesh networking and routing for MeshGPU."
 
 [dependencies]
-meshgpu-core = { path = "../meshgpu-core" }
-meshgpu-crypto = { path = "../meshgpu-crypto" }
+meshgpu-core = { path = "../meshgpu-core", version = "0.1.0" }
+meshgpu-crypto = { path = "../meshgpu-crypto", version = "0.1.0" }
 quinn = { workspace = true }
 rustls = { workspace = true }
 tokio = { workspace = true }
