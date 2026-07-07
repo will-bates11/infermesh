@@ -350,8 +350,17 @@ async fn build_backend(
             api_key,
         )),
         "auto" => detect_backend(timeout_secs).await,
-        // ollama or unknown -> historical behavior
-        _ => Arc::new(OllamaBackend::with_timeout(url, timeout_secs)),
+        "ollama" => Arc::new(OllamaBackend::with_timeout(url, timeout_secs)),
+        // Config::load fails closed on an unrecognized kind, so this arm is
+        // defense in depth for any caller that bypasses it. Warn rather than
+        // silently route to ollama with no signal.
+        other => {
+            tracing::warn!(
+                kind = other,
+                "unrecognized backend kind, defaulting to ollama"
+            );
+            Arc::new(OllamaBackend::with_timeout(url, timeout_secs))
+        }
     }
 }
 
