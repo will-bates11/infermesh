@@ -61,14 +61,14 @@ MeshGPU enforces an **explicit peer allowlist**:
 
 ## Invite Codes
 
-Invite codes are short-lived, single-use tokens that encode:
+Invite codes are short-lived, self-describing codes (replayable until they expire, not single-use — see Limitations below) that encode:
 
 - The inviting node's IP address (IPv4 or IPv6) and mesh port.
 - The inviting node's 32-byte Ed25519 public key.
 - An expiry timestamp (default: **1 hour** from creation; configurable with `--expires-hours`).
 - An XOR checksum byte for typo detection.
 
-Format: `mesh2-<base58(4-byte IP + 2-byte port + 32-byte pubkey + 8-byte expiry + 1-byte checksum)>`
+Format: `mesh3-<base58(4-byte IP + 2-byte port + 32-byte pubkey + 8-byte expiry + 1-byte checksum)>` (rendezvous-brokered invites use the `mesh3r-` prefix; the checksum covers the prefix so a flipped one is rejected). Legacy `mesh2-` codes are still accepted on decode.
 
 **Security properties:**
 - An invite code that has expired is rejected on decode.

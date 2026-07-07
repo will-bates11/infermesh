@@ -6,23 +6,19 @@ Thank you for your interest in contributing! This document covers how to set up 
 
 ## Prerequisites
 
-- [Rust](https://rustup.rs/) (nightly toolchain, edition 2024)
-- [Ollama](https://ollama.com/) for integration tests that require inference
-- Git with DCO sign-off support (`git commit -s`)
+- [Rust](https://rustup.rs/) (stable toolchain, edition 2024, MSRV 1.88)
+- [Ollama](https://ollama.com/) — optional, only for manually exercising inference against a real backend
 
-Install the nightly toolchain if you don't already have it:
-
-```bash
-rustup toolchain install nightly
-rustup override set nightly
-```
+The toolchain is pinned in `rust-toolchain.toml` (`channel = "stable"`), so
+`rustup` selects the correct toolchain automatically when you build in the
+repo — no manual `rustup override` is needed.
 
 ---
 
 ## Building
 
 ```bash
-git clone https://github.com/your-org/meshgpu.git
+git clone https://github.com/will-bates11/meshgpu.git
 cd meshgpu
 cargo build
 ```
@@ -52,25 +48,11 @@ Run the full test suite:
 cargo test
 ```
 
-Some integration tests start real network listeners; they use ephemeral ports and do not require Ollama to be running.
-
-Tests that require Ollama are gated by `#[ignore]` and must be run explicitly:
-
-```bash
-cargo test -- --ignored
-```
+Some integration tests start real network listeners; they use ephemeral ports and do not require Ollama to be running. The full suite (`cargo test`) runs without any external services.
 
 ---
 
 ## Commit Guidelines
-
-All commits must be signed off with a DCO sign-off:
-
-```bash
-git commit -s -m "feat: add my feature"
-```
-
-The sign-off certifies that you wrote the code and have the right to submit it under the project license. See the [Developer Certificate of Origin](https://developercertificate.org/).
 
 Commit message format:
 

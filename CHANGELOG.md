@@ -50,6 +50,10 @@ All notable changes to MeshGPU are documented here.
 - `/v1/completions` now accepts the array form of `prompt`. The legacy OpenAI API allows `prompt` to be a string or an array of strings; the field was typed as a bare `String`, so any array-form prompt was rejected at the body extractor. A single string or a one-element array is now served; a multi-element (batch) array, which the single-prompt backend cannot serve, is rejected with an explicit `400 invalid_request_error` rather than silently dropping the extra prompts.
 - Inference and download requests no longer apply reqwest's *total* request timeout to long-lived transfers. The Ollama and OpenAI backends previously aborted any streamed generation that ran past `timeout_secs` (default 300s), and `meshgpu self-update` aborted the binary download past a 30s total deadline on slow links. Both now use a connect timeout plus a per-read idle timeout, so a stalled transfer still fails but a slow-but-steady one completes; the total deadline is kept only on the quick metadata calls (`list_models`, `embed`).
 
+### Documentation
+
+- Docs accuracy sweep against the shipped code: `THREAT_MODEL.md` no longer contradicts itself on invite reuse (invites are replayable-until-expiry, not single-use) and shows the current `mesh3-`/`mesh3r-` invite format instead of legacy `mesh2-`; the README Quick Start uses `mesh3-` codes and the correct 1-hour default expiry, documents the `meshgpu trust` subcommand and `invite create --via-rendezvous`, and notes that `/v1/embeddings` falls back to mesh peers; `ARCHITECTURE.md` now describes the `TrustedClientsVerifier`/TOFU model, the optional API-key auth, the per-peer trust policy and rate limiter, the `embed` relay method, and the full set of files the daemon writes; `CONTRIBUTING.md` now points at the pinned stable toolchain (not nightly), the real clone URL, and drops the `--ignored` test and DCO sign-off instructions that did not match the repo.
+
 ### Removed
 
 - Unused internal `find_peer_for_model` and `remove_peers` methods from the mesh networking layer.

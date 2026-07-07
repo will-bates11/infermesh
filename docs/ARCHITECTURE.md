@@ -112,7 +112,7 @@ Generate Ed25519 keypair (ed25519-dalek)
 Load identity from disk
 Create self-signed TLS certificate from Ed25519 key (rcgen)
 Configure QUIC server with:
-  - Mutual TLS (AcceptAnyClientCert verifier)
+  - Mutual TLS (TrustedClientsVerifier: admits trusted keys, or any key while TOFU is on)
   - ALPN: "meshgpu/1"
   - Keep-alive: 10s pings, 5min idle timeout
 Bind QUIC endpoint on mesh-port
@@ -170,6 +170,7 @@ Server → Client:
 Supported methods:
 - `"chat"` → forwarded to Ollama's `/api/chat`
 - `"generate"` → forwarded to Ollama's `/api/generate`
+- `"embed"` → forwarded to Ollama's `/api/embed` (embeddings fall back to mesh peers when the model is not available locally)
 
 For streaming requests, the relay handler sends the response body incrementally as Ollama produces it — true end-to-end streaming with no buffering.
 
@@ -249,11 +250,13 @@ MeshGPU is designed for **trusted networks** — machines that you own or trust.
 - **Eavesdropping** — All mesh traffic is encrypted (QUIC/TLS 1.3)
 - **MITM** — Invite codes pin the peer's public key; connections are rejected if the key doesn't match
 - **Impersonation** — Mutual TLS ensures both sides authenticate with their Ed25519 identity
+- **Unauthorized HTTP API access** — Optional Bearer API-key auth (`[auth] api_key` in `meshgpu.toml`, enforced by the proxy's auth middleware) gates all `/v1/*` requests when configured
+- **Peer authorization / DoS from mesh peers** — A per-peer trust policy (`trust.toml`, `meshgpu trust`) restricts which models a peer may relay, and a per-peer token-bucket rate limiter caps request rate; both are enforced on the relay path and the limiter's consumed-token state is snapshotted across restarts
 
 Not currently protected against:
-- Malicious peers sending harmful responses
-- Unauthorized HTTP API access (no auth tokens)
-- DoS from mesh peers
+- Malicious peers sending harmful responses (content is relayed verbatim; no response validation)
+- Peers that are trusted but misbehave within their granted models and rate cap
+- The peer-discovery **directory** path is authenticated and rate-limited, but a compromised rendezvous can still influence which addresses peers dial (see THREAT_MODEL.md)
 
 ### Certificate flow
 
@@ -269,11 +272,12 @@ rcgen generates X.509 cert:
     │
     ▼
 Used in QUIC handshake (rustls):
-  Server: AcceptAnyClientCert (reads key post-handshake)
+  Server: TrustedClientsVerifier (checks key against the trusted set;
+          admits any key only while TOFU / accept_any is on)
   Client: PeerKeyVerifier (rejects if key != expected)
 ```
 
-The server accepts any client certificate during the TLS handshake but extracts the Ed25519 public key afterward to identify the peer. The client verifies the server's certificate contains the expected public key (from the invite code).
+The server extracts the peer's Ed25519 public key from its certificate and checks it against the trusted-keys set. While trust-on-first-use is enabled (the default, so invites can be redeemed) an unknown key is admitted and remembered; with `--no-tofu` an unknown key is rejected. The client verifies the server's certificate contains the expected public key (from the invite code).
 
 ---
 
@@ -283,8 +287,12 @@ All persistent state lives in the data directory (`~/.meshgpu/` by default):
 
 ```
 ~/.meshgpu/
-├── identity.key    # Raw 32-byte Ed25519 secret key
-└── peers.json      # Saved peer connections
+├── identity.key       # Raw 32-byte Ed25519 secret key (owner-only permissions)
+├── peers.json         # Saved peer connections
+├── meshgpu.toml       # Optional daemon config ([proxy], [ollama], [backend], [auth], [cors], [mesh])
+├── trust.toml         # Optional per-peer authorization policy (meshgpu trust)
+├── rate_limiter.json  # Snapshotted per-peer rate-limiter state (survives restart)
+└── node_name.txt      # Display name set via `meshgpu init --name`
 ```
 
 ### `identity.key`
