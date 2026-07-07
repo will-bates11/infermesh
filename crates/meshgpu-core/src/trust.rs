@@ -11,9 +11,12 @@
 //! upgrade. To harden, set `default_allow = false` and list explicit
 //! grants.
 //!
-//! Rate limiting is per-peer, in-memory only (no persistence across
-//! restarts). A peer's bucket refills at `rate_per_minute / 60` tokens
-//! per second up to a cap of `rate_per_minute` tokens.
+//! Rate limiting is per-peer. A peer's bucket refills at
+//! `rate_per_minute / 60` tokens per second up to a cap of
+//! `rate_per_minute` tokens. Bucket state lives in memory but is
+//! optionally snapshotted to `rate_limiter.json` and restored on
+//! startup (see [`RateLimiter`]), so consumed-token state survives a
+//! daemon restart rather than resetting the cap on every bounce.
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -228,8 +231,10 @@ struct BucketState {
 
 #[derive(Serialize, Deserialize, Default)]
 struct RateLimiterSnapshot {
-    /// Wall-clock seconds at which this snapshot was written. Used to
-    /// sanity-check stored last_refill values against clock skew.
+    /// Wall-clock seconds at which this snapshot was written. Used on load
+    /// as an upper bound for each entry's `last_refill_unix_secs`: a bucket
+    /// cannot have been refilled after the snapshot recording it was written,
+    /// so a value past this one is treated as clock skew and clamped.
     written_at_unix_secs: u64,
     /// Per-peer entries keyed by 64-hex pubkey for human inspection.
     entries: HashMap<String, BucketSnapshot>,
@@ -359,21 +364,26 @@ impl RateLimiter {
 
 /// Convert a deserialized snapshot back into live BucketState by mapping
 /// each peer's `last_refill_unix_secs` to an `Instant` relative to now.
-/// Values from the future (clock went backward) collapse to `now`;
-/// values older than 24h are dropped since the bucket would be fully
-/// refilled by now anyway.
+/// Each refill time is first clamped to the snapshot's `written_at` (a
+/// bucket cannot have been refilled after the snapshot was written, so a
+/// later value is clock skew and would otherwise let a spent bucket
+/// masquerade as freshly refilled). Values from the future relative to now
+/// (clock went backward) collapse to `now`; values older than 24h are
+/// dropped since the bucket would be fully refilled by now anyway.
 fn hydrate_state(snap: RateLimiterSnapshot) -> HashMap<[u8; 32], BucketState> {
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let now_instant = Instant::now();
+    let written_at = snap.written_at_unix_secs;
     let mut out = HashMap::with_capacity(snap.entries.len());
     for (hex, bucket) in snap.entries {
         let Some(key) = hex_decode_32(&hex) else {
             continue;
         };
-        let secs_ago = now_secs.saturating_sub(bucket.last_refill_unix_secs);
+        let last_refill_secs = bucket.last_refill_unix_secs.min(written_at);
+        let secs_ago = now_secs.saturating_sub(last_refill_secs);
         if secs_ago > 24 * 3600 {
             continue;
         }
@@ -648,6 +658,37 @@ mod tests {
             (5..=6).contains(&admitted),
             "expected ~5 remaining tokens after reload, got {admitted}",
         );
+    }
+
+    #[test]
+    fn rate_limiter_clamps_future_last_refill_to_snapshot_write_time() {
+        // A spent bucket whose last_refill is corrupted far into the future
+        // (clock skew or a hand-edited file) must not masquerade as freshly
+        // refilled on load. The snapshot's write time bounds how recent the
+        // refill can be, so the elapsed time since the snapshot was written
+        // still applies and the bucket refills normally.
+        let dir = tempfile::tempdir().unwrap();
+        let path = RateLimiter::default_path(dir.path());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // Written ~2 minutes ago; the peer entry has 0 tokens and a refill
+        // timestamp 1,000,000s in the future.
+        let json = format!(
+            r#"{{"written_at_unix_secs":{},"entries":{{"{}":{{"tokens":0.0,"last_refill_unix_secs":{}}}}}}}"#,
+            now - 120,
+            hex_encode_32(&peer(7)),
+            now + 1_000_000,
+        );
+        std::fs::write(&path, json).unwrap();
+
+        let rl = RateLimiter::load_or_new(Some(path));
+        // Clamped to the write time, ~120s of refill at 60/min brings the
+        // bucket back to full, so the first acquire succeeds. Without the
+        // clamp the future timestamp would collapse to `now` with 0 tokens
+        // and this request would be denied.
+        assert!(rl.try_acquire(&peer(7), 60));
     }
 
     #[test]

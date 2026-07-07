@@ -4,7 +4,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use bytes::BytesMut;
-use meshgpu_core::backend::BackendError;
 use meshgpu_core::ollama_types::OllamaChatResponse;
 use meshgpu_core::openai_types::*;
 use meshgpu_core::translate::{
@@ -97,9 +96,10 @@ async fn handle_non_streaming(
     let ollama_req = chat_request_to_ollama(&req, false);
 
     let stream = state.backend.chat(&ollama_req).await.map_err(|e| {
-        let status = match &e {
-            BackendError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
-            _ => StatusCode::BAD_GATEWAY,
+        let status = if e.is_model_not_found() {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_GATEWAY
         };
         oai_error(
             status,
@@ -184,9 +184,10 @@ async fn handle_streaming(
     let ollama_req = chat_request_to_ollama(&req, true);
 
     let byte_stream = state.backend.chat(&ollama_req).await.map_err(|e| {
-        let status = match &e {
-            BackendError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
-            _ => StatusCode::BAD_GATEWAY,
+        let status = if e.is_model_not_found() {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_GATEWAY
         };
         oai_error(
             status,
