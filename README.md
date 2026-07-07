@@ -79,13 +79,13 @@ curl http://localhost:8080/v1/chat/completions \
 meshgpu init --name "machine-a"
 meshgpu start --port 8080 --mesh-port 9990
 
-# Create an invite code (valid for 24 hours by default)
+# Create an invite code (valid for 1 hour by default; use --expires-hours to extend)
 meshgpu invite create --addr <machine-a-ip>:9990
-# Output: mesh2-Kne5ccS5LdR5FT...
+# Output: mesh3-Kne5ccS5LdR5FT...
 
 # === Machine B ===
 meshgpu init --name "machine-b"
-meshgpu start --port 8081 --mesh-port 9991 --connect "mesh2-Kne5ccS5LdR5FT..."
+meshgpu start --port 8081 --mesh-port 9991 --connect "mesh3-Kne5ccS5LdR5FT..."
 
 # Now Machine B can access Machine A's models (and vice versa)
 curl http://localhost:8081/v1/models
@@ -176,8 +176,9 @@ Generate an invite code for other nodes to connect.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--addr` | `127.0.0.1:9990` | Advertised address in invite |
+| `--addr` | `127.0.0.1:9990` | Advertised address in invite. With `--via-rendezvous`, the rendezvous peer's address (the redeemer looks up the real target there) |
 | `--expires-hours` | `1` | Hours until the invite expires |
+| `--via-rendezvous` | off | Emit a `mesh3r-` rendezvous-brokered invite. The redeemer connects to the rendezvous first, looks up this node's current address, then dials it directly. Requires the rendezvous peer to run with `--enable-directory` |
 
 For LAN use, set `--addr` to your machine's LAN IP:
 
@@ -217,6 +218,30 @@ List saved peers from `peers.json`.
 ### `meshgpu peers remove <FINGERPRINT>`
 
 Remove a saved peer by fingerprint.
+
+### `meshgpu trust`
+
+Manage per-peer authorization for inbound relay requests, persisted to
+`trust.toml` in the data directory. By default any connected peer may use any
+model; a trust policy narrows that to explicit per-peer model grants with
+optional rate limits and expiry. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+for the full model.
+
+| Subcommand | Description |
+|------------|-------------|
+| `trust show` | Print the current policy parsed from `trust.toml` |
+| `trust list` | List per-peer grants in a compact table |
+| `trust add <PEER> --model <GLOB>...` | Grant a peer access to one or more model patterns (`*`, `llama*`, exact). Optional: `--rate <N>` (requests/minute cap), `--expires-hours <H>`, `--note <TEXT>` |
+| `trust revoke <PEER>` | Revoke a peer's grants (rewrites their entry to deny-all) |
+| `trust default --allow` / `--deny` | Set whether peers without an explicit grant are allowed |
+
+```bash
+# Allow one peer to use only llama models, capped at 60 requests/minute
+meshgpu trust add <peer-hex> --model "llama*" --rate 60
+
+# Refuse everyone without an explicit grant
+meshgpu trust default --deny
+```
 
 ### `meshgpu completions <SHELL>`
 
@@ -274,7 +299,7 @@ MeshGPU exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for the
 | `GET` | `/v1/models` | List available models (local + mesh) |
 | `POST` | `/v1/chat/completions` | Chat completion (streaming and non-streaming) |
 | `POST` | `/v1/completions` | Text completion (streaming and non-streaming) |
-| `POST` | `/v1/embeddings` | Generate embeddings (local only) |
+| `POST` | `/v1/embeddings` | Generate embeddings (served locally; falls back to mesh peers if the model is not available locally) |
 | `GET` | `/v1/status` | Mesh status, peer list, routing metrics |
 
 ### Client compatibility
