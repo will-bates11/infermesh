@@ -2,7 +2,6 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use meshgpu_core::backend::BackendError;
 use meshgpu_core::ollama_types::{OllamaEmbedRequest, OllamaEmbedResponse};
 use meshgpu_core::openai_types::{
     EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage,
@@ -30,9 +29,10 @@ pub async fn embeddings(
     match state.backend.embed(&ollama_req).await {
         Ok(result) => Ok(Json(embed_response_from_ollama(result))),
         Err(e) => {
-            let status = match &e {
-                BackendError::Api { status: 404, .. } => StatusCode::NOT_FOUND,
-                _ => StatusCode::BAD_GATEWAY,
+            let status = if e.is_model_not_found() {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_GATEWAY
             };
 
             if let Some(mesh) = &state.mesh
