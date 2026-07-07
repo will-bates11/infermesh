@@ -36,8 +36,21 @@ pub struct OllamaChatMessage {
     /// Tool calls returned by Ollama. The shape is
     /// `[{ "function": { "name": "...", "arguments": {...} } }, ...]`.
     /// Kept as untyped JSON so changes in Ollama's schema do not break parsing.
+    /// On a replayed assistant message we additionally carry the originating
+    /// OpenAI `id`/`type` per entry (Ollama ignores the extra keys) so the
+    /// OpenAI-compatible backend can forward stable ids.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<serde_json::Value>>,
+    /// Ollama's field for the function name a tool result answers. Populated
+    /// from the OpenAI message `name` so tool results link correctly on the
+    /// native Ollama backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// The OpenAI `tool_call_id` a tool result answers. Ollama itself keys
+    /// tool results by `tool_name`, but we carry the id through unchanged so
+    /// the OpenAI-compatible backend can reconstruct the call/result linkage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

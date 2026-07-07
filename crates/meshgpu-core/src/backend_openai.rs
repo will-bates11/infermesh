@@ -433,6 +433,17 @@ struct OpenAiChatMessageOut {
     /// multimodal/vision messages. Kept as `Value` so both shapes
     /// serialize correctly on the wire.
     content: serde_json::Value,
+    /// A prior assistant turn's tool calls, in OpenAI shape
+    /// (`[{id, type, function:{name, arguments}}]`) with the client's
+    /// original ids, so the backend can match tool results to their calls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<serde_json::Value>,
+    /// On a tool result message, the id of the assistant call it answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+    /// Optional participant / tool-function name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -465,6 +476,12 @@ fn ollama_chat_to_openai(req: &OllamaChatRequest) -> OpenAiChatRequest {
             .map(|m| OpenAiChatMessageOut {
                 role: m.role.clone(),
                 content: openai_message_content(m),
+                // Re-emit assistant tool_calls in OpenAI shape with the
+                // client's original ids so tool results can be matched.
+                tool_calls: crate::translate::ollama_tool_calls_to_openai(m.tool_calls.as_ref())
+                    .and_then(|calls| serde_json::to_value(calls).ok()),
+                tool_call_id: m.tool_call_id.clone(),
+                name: m.tool_name.clone(),
             })
             .collect(),
         stream: req.stream,
@@ -569,6 +586,8 @@ fn openai_chat_resp_to_ollama(resp: OpenAiChatResponse, model: &str) -> OllamaCh
             content,
             images: None,
             tool_calls,
+            tool_name: None,
+            tool_call_id: None,
         },
         done: true,
         done_reason,
@@ -699,6 +718,8 @@ where
                             content,
                             images: None,
                             tool_calls: None,
+                            tool_name: None,
+                            tool_call_id: None,
                         },
                         done: false,
                         done_reason: None,
@@ -746,6 +767,8 @@ fn chat_terminal_line(
             content: String::new(),
             images: None,
             tool_calls,
+            tool_name: None,
+            tool_call_id: None,
         },
         done: true,
         done_reason: Some(done_reason.to_string()),
@@ -869,6 +892,8 @@ mod tests {
                 content: "hi".into(),
                 images: None,
                 tool_calls: None,
+                tool_name: None,
+                tool_call_id: None,
             }],
             stream: true,
             options: Some(OllamaOptions {
@@ -889,6 +914,84 @@ mod tests {
         assert_eq!(oa.top_p, Some(0.9));
         assert_eq!(oa.max_tokens, Some(128));
         assert_eq!(oa.stop.as_deref(), Some(&["</s>".to_string()][..]));
+    }
+
+    #[test]
+    fn tool_call_id_survives_openai_to_internal_to_openai_round_trip() {
+        use crate::openai_types::{
+            ChatCompletionRequest, ChatMessage, MessageContent, ToolCall, ToolCallFunction,
+        };
+        // [user, assistant(tool_calls id=call_abc), tool(result tool_call_id=call_abc)]
+        let req = ChatCompletionRequest {
+            model: "m".to_string(),
+            messages: vec![
+                ChatMessage {
+                    role: "user".to_string(),
+                    content: Some(MessageContent::Text("weather in Paris?".to_string())),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                },
+                ChatMessage {
+                    role: "assistant".to_string(),
+                    content: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "call_abc".to_string(),
+                        call_type: "function".to_string(),
+                        function: ToolCallFunction {
+                            name: "get_weather".to_string(),
+                            arguments: "{\"location\":\"Paris\"}".to_string(),
+                        },
+                    }]),
+                    tool_call_id: None,
+                    name: None,
+                },
+                ChatMessage {
+                    role: "tool".to_string(),
+                    content: Some(MessageContent::Text("18C".to_string())),
+                    tool_calls: None,
+                    tool_call_id: Some("call_abc".to_string()),
+                    name: Some("get_weather".to_string()),
+                },
+            ],
+            temperature: None,
+            top_p: None,
+            n: None,
+            stream: None,
+            stop: None,
+            max_tokens: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            user: None,
+            tools: None,
+            tool_choice: None,
+            stream_options: None,
+        };
+
+        // OpenAI -> internal (Ollama shape) -> OpenAI request body.
+        let ollama = crate::translate::chat_request_to_ollama(&req, false);
+        let out = ollama_chat_to_openai(&ollama);
+
+        // Assistant tool_calls are forwarded with the client's original id and
+        // stringified arguments, so a strict backend can match results to them.
+        let assistant = &out.messages[1];
+        let calls = assistant
+            .tool_calls
+            .as_ref()
+            .expect("assistant tool_calls forwarded");
+        assert_eq!(calls[0]["id"], "call_abc");
+        assert_eq!(calls[0]["type"], "function");
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(
+            calls[0]["function"]["arguments"],
+            "{\"location\":\"Paris\"}"
+        );
+
+        // The tool result keeps its linkage back to that call.
+        let tool_msg = &out.messages[2];
+        assert_eq!(tool_msg.role, "tool");
+        assert_eq!(tool_msg.tool_call_id.as_deref(), Some("call_abc"));
+        assert_eq!(tool_msg.name.as_deref(), Some("get_weather"));
     }
 
     #[test]
@@ -921,6 +1024,8 @@ mod tests {
                 content: content.into(),
                 images,
                 tool_calls: None,
+                tool_name: None,
+                tool_call_id: None,
             }],
             stream: false,
             options: None,

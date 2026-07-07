@@ -27,8 +27,10 @@ pub fn map_finish_reason(done_reason: Option<&str>) -> &'static str {
 
 /// Convert Ollama tool_call entries into the OpenAI ToolCall format.
 /// Returns None when the input is empty or every entry fails to parse.
-/// IDs are generated from a UUID since Ollama does not emit one. Argument
-/// objects are stringified because OpenAI's tool-call format requires it.
+/// Argument objects are stringified because OpenAI's tool-call format requires
+/// it. An `id`/`type` present on the entry is preserved (so a replayed
+/// assistant history message keeps the client's original ids); otherwise an id
+/// is synthesized from a UUID, since a fresh Ollama response does not emit one.
 pub fn ollama_tool_calls_to_openai(raw: Option<&Vec<serde_json::Value>>) -> Option<Vec<ToolCall>> {
     let raw = raw?;
     if raw.is_empty() {
@@ -43,9 +45,19 @@ pub fn ollama_tool_calls_to_openai(raw: Option<&Vec<serde_json::Value>>) -> Opti
                 Some(v) => serde_json::to_string(v).ok()?,
                 None => "{}".to_string(),
             };
+            let id = entry
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple()));
+            let call_type = entry
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("function")
+                .to_string();
             Some(ToolCall {
-                id: format!("call_{}", uuid::Uuid::new_v4().simple()),
-                call_type: "function".to_string(),
+                id,
+                call_type,
                 function: ToolCallFunction { name, arguments },
             })
         })
@@ -252,6 +264,10 @@ pub fn chat_request_to_ollama(req: &ChatCompletionRequest, stream: bool) -> Olla
                 // Preserve a prior assistant turn's tool calls so multi-turn
                 // tool conversations keep their history when replayed.
                 tool_calls: openai_tool_calls_to_ollama(m.tool_calls.as_deref()),
+                // Carry a tool result's name/id through so both backends can
+                // re-link the result to the call that produced it.
+                tool_name: m.name.clone(),
+                tool_call_id: m.tool_call_id.clone(),
             }
         })
         .collect();
@@ -286,6 +302,12 @@ pub fn chat_request_to_ollama(req: &ChatCompletionRequest, stream: bool) -> Olla
 /// (`[{function:{name, arguments}}]`). OpenAI stringifies `arguments`; Ollama
 /// expects the object, so we parse it back (falling back to the raw string if
 /// it is not valid JSON). Returns None when there are no tool calls.
+///
+/// The originating `id` and `type` are preserved as extra keys on each entry.
+/// Ollama ignores them, but keeping them lets [`ollama_tool_calls_to_openai`]
+/// re-emit an assistant history message with the client's original ids rather
+/// than freshly synthesized ones, so a downstream OpenAI-compatible backend
+/// can match tool results to their calls.
 pub fn openai_tool_calls_to_ollama(calls: Option<&[ToolCall]>) -> Option<Vec<serde_json::Value>> {
     let calls = calls?;
     if calls.is_empty() {
@@ -297,6 +319,8 @@ pub fn openai_tool_calls_to_ollama(calls: Option<&[ToolCall]>) -> Option<Vec<ser
             let arguments = serde_json::from_str::<serde_json::Value>(&c.function.arguments)
                 .unwrap_or_else(|_| serde_json::Value::String(c.function.arguments.clone()));
             serde_json::json!({
+                "id": c.id,
+                "type": c.call_type,
                 "function": { "name": c.function.name, "arguments": arguments }
             })
         })
@@ -335,6 +359,8 @@ pub fn ollama_chat_to_openai(
                 role: "assistant".to_string(),
                 content,
                 tool_calls,
+                tool_call_id: None,
+                name: None,
             },
             finish_reason: Some(finish_reason.to_string()),
         }],
@@ -455,6 +481,8 @@ mod tests {
             role: role.to_string(),
             content: Some(MessageContent::Text(content.to_string())),
             tool_calls: None,
+            tool_call_id: None,
+            name: None,
         }
     }
 
@@ -471,6 +499,8 @@ mod tests {
                 content: content.to_string(),
                 images: None,
                 tool_calls: None,
+                tool_name: None,
+                tool_call_id: None,
             },
             done: true,
             done_reason: done_reason.map(|s| s.to_string()),
@@ -505,6 +535,8 @@ mod tests {
                 role: "user".to_string(),
                 content: None,
                 tool_calls: None,
+                tool_call_id: None,
+                name: None,
             }],
             stream: None,
             temperature: None,
@@ -535,6 +567,8 @@ mod tests {
                     image_url: None,
                 }])),
                 tool_calls: None,
+                tool_call_id: None,
+                name: None,
             }],
             stream: None,
             temperature: None,
@@ -568,6 +602,8 @@ mod tests {
                     }),
                 }])),
                 tool_calls: None,
+                tool_call_id: None,
+                name: None,
             }],
             stream: None,
             temperature: None,
@@ -968,6 +1004,8 @@ mod tests {
                     arguments: "{\"location\":\"Paris\"}".to_string(),
                 },
             }]),
+            tool_call_id: None,
+            name: None,
         };
         let req = make_chat_req("m", vec![assistant], false);
         let ollama = chat_request_to_ollama(&req, false);
@@ -1066,6 +1104,10 @@ mod tests {
         let back = ollama_tool_calls_to_openai(Some(&ollama)).unwrap();
         assert_eq!(back[0].function.name, "f");
         assert_eq!(back[0].function.arguments, "{\"a\":1}");
+        // The original id/type survive the round trip (not re-synthesized), so
+        // a replayed assistant history keeps ids that tool results reference.
+        assert_eq!(back[0].id, "x");
+        assert_eq!(back[0].call_type, "function");
     }
 
     #[test]
@@ -1091,6 +1133,8 @@ mod tests {
                 tool_calls: Some(vec![serde_json::json!({
                     "function": {"name": "f", "arguments": {}}
                 })]),
+                tool_name: None,
+                tool_call_id: None,
             },
             done: true,
             done_reason: Some("stop".to_string()),
