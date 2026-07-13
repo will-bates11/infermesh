@@ -27,9 +27,11 @@
 //!     until it exits.
 //!
 //!   * Windows: the OS refuses to overwrite a running .exe. We rename the
-//!     current binary to `meshgpu.old.exe` (this *is* allowed) then move
-//!     the freshly downloaded file to the original path. The old copy is
-//!     cleaned up on the next launch.
+//!     current binary to `meshgpu.exe.old` (this *is* allowed) then move
+//!     the freshly downloaded file to the original path. If that second move
+//!     fails we roll the original binary back into place so the user is never
+//!     left without a working `meshgpu.exe`. The `.old` backup is swept up on
+//!     the next launch by `remove_stale_backup_on_startup`.
 
 use anyhow::{Context, Result, anyhow};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -356,27 +358,102 @@ pub fn install_binary(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o755))
-            .with_context(|| format!("failed to chmod {}", temp_path.display()))?;
-        // rename(2) over a running executable is allowed on Unix.
-        std::fs::rename(&temp_path, current_exe)
-            .with_context(|| format!("failed to install {}", current_exe.display()))?;
+        if let Err(e) = std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o755))
+        {
+            // Never leave the half-prepared `.new` file lying around.
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(e).with_context(|| format!("failed to chmod {}", temp_path.display()));
+        }
+        // rename(2) over a running executable is allowed on Unix, so this is
+        // a single atomic step: either the old inode or the new one is at the
+        // path, never nothing.
+        if let Err(e) = std::fs::rename(&temp_path, current_exe) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(e).with_context(|| format!("failed to install {}", current_exe.display()));
+        }
     }
 
     #[cfg(windows)]
     {
-        // Windows won't overwrite a running .exe but it will let us
-        // rename it out of the way. The leftover .old.exe is cleaned up
-        // on the next start (see remove_stale_backup_on_startup).
         let old_path: PathBuf = parent.join(format!("{stem}.old"));
-        let _ = std::fs::remove_file(&old_path);
-        std::fs::rename(current_exe, &old_path)
-            .with_context(|| format!("failed to rename current exe out of the way"))?;
-        std::fs::rename(&temp_path, current_exe)
-            .with_context(|| format!("failed to install {}", current_exe.display()))?;
+        swap_via_backup(current_exe, &old_path, &temp_path)?;
     }
 
     Ok(())
+}
+
+/// Install a freshly written binary on a platform that refuses to overwrite a
+/// running executable (Windows). `temp_path` must already hold the new bytes.
+///
+/// The move is a two-step dance because the destination is locked while the
+/// current process runs: first move the running binary aside to `old_path`,
+/// then move `temp_path` into its place. The hazard the older code had was
+/// that a failure of the *second* move left `current_exe` empty with no
+/// recovery. Here, if the install move fails we rename the original binary
+/// back so the user always ends up with a working `current_exe`; the only
+/// case we cannot fix is when that rollback rename itself fails, which we
+/// report explicitly so the user knows the working binary is sitting at
+/// `old_path`.
+///
+/// On success `old_path` is intentionally left behind (the OS may still have
+/// the old image mapped); `remove_stale_backup_on_startup` clears it on the
+/// next launch. This function is exercised on every platform by the tests but
+/// only wired into the install path on Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn swap_via_backup(current_exe: &Path, old_path: &Path, temp_path: &Path) -> Result<()> {
+    // Clear any stale backup from an earlier interrupted update so the move
+    // below is not blocked by an existing file.
+    let _ = std::fs::remove_file(old_path);
+
+    std::fs::rename(current_exe, old_path).with_context(|| {
+        format!(
+            "failed to move the current binary aside to {}",
+            old_path.display()
+        )
+    })?;
+
+    match std::fs::rename(temp_path, current_exe) {
+        Ok(()) => Ok(()),
+        Err(install_err) => {
+            // The install move failed and `current_exe` is now empty. Put the
+            // original binary back before returning so the user is not left
+            // without a working meshgpu, and drop the leftover `.new`.
+            let rollback = std::fs::rename(old_path, current_exe);
+            let _ = std::fs::remove_file(temp_path);
+            match rollback {
+                Ok(()) => Err(anyhow!(
+                    "failed to install the new binary at {current}: {install_err}; \
+                     rolled back to the previous version",
+                    current = current_exe.display(),
+                )),
+                Err(rollback_err) => Err(anyhow!(
+                    "failed to install the new binary at {current}: {install_err}; \
+                     and failed to restore the previous binary from {old}: {rollback_err}. \
+                     Your working binary is at {old}; move it back to {current} manually.",
+                    current = current_exe.display(),
+                    old = old_path.display(),
+                )),
+            }
+        }
+    }
+}
+
+/// Best-effort removal of the leftover files a self-update can strand next to
+/// the executable: `<exe>.old` (the backup a completed Windows swap keeps) and
+/// `<exe>.new` (a temp file from an interrupted update on any platform).
+///
+/// Call this once early in startup. Failures are ignored on purpose: a
+/// `.old` may still be locked by a daemon that has not exited yet, in which
+/// case the next launch retries. Removing nothing (the common case) is fine.
+pub fn remove_stale_backup_on_startup(current_exe: &Path) {
+    let (Some(parent), Some(name)) = (current_exe.parent(), current_exe.file_name()) else {
+        return;
+    };
+    let stem = name.to_string_lossy();
+    for suffix in ["old", "new"] {
+        let candidate = parent.join(format!("{stem}.{suffix}"));
+        let _ = std::fs::remove_file(candidate);
+    }
 }
 
 /// Top-level handler for `meshgpu self-update`.
@@ -586,5 +663,124 @@ mod tests {
         let signing = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
         let pubkey = signing.verifying_key();
         assert!(verify_signature(&pubkey, b"data", &[0u8; 10]).is_err());
+    }
+
+    // ---- install / rollback (issue #14) ----
+    //
+    // These exercise the real replacement paths against files in a temp dir on
+    // every platform, so the Windows-specific rollback logic is covered even
+    // when the suite runs on Linux/macOS. They never touch a running binary.
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        // A unique-enough dir under the OS temp location without pulling in a
+        // temp-dir dependency. Process id plus a caller tag keeps parallel
+        // test threads from colliding.
+        let dir =
+            std::env::temp_dir().join(format!("meshgpu-selfupdate-{}-{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn install_binary_replaces_contents_with_new_bytes() {
+        // The happy path through the public entry point, valid on Unix
+        // (atomic rename) and Windows (swap-via-backup) alike.
+        let dir = scratch_dir("install-happy");
+        let exe = dir.join("meshgpu-test-bin");
+        std::fs::write(&exe, b"OLD VERSION").unwrap();
+
+        install_binary(&exe, b"NEW VERSION").expect("install should succeed");
+
+        assert_eq!(std::fs::read(&exe).unwrap(), b"NEW VERSION");
+        // No stray temp file is left on the success path.
+        assert!(!dir.join("meshgpu-test-bin.new").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_via_backup_installs_and_keeps_backup_on_success() {
+        let dir = scratch_dir("swap-happy");
+        let exe = dir.join("app.exe");
+        let old = dir.join("app.exe.old");
+        let temp = dir.join("app.exe.new");
+        std::fs::write(&exe, b"OLD").unwrap();
+        std::fs::write(&temp, b"NEW").unwrap();
+
+        swap_via_backup(&exe, &old, &temp).expect("swap should succeed");
+
+        assert_eq!(std::fs::read(&exe).unwrap(), b"NEW", "new binary in place");
+        assert_eq!(
+            std::fs::read(&old).unwrap(),
+            b"OLD",
+            "previous binary retained as backup for next-start cleanup"
+        );
+        assert!(!temp.exists(), "temp consumed by the install move");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_via_backup_rolls_back_when_install_move_fails() {
+        // Force the second move to fail deterministically on every platform by
+        // pointing at a temp source that does not exist: renaming a missing
+        // file errors everywhere. The original binary must be restored.
+        let dir = scratch_dir("swap-rollback");
+        let exe = dir.join("app.exe");
+        let old = dir.join("app.exe.old");
+        let missing_temp = dir.join("app.exe.new"); // deliberately never created
+        std::fs::write(&exe, b"ORIGINAL").unwrap();
+
+        let err = swap_via_backup(&exe, &old, &missing_temp)
+            .expect_err("install move must fail when the temp source is missing");
+
+        assert!(
+            exe.exists(),
+            "current binary must be restored, not left missing"
+        );
+        assert_eq!(
+            std::fs::read(&exe).unwrap(),
+            b"ORIGINAL",
+            "restored binary must be the original bytes"
+        );
+        assert!(!old.exists(), "backup consumed by the rollback rename");
+        assert!(
+            format!("{err:#}").contains("rolled back"),
+            "error must report the rollback, got: {err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_stale_backup_on_startup_deletes_old_and_new_only() {
+        let dir = scratch_dir("stale-cleanup");
+        let exe = dir.join("meshgpu.exe");
+        let old = dir.join("meshgpu.exe.old");
+        let new = dir.join("meshgpu.exe.new");
+        let unrelated = dir.join("keep.txt");
+        for p in [&exe, &old, &new, &unrelated] {
+            std::fs::write(p, b"x").unwrap();
+        }
+
+        remove_stale_backup_on_startup(&exe);
+
+        assert!(exe.exists(), "must not delete the executable itself");
+        assert!(unrelated.exists(), "must not delete unrelated files");
+        assert!(!old.exists(), "stale .old must be removed");
+        assert!(!new.exists(), "stale .new must be removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_stale_backup_on_startup_is_a_noop_when_nothing_to_clean() {
+        // Must not panic or error when there are no leftovers (the common case
+        // on every normal launch).
+        let dir = scratch_dir("stale-noop");
+        let exe = dir.join("meshgpu.exe");
+        std::fs::write(&exe, b"x").unwrap();
+
+        remove_stale_backup_on_startup(&exe);
+
+        assert!(exe.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
