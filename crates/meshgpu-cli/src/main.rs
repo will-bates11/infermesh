@@ -582,6 +582,13 @@ async fn run() -> Result<()> {
     };
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
+    // Sweep up any backup/temp files a previous self-update left next to the
+    // executable (notably `<exe>.old` on Windows). Best-effort and cheap, so
+    // it runs on every launch regardless of the subcommand.
+    if let Ok(exe) = std::env::current_exe() {
+        self_update::remove_stale_backup_on_startup(&exe);
+    }
+
     // Compute data_dir before destructuring cli.command to avoid partial-move issues.
     let data_dir = data_dir_of(&cli);
     let identity_path = data_dir.join("identity.key");
