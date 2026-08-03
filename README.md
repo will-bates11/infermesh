@@ -38,6 +38,7 @@ If your goal is "share the models my machines can each already run, across all o
 - **Persistent mesh** - Peers are saved to disk and automatically reconnected on restart.
 - **Local-first** - Always tries local Ollama first. Only routes to the mesh when the model is not available locally.
 - **Prometheus metrics** - Request counters, latency histograms, and peer count at `/metrics`.
+- **Web dashboard** - A self-contained page at `/dashboard` shows connected peers, their models and routing scores, and a live log of recent routing decisions. Read-only; open `http://localhost:8080/dashboard`.
 
 ## Quick Start
 
@@ -324,6 +325,7 @@ MeshGPU exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for the
 |--------|------|-------------|
 | `GET` | `/health` | Health check (returns `"ok"`) |
 | `GET` | `/metrics` | Prometheus metrics |
+| `GET` | `/dashboard` | Self-contained web dashboard (peers, models, live routing decisions) |
 | `GET` | `/v1/models` | List available models (local + mesh), each with a `meshgpu` catalog extension |
 | `POST` | `/v1/chat/completions` | Chat completion (streaming and non-streaming) |
 | `POST` | `/v1/completions` | Text completion (streaming and non-streaming) |

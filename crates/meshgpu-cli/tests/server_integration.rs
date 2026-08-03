@@ -1203,3 +1203,71 @@ async fn test_capability_routing_prefers_vision_peer() {
     let all = mesh_a.find_peers_for_model_with_caps("shared", &[]).await;
     assert_eq!(all.len(), 2, "both peers serve the model by name");
 }
+
+#[tokio::test]
+async fn test_status_records_mesh_routing_decision() {
+    init_crypto();
+
+    let ollama_a = mock_ollama(vec!["only-on-a"], "from-a").await;
+    let ollama_b = mock_ollama(vec!["only-on-b"], "from-b").await;
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{ollama_b}")).await;
+
+    mesh_b
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            ..Default::default()
+        }])
+        .await;
+
+    let invite =
+        meshgpu_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        api_key: None,
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    // Route a request that only B can serve.
+    let chat = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "only-on-b",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat.status(), 200);
+
+    // The routing decision must now show up in /v1/status.
+    let status: serde_json::Value = client
+        .get(format!("http://{proxy_addr}/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let routes = status["recent_routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 1, "one routing decision recorded");
+    assert_eq!(routes[0]["model"], "only-on-b");
+    assert_eq!(routes[0]["peer"], "node-b");
+    assert_eq!(routes[0]["ok"], true);
+}

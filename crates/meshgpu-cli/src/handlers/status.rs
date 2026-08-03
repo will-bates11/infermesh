@@ -16,6 +16,9 @@ pub struct StatusResponse {
     pub peers: Vec<PeerStatusEntry>,
     pub local_models: Vec<String>,
     pub mesh_models: Vec<MeshModelEntry>,
+    /// Recent mesh routing decisions (newest first): which peer served which
+    /// model, at what score, and whether it succeeded.
+    pub recent_routes: Vec<meshgpu_net::routing_log::RouteRecord>,
 }
 
 #[derive(Serialize)]
@@ -70,6 +73,12 @@ pub async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
             (false, 0, Vec::new(), Vec::new(), 0)
         };
 
+    let recent_routes = state
+        .mesh
+        .as_ref()
+        .map(|m| m.recent_routes())
+        .unwrap_or_default();
+
     Json(StatusResponse {
         node_name: state.node_name,
         mesh_active,
@@ -78,5 +87,6 @@ pub async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
         peers,
         local_models,
         mesh_models,
+        recent_routes,
     })
 }

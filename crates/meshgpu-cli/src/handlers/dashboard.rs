@@ -1,0 +1,187 @@
+use axum::response::Html;
+
+/// Serve the self-contained mesh dashboard. The page is static HTML/CSS/JS
+/// with no external dependencies; it polls `/v1/status` for live data. Served
+/// unauthenticated (it contains no secrets), but the `/v1/status` data it
+/// fetches is subject to the same optional API-key auth as the rest of the
+/// API — the page prompts for the key and stores it for the session when a
+/// request comes back 401.
+pub async fn dashboard() -> Html<&'static str> {
+    Html(DASHBOARD_HTML)
+}
+
+const DASHBOARD_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MeshGPU Dashboard</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --fg: #1b1f24; --muted: #6b7480;
+    --border: #e3e6ea; --accent: #2f6feb; --ok: #1a7f37; --bad: #c1341a;
+    --chip: #eef1f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1215; --card: #171b20; --fg: #e6e9ed; --muted: #9aa4af;
+      --border: #262c33; --accent: #5b8cff; --ok: #3fb950; --bad: #f0603a;
+      --chip: #222932;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+    font: 14px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap;
+    padding: 18px 22px; border-bottom: 1px solid var(--border); }
+  h1 { font-size: 18px; margin: 0; }
+  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .04em;
+    color: var(--muted); margin: 0 0 10px; }
+  main { padding: 22px; max-width: 1100px; margin: 0 auto; display: grid;
+    gap: 22px; }
+  .badges { display: flex; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+  .chip { background: var(--chip); border: 1px solid var(--border);
+    border-radius: 999px; padding: 2px 10px; font-size: 12px; color: var(--muted); }
+  .card { background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 16px; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border);
+    white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px;
+    text-transform: uppercase; letter-spacing: .03em; }
+  tr:last-child td { border-bottom: none; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; }
+  .dot.up { background: var(--ok); } .dot.down { background: var(--bad); }
+  .ok { color: var(--ok); } .bad { color: var(--bad); }
+  .muted { color: var(--muted); }
+  .empty { color: var(--muted); padding: 8px 2px; }
+  .tags span { background: var(--chip); border-radius: 5px; padding: 1px 6px;
+    margin: 0 4px 4px 0; display: inline-block; font-size: 12px; }
+  #auth { display: none; gap: 8px; align-items: center; }
+  #auth input { padding: 5px 8px; border: 1px solid var(--border);
+    border-radius: 6px; background: var(--card); color: var(--fg); }
+  button { padding: 5px 12px; border: 1px solid var(--border); border-radius: 6px;
+    background: var(--accent); color: #fff; cursor: pointer; }
+  #err { color: var(--bad); }
+  code { background: var(--chip); padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>MeshGPU <span class="muted" id="node"></span></h1>
+  <div class="badges" id="badges"></div>
+  <div id="auth">
+    <input id="key" type="password" placeholder="API key" autocomplete="off">
+    <button id="save">Connect</button>
+  </div>
+</header>
+<main>
+  <div id="err"></div>
+  <section class="card">
+    <h2>Peers</h2>
+    <div id="peers"></div>
+  </section>
+  <section class="card">
+    <h2>Models</h2>
+    <div id="models"></div>
+  </section>
+  <section class="card">
+    <h2>Recent routing decisions</h2>
+    <div id="routes"></div>
+  </section>
+  <p class="muted" id="foot"></p>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+let keyNeeded = false;
+
+function authHeaders() {
+  const k = sessionStorage.getItem('meshgpu_key');
+  return k ? { 'Authorization': 'Bearer ' + k } : {};
+}
+
+function table(cols, rows) {
+  if (!rows.length) return '<div class="empty">None.</div>';
+  const head = cols.map(c => '<th>' + esc(c.label) + '</th>').join('');
+  const body = rows.map(r =>
+    '<tr>' + cols.map(c => '<td>' + c.cell(r) + '</td>').join('') + '</tr>').join('');
+  return '<table><thead><tr>' + head + '</tr></thead><tbody>' + body + '</tbody></table>';
+}
+
+function ago(secs) {
+  if (!secs) return '';
+  const d = Math.max(0, Math.floor(Date.now()/1000) - secs);
+  if (d < 60) return d + 's ago';
+  if (d < 3600) return Math.floor(d/60) + 'm ago';
+  return Math.floor(d/3600) + 'h ago';
+}
+
+function render(s) {
+  $('node').textContent = s.node_name ? '· ' + s.node_name : '';
+  $('badges').innerHTML =
+    '<span class="chip"><span class="dot ' + (s.mesh_active?'up':'down') + '"></span> ' +
+      (s.mesh_active ? 'mesh active' : 'mesh off') + '</span>' +
+    '<span class="chip">' + s.peer_count + ' peer' + (s.peer_count===1?'':'s') + '</span>' +
+    '<span class="chip">' + s.total_mesh_requests + ' mesh requests</span>';
+
+  $('peers').innerHTML = table([
+    { label: 'Node', cell: p => esc(p.node_name) },
+    { label: 'Address', cell: p => '<span class="muted">' + esc(p.addr) + '</span>' },
+    { label: 'Models', cell: p => p.model_count },
+    { label: 'Score', cell: p => p.routing_score },
+    { label: 'OK', cell: p => '<span class="ok">' + p.metrics.successes + '</span>' },
+    { label: 'Fail', cell: p => '<span class="bad">' + p.metrics.failures + '</span>' },
+    { label: 'Active', cell: p => p.metrics.active_requests },
+    { label: 'Avg ms', cell: p => Math.round(p.metrics.avg_latency_ms) },
+  ], s.peers || []);
+
+  const models = (s.local_models || []).map(m => ({ model: m, where: 'local' }))
+    .concat((s.mesh_models || []).map(m => ({ model: m.model, where: 'mesh:' + m.peer })));
+  $('models').innerHTML = table([
+    { label: 'Model', cell: m => esc(m.model) },
+    { label: 'Served by', cell: m => '<span class="tags"><span>' + esc(m.where) + '</span></span>' },
+  ], models);
+
+  $('routes').innerHTML = table([
+    { label: 'When', cell: r => '<span class="muted">' + ago(r.unix_secs) + '</span>' },
+    { label: 'Model', cell: r => esc(r.model) },
+    { label: 'Routed to', cell: r => esc(r.peer) },
+    { label: 'Score', cell: r => r.score },
+    { label: 'Result', cell: r => r.ok ? '<span class="ok">ok</span>' : '<span class="bad">failed</span>' },
+  ], s.recent_routes || []);
+
+  $('foot').textContent = 'Updated ' + new Date().toLocaleTimeString() + ' · refreshes every 3s';
+}
+
+async function refresh() {
+  try {
+    const resp = await fetch('/v1/status', { headers: authHeaders() });
+    if (resp.status === 401) { showAuth(true); return; }
+    if (!resp.ok) { $('err').textContent = 'Status ' + resp.status; return; }
+    showAuth(false);
+    $('err').textContent = '';
+    render(await resp.json());
+  } catch (e) {
+    $('err').textContent = 'Cannot reach the proxy.';
+  }
+}
+
+function showAuth(on) {
+  keyNeeded = on;
+  $('auth').style.display = on ? 'flex' : 'none';
+  if (on) $('err').textContent = 'This proxy requires an API key.';
+}
+
+$('save').addEventListener('click', () => {
+  const v = $('key').value.trim();
+  if (v) { sessionStorage.setItem('meshgpu_key', v); $('key').value = ''; refresh(); }
+});
+$('key').addEventListener('keydown', e => { if (e.key === 'Enter') $('save').click(); });
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
+"##;
