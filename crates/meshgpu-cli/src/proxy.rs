@@ -225,6 +225,10 @@ pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Route
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(handlers::metrics::metrics))
+        // The dashboard page itself is static and unauthenticated (it holds no
+        // secrets); the `/v1/status` data it fetches stays behind the API-key
+        // auth layer, and the page prompts for the key when it gets a 401.
+        .route("/dashboard", get(handlers::dashboard::dashboard))
         .merge(api_routes)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn(metrics_middleware))
