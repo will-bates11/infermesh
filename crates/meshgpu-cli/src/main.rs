@@ -105,6 +105,13 @@ enum Commands {
         /// periodically re-registers so its advertised address stays fresh.
         #[arg(long)]
         rendezvous: Option<String>,
+        /// Discover and auto-connect to peers on the local network via mDNS.
+        /// The node advertises its mesh endpoint and dials any peer it finds
+        /// advertising the same, admitting them through the normal trust model
+        /// (trust-on-first-use unless --no-tofu). Off by default; intended for
+        /// same-LAN "my own machines" setups. See docs/NETWORKING.md.
+        #[arg(long)]
+        lan_discovery: bool,
     },
     /// Manage invite codes
     Invite {
@@ -682,6 +689,7 @@ async fn run() -> Result<()> {
             no_tofu,
             enable_directory,
             rendezvous,
+            lan_discovery,
         } => {
             let config = Config::load(&data_dir).context("failed to load meshgpu.toml")?;
 
@@ -880,6 +888,27 @@ async fn run() -> Result<()> {
                     }
                 }
             }
+
+            // Opt-in LAN discovery. Keep the handle alive for the daemon's
+            // lifetime; dropping it stops advertising and browsing.
+            let _lan_discovery = if lan_discovery {
+                match meshgpu_net::lan::start(Arc::clone(&mesh), mesh_port, &node_name) {
+                    Ok(handle) => {
+                        eprintln!(
+                            "LAN discovery ENABLED. Advertising on mDNS and auto-connecting to \
+                             peers found on this network (admitted per the trust model)."
+                        );
+                        Some(handle)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to start LAN discovery");
+                        eprintln!("Warning: could not start LAN discovery: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
 
             // Spawn background tasks and keep their JoinHandles for supervision.
             let mesh_listener = Arc::clone(&mesh);

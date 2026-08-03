@@ -8,6 +8,7 @@ All notable changes to MeshGPU are documented here.
 
 ### Added
 
+- Opt-in LAN peer discovery over mDNS/DNS-SD (`meshgpu start --lan-discovery`). A node advertises its mesh endpoint as a `_meshgpu._udp.local.` service whose TXT record carries its Ed25519 public key, browses for the same, and auto-dials any peer it finds, removing the find-IP-and-copy-invite step for same-network onboarding. Discovered peers are admitted through the existing trust model (trust-on-first-use unless `--no-tofu`) and the dial pins the advertised public key over mTLS, so discovery surfaces candidates but grants no trust of its own. Off by default; intended for trusted LANs.
 - Container distribution: a multi-stage `Dockerfile`, `.dockerignore`, and `docker-compose.yml`. The image builds the release binary, runs as an unprivileged user, auto-generates a node identity on first `start` (so a single `docker run` works), exposes the HTTP API (8080/tcp) and QUIC mesh port (9990/udp), and persists `~/.meshgpu` via a volume. Registry publishing automation and package-manager installs (Homebrew, Scoop/winget) are tracked as follow-ups.
 - Crate publish metadata (per-crate `description`, inherited `license`/`repository`/`homepage`, and versioned internal path deps) so the workspace can be published to crates.io and `cargo install meshgpu` works.
 - Shell completions via `meshgpu completions <bash|zsh|fish|powershell|elvish>`.

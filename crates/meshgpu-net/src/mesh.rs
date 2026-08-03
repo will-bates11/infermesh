@@ -1163,6 +1163,13 @@ impl Mesh {
         &self.identity
     }
 
+    /// True when a peer with this public key currently has an active
+    /// connection. Used to skip re-dialing peers that LAN discovery or a
+    /// reconnect already established.
+    pub async fn is_peer_connected(&self, public_key: &[u8; 32]) -> bool {
+        self.peers_snapshot().await.contains_key(public_key)
+    }
+
     /// Save current peers to the peers file.
     pub async fn save_peers(&self) {
         let Some(ref data_dir) = self.data_dir else {
