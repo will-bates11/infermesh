@@ -15,7 +15,7 @@ All notable changes to MeshGPU are documented here.
 - Crate publish metadata (per-crate `description`, inherited `license`/`repository`/`homepage`, and versioned internal path deps) so the workspace can be published to crates.io and `cargo install meshgpu` works.
 - Shell completions via `meshgpu completions <bash|zsh|fish|powershell|elvish>`.
 - `--debug` flag to enable debug-level log output without setting `RUST_LOG`.
-- `--expires-hours` option for `meshgpu invite create` (default: 24 hours). Invites now include an expiry timestamp by default.
+- `--expires-hours` option for `meshgpu invite create` (default: 1 hour). Invites now include an expiry timestamp by default.
 - `node_name` field in `/v1/status` response now reflects the configured node name (from `meshgpu init --name` or `node_name.txt`) rather than the raw hostname.
 - Peer hostnames received over the network are sanitized (control characters stripped, length capped at 64 characters) before being used in logs or displayed to users.
 - `POST /v1/embeddings` now returns an OpenAI-format error body (`invalid_request_error`) when the request body is malformed, consistent with all other API endpoints.

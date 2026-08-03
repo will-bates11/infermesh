@@ -218,20 +218,27 @@ Each peer maintains atomic metrics:
 | `failures` | counter | +1 on connection/relay error |
 | `active_requests` | gauge | +1 on start, -1 on complete |
 | `avg_latency_ms` | EMA | Updated with 0.3 weight on each success |
+| `consecutive_failures` | counter | +1 on each failure, reset to 0 on success |
 
-Score formula (lower = better):
+Score formula (lower = better). The multipliers are the default
+`ScoreWeights` and are configurable per node via the `[mesh]` config:
 
 ```
 score = avg_latency_ms
       + (active_requests * 200)
-      + failure_penalty
+      + lifetime_failure_penalty
+      + (consecutive_failures * 500)
 
-failure_penalty = if (successes + failures) > 0 {
+lifetime_failure_penalty = if (successes + failures) > 0 {
     (failures * 1000) / (successes + failures)
 } else {
     0
 }
 ```
+
+The `consecutive_failures` term sharply deprioritizes a peer that is
+failing right now (its streak resets to 0 on the next success), while
+the lifetime term reflects its long-run reliability.
 
 This means:
 - **Fast peers** with low latency are preferred

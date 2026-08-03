@@ -4,9 +4,9 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.88-orange.svg)](https://github.com/will-bates11/meshgpu/blob/main/Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Peer-to-peer mesh network for sharing GPU resources across machines for local LLM inference.**
+**Peer-to-peer mesh that routes LLM requests across your machines behind one OpenAI-compatible API.**
 
-MeshGPU lets you pool the GPU/compute of multiple machines into a single OpenAI-compatible API. Any application that works with the OpenAI API can point at MeshGPU and transparently access models running on any machine in the mesh - no central server, no cloud, no API keys to external services.
+MeshGPU puts the models running on all your machines behind a single OpenAI-compatible endpoint. Any application that speaks the OpenAI API can point at MeshGPU and reach a model on whichever machine in the mesh can serve it; each request is routed as a whole to the best available peer - no central server, no cloud, no external API keys. It routes whole requests to one machine at a time; it does not combine several machines' compute on a single request (see [What MeshGPU is (and isn't)](#what-meshgpu-is-and-isnt)).
 
 ```
 +-----------------------+         QUIC/mTLS          +-----------------------+
@@ -22,7 +22,7 @@ MeshGPU lets you pool the GPU/compute of multiple machines into a single OpenAI-
 
 ## What MeshGPU is (and isn't)
 
-MeshGPU is a **request-level router across your own machines**. It sends each whole request to the best peer that can serve the requested model, behind a single OpenAI-compatible endpoint, over a secure peer-to-peer transport that can traverse NATs (via the rendezvous / hole-punch path) without a VPN or exposed ports.
+MeshGPU is a **request-level router across your own machines**. It sends each whole request to the best peer that can serve the requested model, behind a single OpenAI-compatible endpoint, over a secure peer-to-peer transport. It can traverse common (cone) NATs without port forwarding via a built-in rendezvous / hole-punch path; symmetric NAT still needs WireGuard (see [Cross-network deployment](#cross-network-deployment)).
 
 It is **not** a model-sharding system. It does not split one model's tensors across several machines (the approach of exo, llama.cpp RPC, or Petals). The practical consequence: the mesh can serve any model that fits on at least one peer and routes each request to the best such peer, but it cannot run a model larger than your single biggest machine.
 
@@ -36,7 +36,7 @@ If your goal is "share the models my machines can each already run, across all o
 - **Smart routing** - Requests are scored and routed to the best peer by latency, current load, and failure rate. Failed requests automatically retry on alternative peers.
 - **True streaming** - Token-by-token SSE streaming works through mesh relay, not buffered.
 - **Persistent mesh** - Peers are saved to disk and automatically reconnected on restart.
-- **Local-first** - Always tries local Ollama first. Only routes to the mesh when the model is not available locally.
+- **Local-first** - Always tries local Ollama first. Routes to the mesh only when local can't serve the request: the model is not pulled locally, or the local backend is unreachable.
 - **Prometheus metrics** - Request counters, latency histograms, and peer count at `/metrics`.
 - **Web dashboard** - A self-contained page at `/dashboard` shows connected peers, their models and routing scores, and a live log of recent routing decisions. Read-only; open `http://localhost:8080/dashboard`.
 
@@ -223,9 +223,10 @@ Test-connect to a peer using an invite code (one-shot, not persistent).
 
 List locally available Ollama models.
 
-| Flag | Description |
-|------|-------------|
-| `--json` | Emit machine-readable JSON instead of a human-formatted list |
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--json` | off | Emit machine-readable JSON instead of a human-formatted list |
+| `--ollama-url` | `http://localhost:11434` | Ollama server URL to query |
 
 ### `meshgpu status`
 
@@ -329,7 +330,7 @@ MeshGPU exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for the
 | `GET` | `/v1/models` | List available models (local + mesh), each with a `meshgpu` catalog extension |
 | `POST` | `/v1/chat/completions` | Chat completion (streaming and non-streaming) |
 | `POST` | `/v1/completions` | Text completion (streaming and non-streaming) |
-| `POST` | `/v1/embeddings` | Generate embeddings (served locally; falls back to mesh peers if the model is not available locally) |
+| `POST` | `/v1/embeddings` | Generate embeddings (served locally; falls back to mesh peers when the model is not available locally or the local backend is unreachable) |
 | `GET` | `/v1/status` | Mesh status, peer list, routing metrics |
 
 Each `/v1/models` entry carries a `meshgpu` extension (ignored by plain OpenAI clients) describing which nodes can serve the model and its aggregated metadata, so a client can see the whole fleet's coverage and pick by capability:
@@ -371,14 +372,24 @@ curl -N http://localhost:8080/v1/chat/completions \
 ## Cross-network deployment
 
 If your nodes live on different networks (separate LANs, a home machine
-and a colocated server, two offices), the simplest path is to run
-WireGuard between them and bind MeshGPU to the WireGuard addresses. The
-full recipe with example configs is in
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+and a colocated server, two offices), you have two options.
 
-Built-in NAT traversal is planned (see the roadmap); until it lands,
-WireGuard is the recommended way to span machines that aren't on the
-same LAN.
+- **Built-in rendezvous / hole-punch.** Run one publicly reachable node
+  with `--enable-directory`, register your other nodes against it with
+  `--rendezvous`, and hand out `mesh3r-` invites (`invite create
+  --via-rendezvous`). Peers then discover each other by public key and
+  connect via QUIC simultaneous-open hole punching, with no port
+  forwarding. This works through common (full-cone, restricted-cone,
+  port-restricted) NATs. It does **not** traverse symmetric NAT
+  (carrier-grade NAT, some corporate firewalls), which has no
+  STUN/ICE-free fix.
+- **WireGuard.** For symmetric NAT, stable addressing across changing
+  ISP-assigned IPs, or keeping the mesh port off the public internet
+  entirely, run WireGuard between the nodes and bind MeshGPU to the
+  WireGuard addresses.
+
+The full recipe for both, with example configs, is in
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## Architecture
 
@@ -398,8 +409,8 @@ crates/
 
 1. Client sends a request to the local MeshGPU proxy.
 2. Proxy tries the local Ollama instance first.
-3. If local fails (model not found), it queries the mesh for peers that have the model.
-4. Peers are ranked by routing score: `latency + (active_load * 200) + (failure_penalty)`.
+3. If local can't serve it (model not pulled, or the local backend is unreachable), it queries the mesh for peers that have the model.
+4. Peers are ranked by routing score: `latency + (active_load * 200) + lifetime_failure_penalty + (consecutive_failures * 500)` (weights configurable in `[mesh]`).
 5. Request is sent to the best peer via encrypted QUIC relay.
 6. If that peer fails, the next-best peer is tried automatically.
 7. Response streams back to the client in real-time.
