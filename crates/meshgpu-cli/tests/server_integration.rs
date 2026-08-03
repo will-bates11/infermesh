@@ -293,6 +293,7 @@ async fn test_chat_falls_back_to_mesh_peer_when_local_lacks_model() {
             name: "only-on-a".to_string(),
             parameter_size: None,
             quantization: None,
+            ..Default::default()
         }])
         .await;
     mesh_b
@@ -300,6 +301,7 @@ async fn test_chat_falls_back_to_mesh_peer_when_local_lacks_model() {
             name: "only-on-b".to_string(),
             parameter_size: None,
             quantization: None,
+            ..Default::default()
         }])
         .await;
 
@@ -367,6 +369,7 @@ async fn test_chat_falls_back_to_mesh_when_local_ollama_down() {
             name: "shared-model".to_string(),
             parameter_size: None,
             quantization: None,
+            ..Default::default()
         }])
         .await;
 
@@ -607,6 +610,7 @@ async fn test_chat_fails_over_to_second_peer_when_first_is_broken() {
             name: "shared-model".to_string(),
             parameter_size: None,
             quantization: None,
+            ..Default::default()
         }])
         .await;
     }
@@ -771,6 +775,7 @@ async fn test_relay_works_across_heterogeneous_backends() {
             name: "only-on-a".to_string(),
             parameter_size: None,
             quantization: None,
+            ..Default::default()
         }])
         .await;
     mesh_b
@@ -778,6 +783,7 @@ async fn test_relay_works_across_heterogeneous_backends() {
             name: "only-on-b".to_string(),
             parameter_size: None,
             quantization: None,
+            ..Default::default()
         }])
         .await;
 
@@ -854,6 +860,7 @@ async fn test_relay_denied_by_responder_trust_policy() {
             name: "only-on-a".to_string(),
             parameter_size: None,
             quantization: None,
+            ..Default::default()
         }])
         .await;
     mesh_b
@@ -861,6 +868,7 @@ async fn test_relay_denied_by_responder_trust_policy() {
             name: "only-on-b".to_string(),
             parameter_size: None,
             quantization: None,
+            ..Default::default()
         }])
         .await;
 
@@ -938,6 +946,7 @@ async fn test_relay_rate_limit_returns_429_after_quota() {
             name: "only-on-b".to_string(),
             parameter_size: None,
             quantization: None,
+            ..Default::default()
         }])
         .await;
 
@@ -1030,6 +1039,7 @@ async fn test_relay_allowed_by_explicit_grant() {
             name: "only-on-b".to_string(),
             parameter_size: None,
             quantization: None,
+            ..Default::default()
         }])
         .await;
 
@@ -1076,4 +1086,120 @@ async fn test_relay_allowed_by_explicit_grant() {
         body["choices"][0]["message"]["content"].as_str().unwrap(),
         "from-b",
     );
+}
+
+#[tokio::test]
+async fn test_models_catalog_exposes_mesh_providers_and_capabilities() {
+    init_crypto();
+
+    // A serves one local model; peer B advertises a vision model.
+    let ollama_a = mock_ollama(vec!["llama3:8b"], "x").await;
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{ollama_a}")).await;
+
+    mesh_b
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "llava:7b".to_string(),
+            family: Some("llava".to_string()),
+            capabilities: vec![meshgpu_core::capability::CAP_VISION.to_string()],
+            ..Default::default()
+        }])
+        .await;
+
+    let invite =
+        meshgpu_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        api_key: None,
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let body: serde_json::Value = reqwest::get(format!("http://{addr}/v1/models"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let data = body["data"].as_array().unwrap();
+
+    let local = data
+        .iter()
+        .find(|m| m["id"] == "llama3:8b")
+        .expect("local model listed");
+    assert_eq!(local["meshgpu"]["providers"][0], "local");
+
+    let vision = data
+        .iter()
+        .find(|m| m["id"] == "llava:7b")
+        .expect("peer's vision model listed in the catalog");
+    let providers: Vec<&str> = vision["meshgpu"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert!(
+        providers.contains(&"mesh:node-b"),
+        "vision model should advertise node-b as a provider, got {providers:?}"
+    );
+    assert_eq!(vision["meshgpu"]["capabilities"][0], "vision");
+    assert_eq!(vision["meshgpu"]["family"], "llava");
+}
+
+#[tokio::test]
+async fn test_capability_routing_prefers_vision_peer() {
+    init_crypto();
+
+    let ollama = mock_ollama(vec!["shared"], "x").await;
+    let (mesh_a, _a) = make_mesh_node("node-a", format!("http://{ollama}")).await;
+    let (mesh_vision, addr_v) = make_mesh_node("node-vision", format!("http://{ollama}")).await;
+    let (mesh_text, addr_t) = make_mesh_node("node-text", format!("http://{ollama}")).await;
+
+    // Both peers advertise the same model name; only one is vision-capable.
+    mesh_vision
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "shared".to_string(),
+            capabilities: vec![meshgpu_core::capability::CAP_VISION.to_string()],
+            ..Default::default()
+        }])
+        .await;
+    mesh_text
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "shared".to_string(),
+            ..Default::default()
+        }])
+        .await;
+
+    for (addr, mesh) in [(addr_v, &mesh_vision), (addr_t, &mesh_text)] {
+        let invite =
+            meshgpu_crypto::invite::InviteData::new(addr, mesh.identity().public_key_bytes());
+        mesh_a.connect_to_peer(&invite).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    // A request needing vision must resolve to the vision peer only.
+    let vision_only = mesh_a
+        .find_peers_for_model_with_caps("shared", &[meshgpu_core::capability::CAP_VISION])
+        .await;
+    assert_eq!(vision_only.len(), 1, "only the vision peer should match");
+    assert_eq!(vision_only[0].capabilities.node_name, "node-vision");
+
+    // With no capability requirement, both peers are candidates.
+    let all = mesh_a.find_peers_for_model_with_caps("shared", &[]).await;
+    assert_eq!(all.len(), 2, "both peers serve the model by name");
 }

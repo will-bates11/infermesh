@@ -1,13 +1,81 @@
 use serde::{Deserialize, Serialize};
 
+use crate::ollama_types::OllamaModel;
+
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// A model available on a node.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelCapability {
     pub name: String,
     pub parameter_size: Option<String>,
     pub quantization: Option<String>,
+    /// Model family (e.g. "llama", "qwen2", "llava"). From the backend's
+    /// model metadata. `#[serde(default)]` so a peer on an older protocol
+    /// (which omits it) still deserializes.
+    #[serde(default)]
+    pub family: Option<String>,
+    /// Structured capabilities this model supports, e.g. `["vision"]`. Used to
+    /// route requests by requirement (a request carrying an image prefers a
+    /// vision-capable peer) rather than by model name alone. Empty for a model
+    /// with no recognized special capabilities, or a peer on an older protocol.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+impl ModelCapability {
+    /// Build a capability entry from a backend model listing, inferring the
+    /// structured `capabilities` from the model name and family.
+    pub fn from_ollama_model(m: &OllamaModel) -> Self {
+        let family = m.details.as_ref().and_then(|d| d.family.clone());
+        let capabilities = infer_capabilities(&m.name, family.as_deref());
+        Self {
+            name: m.name.clone(),
+            parameter_size: m.details.as_ref().and_then(|d| d.parameter_size.clone()),
+            quantization: m
+                .details
+                .as_ref()
+                .and_then(|d| d.quantization_level.clone()),
+            family,
+            capabilities,
+        }
+    }
+
+    /// True when this model advertises every capability in `required`.
+    pub fn has_capabilities(&self, required: &[&str]) -> bool {
+        required
+            .iter()
+            .all(|req| self.capabilities.iter().any(|c| c == req))
+    }
+}
+
+/// Capability marker for a model that accepts image input.
+pub const CAP_VISION: &str = "vision";
+
+/// Infer a model's structured capabilities from its name and family.
+///
+/// Backends like Ollama's `/api/tags` do not report modality directly, so we
+/// recognize the well-known vision model families by name. This is a
+/// best-effort heuristic (a curated substring match), not an authoritative
+/// probe; an unrecognized vision model simply routes by name as before.
+pub fn infer_capabilities(name: &str, family: Option<&str>) -> Vec<String> {
+    // Substrings that mark a vision-capable model. Kept conservative to avoid
+    // false positives; extend as new multimodal families appear.
+    const VISION_MARKERS: [&str; 7] = [
+        "llava",
+        "vision",
+        "moondream",
+        "bakllava",
+        "-vl", // qwen2-vl, qwen2.5-vl, ...
+        "minicpm-v",
+        "pixtral",
+    ];
+    let haystack = format!("{name} {}", family.unwrap_or("")).to_lowercase();
+    let mut caps = Vec::new();
+    if VISION_MARKERS.iter().any(|m| haystack.contains(m)) {
+        caps.push(CAP_VISION.to_string());
+    }
+    caps
 }
 
 /// A node's capability advertisement sent to peers.
@@ -53,6 +121,7 @@ mod tests {
                 name: "llama3:8b".to_string(),
                 parameter_size: Some("8B".to_string()),
                 quantization: Some("Q4_K_M".to_string()),
+                ..Default::default()
             }],
             accepting_requests: true,
             version: PROTOCOL_VERSION,
@@ -101,6 +170,7 @@ mod tests {
             name: "phi3".to_string(),
             parameter_size: None,
             quantization: None,
+            ..Default::default()
         };
         let json = serde_json::to_string(&model).unwrap();
         let decoded: ModelCapability = serde_json::from_str(&json).unwrap();
@@ -115,6 +185,7 @@ mod tests {
                 name: format!("model-{i:06}"),
                 parameter_size: Some("7B".to_string()),
                 quantization: Some("Q4_K_M".to_string()),
+                ..Default::default()
             })
             .collect();
         let msg = CapabilityMessage {
@@ -130,5 +201,71 @@ mod tests {
         let truncated = &json[..64 * 1024];
         let result: Result<CapabilityMessage, _> = serde_json::from_str(truncated);
         assert!(result.is_err(), "truncated JSON must fail to parse");
+    }
+
+    #[test]
+    fn infer_capabilities_flags_known_vision_models() {
+        for name in [
+            "llava:7b",
+            "llama3.2-vision",
+            "qwen2-vl",
+            "moondream",
+            "pixtral",
+        ] {
+            assert_eq!(
+                infer_capabilities(name, None),
+                vec![CAP_VISION.to_string()],
+                "{name} should be flagged vision"
+            );
+        }
+    }
+
+    #[test]
+    fn infer_capabilities_empty_for_text_models() {
+        for name in ["llama3:8b", "qwen2:7b", "phi3", "mistral"] {
+            assert!(
+                infer_capabilities(name, Some("llama")).is_empty(),
+                "{name} should have no special capabilities"
+            );
+        }
+    }
+
+    #[test]
+    fn has_capabilities_matches_required_set() {
+        let vision = ModelCapability {
+            name: "llava".to_string(),
+            capabilities: vec![CAP_VISION.to_string()],
+            ..Default::default()
+        };
+        let text = ModelCapability {
+            name: "llama3".to_string(),
+            ..Default::default()
+        };
+        assert!(vision.has_capabilities(&[CAP_VISION]));
+        assert!(vision.has_capabilities(&[])); // no requirement always matches
+        assert!(!text.has_capabilities(&[CAP_VISION]));
+        assert!(text.has_capabilities(&[]));
+    }
+
+    #[test]
+    fn from_ollama_model_carries_metadata_and_infers_vision() {
+        use crate::ollama_types::{OllamaModel, OllamaModelDetails};
+        let m = OllamaModel {
+            name: "llava:13b".to_string(),
+            model: None,
+            modified_at: None,
+            size: None,
+            details: Some(OllamaModelDetails {
+                family: Some("llava".to_string()),
+                parameter_size: Some("13B".to_string()),
+                quantization_level: Some("Q4_0".to_string()),
+            }),
+        };
+        let cap = ModelCapability::from_ollama_model(&m);
+        assert_eq!(cap.name, "llava:13b");
+        assert_eq!(cap.parameter_size.as_deref(), Some("13B"));
+        assert_eq!(cap.quantization.as_deref(), Some("Q4_0"));
+        assert_eq!(cap.family.as_deref(), Some("llava"));
+        assert_eq!(cap.capabilities, vec![CAP_VISION.to_string()]);
     }
 }

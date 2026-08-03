@@ -324,11 +324,21 @@ MeshGPU exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for the
 |--------|------|-------------|
 | `GET` | `/health` | Health check (returns `"ok"`) |
 | `GET` | `/metrics` | Prometheus metrics |
-| `GET` | `/v1/models` | List available models (local + mesh) |
+| `GET` | `/v1/models` | List available models (local + mesh), each with a `meshgpu` catalog extension |
 | `POST` | `/v1/chat/completions` | Chat completion (streaming and non-streaming) |
 | `POST` | `/v1/completions` | Text completion (streaming and non-streaming) |
 | `POST` | `/v1/embeddings` | Generate embeddings (served locally; falls back to mesh peers if the model is not available locally) |
 | `GET` | `/v1/status` | Mesh status, peer list, routing metrics |
+
+Each `/v1/models` entry carries a `meshgpu` extension (ignored by plain OpenAI clients) describing which nodes can serve the model and its aggregated metadata, so a client can see the whole fleet's coverage and pick by capability:
+
+```json
+{ "id": "llava:7b", "object": "model", "owned_by": "ollama",
+  "meshgpu": { "providers": ["local", "mesh:studio-box"],
+               "parameter_size": "7B", "family": "llava", "capabilities": ["vision"] } }
+```
+
+Routing is capability-aware: a chat request carrying an image is preferentially routed to a peer whose model advertises `vision`, falling back to name matching when no peer advertises the capability.
 
 ### Client compatibility
 
