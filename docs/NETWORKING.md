@@ -138,9 +138,22 @@ meshgpu invite create --addr <your-public-ip>:9990
 
 > **Note:** Invite codes encode the address you specify with `--addr`. This is the address remote peers will attempt to connect to. Always use the address reachable from the other machine - LAN IP for local connections, public IP (with port forwarding) for remote connections.
 
+### Built-in rendezvous and hole punching (no port forwarding)
+
+As an alternative to port forwarding, MeshGPU ships a rendezvous /
+hole-punch path: run one publicly reachable node with `--enable-directory`,
+register your other nodes against it with `--rendezvous`, and hand out
+`mesh3r-` invites created with `invite create --via-rendezvous`. Peers
+then look each other up by public key at the rendezvous and connect via
+QUIC simultaneous-open hole punching, so neither side needs an inbound
+port forwarded. This works through full-cone, restricted-cone, and
+port-restricted-cone NATs. See
+[docs/DEPLOYMENT.md](DEPLOYMENT.md#hole-punching-for-two-nat-connections)
+for the full setup and the NAT-type support table.
+
 ### Symmetric NAT
 
-Symmetric NAT (common on corporate networks and some mobile providers) can block direct QUIC connections. In this case:
+Symmetric NAT (common on corporate networks and some mobile providers) can block direct QUIC connections, and the hole-punch path above cannot traverse it either (there is no STUN/ICE-free fix). In this case:
 
 - Put both nodes on a VPN (WireGuard, Tailscale, etc.) and use VPN addresses in invites.
 - Use a cloud VM as an intermediary node that both machines can reach.

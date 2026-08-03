@@ -30,8 +30,13 @@ guarantees here. It's solving three operational problems:
 3. **No public exposure.** UDP/9990 only listens inside the tunnel.
    Nothing on the public internet sees a MeshGPU port.
 
-WireGuard is the recommended option for now. NAT traversal directly in
-MeshGPU is on the roadmap (Phase A2) but isn't shipped yet.
+MeshGPU also ships a built-in rendezvous / hole-punch path that connects
+peers through common (cone) NATs without port forwarding or WireGuard
+(see [Hole punching for two-NAT connections](#hole-punching-for-two-nat-connections)
+below). WireGuard remains the recommended option when you need to
+traverse symmetric NAT, want stable addressing across changing
+ISP-assigned IPs, or want the mesh port kept off the public internet
+entirely, none of which the hole-punch path provides.
 
 ---
 
