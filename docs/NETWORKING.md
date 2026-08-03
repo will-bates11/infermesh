@@ -65,8 +65,32 @@ meshgpu invite create --addr 192.168.1.100:9990
 
 ```bash
 # Machine B
-meshgpu start --port 8080 --mesh-port 9990 --connect "mesh2-..."
+meshgpu start --port 8080 --mesh-port 9990 --connect "mesh3-..."
 ```
+
+### Zero-config: LAN auto-discovery (mDNS)
+
+On a trusted local network you can skip the find-IP-and-copy-invite dance
+entirely. Start each node with `--lan-discovery` and they advertise themselves
+over mDNS and auto-connect to any peer they find:
+
+```bash
+# On every machine (no invite needed)
+meshgpu start --lan-discovery
+```
+
+Each node advertises a `_meshgpu._udp.local.` service whose TXT record carries
+its Ed25519 public key, browses for the same, and dials any peer it finds. A
+discovered peer is admitted through the **normal trust model** (trust-on-first-use
+unless `--no-tofu`), and the dial pins the advertised public key over mTLS, so
+discovery cannot transparently redirect you to an impostor.
+
+Because mDNS records are unauthenticated, any host on the LAN that advertises
+`_meshgpu` while you are in TOFU mode will be auto-connected and admitted, just
+as if an invite to it had been auto-redeemed. Use `--lan-discovery` only on
+networks you trust, and switch to `--no-tofu` once the intended mesh is
+established. Discovery needs mDNS multicast (UDP 5353) reachable on the LAN in
+addition to the mesh port.
 
 ### Firewall
 

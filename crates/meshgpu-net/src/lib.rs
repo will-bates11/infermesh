@@ -1,5 +1,6 @@
 pub mod directory;
 pub mod health;
+pub mod lan;
 pub mod mesh;
 pub mod metrics;
 pub mod peer;

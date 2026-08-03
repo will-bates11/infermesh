@@ -186,6 +186,7 @@ Start the full daemon: HTTP proxy + mesh listener.
 | `--no-tofu` | off | Reject inbound peers whose key is not already trusted (disables invite redemption while set) |
 | `--enable-directory` | off | Act as a rendezvous: accept directory REGISTER/LOOKUP traffic from connected peers |
 | `--rendezvous` | *(none)* | Register this node with a rendezvous (a direct invite code) so other peers can discover it by public key. The node connects, registers, and re-registers in the background to stay findable. The rendezvous must run with `--enable-directory`. |
+| `--lan-discovery` | off | Discover and auto-connect to peers on the local network via mDNS (zero-config same-LAN onboarding). Peers are admitted through the normal trust model (TOFU unless `--no-tofu`). See [docs/NETWORKING.md](docs/NETWORKING.md#zero-config-lan-auto-discovery-mdns). |
 
 ### `meshgpu proxy`
 

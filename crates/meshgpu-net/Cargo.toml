@@ -27,6 +27,7 @@ rand = { workspace = true }
 bs58 = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
+mdns-sd = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
