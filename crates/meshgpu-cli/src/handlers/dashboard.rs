@@ -4,7 +4,7 @@ use axum::response::Html;
 /// with no external dependencies; it polls `/v1/status` for live data. Served
 /// unauthenticated (it contains no secrets), but the `/v1/status` data it
 /// fetches is subject to the same optional API-key auth as the rest of the
-/// API — the page prompts for the key and stores it for the session when a
+/// API; the page prompts for the key and stores it for the session when a
 /// request comes back 401.
 pub async fn dashboard() -> Html<&'static str> {
     Html(DASHBOARD_HTML)

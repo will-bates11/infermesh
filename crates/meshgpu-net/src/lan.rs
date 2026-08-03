@@ -11,7 +11,7 @@
 //! Security note: mDNS TXT records are unauthenticated, so a host on the LAN
 //! can advertise an arbitrary key at its own address. Because we pin whatever
 //! key we dial, we can't be transparently MITM'd, but under TOFU an attacker
-//! on the LAN who advertises `_meshgpu` will be auto-connected and admitted —
+//! on the LAN who advertises `_meshgpu` will be auto-connected and admitted,
 //! exactly as if an invite to them had been auto-redeemed. This is why the
 //! feature is opt-in and LAN-scoped; harden a stabilized mesh with `--no-tofu`.
 
