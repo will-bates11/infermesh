@@ -360,7 +360,22 @@ async fn handle_mesh_chat(
     stream: bool,
     request_id: Option<&str>,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
-    let peers = mesh.find_peers_for_model(&req.model).await;
+    // A request carrying an image needs a vision-capable peer. Prefer peers
+    // whose matching model advertises vision; the mesh falls back to name-only
+    // matches when none do (older peers / unpopulated metadata).
+    let needs_vision = req.messages.iter().any(|m| {
+        m.content
+            .as_ref()
+            .is_some_and(|c| !c.extract_images().is_empty())
+    });
+    let required_caps: &[&str] = if needs_vision {
+        &[meshgpu_core::capability::CAP_VISION]
+    } else {
+        &[]
+    };
+    let peers = mesh
+        .find_peers_for_model_with_caps(&req.model, required_caps)
+        .await;
 
     if peers.is_empty() {
         return Err(oai_error(

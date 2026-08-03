@@ -1,50 +1,99 @@
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use meshgpu_core::openai_types::{Model, ModelsResponse};
+use meshgpu_core::capability::ModelCapability;
+use meshgpu_core::openai_types::{Model, ModelProvenance};
 use meshgpu_core::translate::ollama_models_to_openai;
 
 use crate::handlers::common::{OaiErrorResponse, oai_error};
 use crate::proxy::AppState;
+
+/// Fold one model's capability metadata into a provenance entry: fill the
+/// first-seen size/quant/family and union the capability list.
+fn merge_meta(entry: &mut ModelProvenance, cap: &ModelCapability) {
+    if entry.parameter_size.is_none() {
+        entry.parameter_size = cap.parameter_size.clone();
+    }
+    if entry.quantization.is_none() {
+        entry.quantization = cap.quantization.clone();
+    }
+    if entry.family.is_none() {
+        entry.family = cap.family.clone();
+    }
+    for c in &cap.capabilities {
+        if !entry.capabilities.contains(c) {
+            entry.capabilities.push(c.clone());
+        }
+    }
+}
 
 pub async fn list_models(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, OaiErrorResponse> {
     let backend_result = state.backend.list_models().await;
 
-    let mut response = match &backend_result {
-        Ok(tags) => ollama_models_to_openai(tags),
-        Err(_) => ModelsResponse {
-            object: "list".to_string(),
-            data: Vec::new(),
-        },
-    };
+    // Build a catalog keyed by model id: which nodes serve it and the merged
+    // capability metadata. A model available both locally and on a peer lists
+    // both providers.
+    let mut catalog: BTreeMap<String, ModelProvenance> = BTreeMap::new();
 
-    // Add mesh models
+    if let Ok(tags) = &backend_result {
+        for m in &tags.models {
+            let cap = ModelCapability::from_ollama_model(m);
+            let entry = catalog.entry(m.name.clone()).or_default();
+            entry.providers.push("local".to_string());
+            merge_meta(entry, &cap);
+        }
+    }
     if let Some(mesh) = &state.mesh {
-        for (model_name, peer_name) in mesh.all_mesh_models().await {
-            // Avoid duplicates
-            if !response.data.iter().any(|m| m.id == model_name) {
-                response.data.push(Model {
-                    id: model_name,
-                    object: "model".to_string(),
-                    created: 0,
-                    owned_by: format!("mesh:{peer_name}"),
-                });
-            }
+        for (node, cap) in mesh.mesh_models_detailed().await {
+            let entry = catalog.entry(cap.name.clone()).or_default();
+            entry.providers.push(format!("mesh:{node}"));
+            merge_meta(entry, &cap);
         }
     }
 
-    // If the local backend is unreachable and no models are available anywhere,
-    // tell the client the service is degraded rather than returning a
-    // misleading empty list.
-    if backend_result.is_err() && response.data.is_empty() {
+    // If the local backend is unreachable and nothing is available anywhere,
+    // tell the client the service is degraded rather than returning an empty
+    // list that looks healthy.
+    if backend_result.is_err() && catalog.is_empty() {
         return Err(oai_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "local backend is unreachable and no mesh models are available",
             "service_unavailable",
             None,
         ));
+    }
+
+    // Start from the OpenAI listing of local models (preserves their `created`
+    // timestamps and `owned_by: "ollama"`), then add mesh-only models.
+    let mut response = match &backend_result {
+        Ok(tags) => ollama_models_to_openai(tags),
+        Err(_) => meshgpu_core::openai_types::ModelsResponse {
+            object: "list".to_string(),
+            data: Vec::new(),
+        },
+    };
+    for (id, prov) in &catalog {
+        if !response.data.iter().any(|m| &m.id == id) {
+            response.data.push(Model {
+                id: id.clone(),
+                object: "model".to_string(),
+                created: 0,
+                owned_by: prov
+                    .providers
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "mesh".to_string()),
+                meshgpu: None,
+            });
+        }
+    }
+    // Attach the merged provenance to every entry.
+    for model in &mut response.data {
+        model.meshgpu = catalog.get(&model.id).cloned();
     }
 
     serde_json::to_value(response).map(Json).map_err(|e| {

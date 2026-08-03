@@ -358,6 +358,29 @@ pub struct Model {
     pub object: String,
     pub created: i64,
     pub owned_by: String,
+    /// MeshGPU catalog extension: where this model can be served and what it
+    /// can do. Absent (skipped) for a bare listing; OpenAI clients ignore it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meshgpu: Option<ModelProvenance>,
+}
+
+/// The `meshgpu` extension on a [`Model`]: which nodes can serve it and the
+/// aggregated capability metadata across them. Lets a catalog-aware client
+/// pick a model by capability (e.g. vision) or see the fleet's coverage,
+/// while remaining invisible to a plain OpenAI client.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ModelProvenance {
+    /// Nodes that can serve this model: `"local"` and/or `"mesh:<node>"`.
+    pub providers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter_size: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantization: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    /// Structured capabilities, e.g. `["vision"]`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 // ── Shared ──

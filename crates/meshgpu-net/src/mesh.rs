@@ -1101,8 +1101,22 @@ impl Mesh {
     /// Model names are normalized so `llama3.2` and `llama3.2:latest` match.
     /// Equal-score peers are ordered randomly to spread load fairly.
     pub async fn find_peers_for_model(&self, model: &str) -> Vec<ConnectedPeer> {
+        self.find_peers_for_model_with_caps(model, &[]).await
+    }
+
+    /// Like [`find_peers_for_model`](Self::find_peers_for_model), but when
+    /// `required_caps` is non-empty it prefers peers whose matching model
+    /// advertises all of them (e.g. `["vision"]` for a request carrying an
+    /// image). If no name-matched peer advertises the capability, it falls
+    /// back to all name-matched peers, so a mesh whose peers predate structured
+    /// capability metadata still routes instead of failing.
+    pub async fn find_peers_for_model_with_caps(
+        &self,
+        model: &str,
+        required_caps: &[&str],
+    ) -> Vec<ConnectedPeer> {
         let snapshot = self.peers_snapshot().await;
-        let mut candidates: Vec<ConnectedPeer> = snapshot
+        let name_matched: Vec<ConnectedPeer> = snapshot
             .values()
             .filter(|p| {
                 p.capabilities.accepting_requests
@@ -1114,11 +1128,48 @@ impl Mesh {
             .cloned()
             .collect();
 
+        let mut candidates = if required_caps.is_empty() {
+            name_matched
+        } else {
+            let with_caps: Vec<ConnectedPeer> = name_matched
+                .iter()
+                .filter(|p| {
+                    p.capabilities
+                        .models
+                        .iter()
+                        .any(|m| models_match(&m.name, model) && m.has_capabilities(required_caps))
+                })
+                .cloned()
+                .collect();
+            // Prefer capability-matched peers; fall back to name-only matches
+            // when none advertise the capability (older peers, or metadata not
+            // populated) rather than dropping the request.
+            if with_caps.is_empty() {
+                name_matched
+            } else {
+                with_caps
+            }
+        };
+
         // Shuffle before stable-sort so equal scores are ordered randomly.
         candidates.shuffle(&mut rand::thread_rng());
         let weights = &self.score_weights;
         candidates.sort_by_key(|p| p.metrics.score_with_weights(weights));
         candidates
+    }
+
+    /// All models advertised by connected peers, each paired with the
+    /// advertising node name and full capability metadata. Used to build the
+    /// cross-mesh model catalog surfaced at `/v1/models`.
+    pub async fn mesh_models_detailed(&self) -> Vec<(String, ModelCapability)> {
+        let snapshot = self.peers_snapshot().await;
+        let mut out = Vec::new();
+        for peer in snapshot.values() {
+            for model in &peer.capabilities.models {
+                out.push((peer.capabilities.node_name.clone(), model.clone()));
+            }
+        }
+        out
     }
 
     /// Get list of all models available across the mesh.

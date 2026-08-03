@@ -444,6 +444,7 @@ pub fn ollama_models_to_openai(tags: &OllamaTagsResponse) -> ModelsResponse {
                 object: "model".to_string(),
                 created: parse_modified_at(m.modified_at.as_deref()),
                 owned_by: "ollama".to_string(),
+                meshgpu: None,
             })
             .collect(),
     }
