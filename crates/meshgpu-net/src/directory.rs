@@ -22,7 +22,7 @@
 //!      everyone else can find them by public key.
 //!
 //! What this does NOT solve, by itself, is full NAT traversal when both
-//! peers are behind symmetric NAT — the looked-up address is reachable
+//! peers are behind symmetric NAT, the looked-up address is reachable
 //! only if the registering peer is on a public IP or has port-forwarded
 //! its mesh port. Hole punching is a follow-up; the directory protocol
 //! is intentionally shaped so a future "punch hint" message slots into

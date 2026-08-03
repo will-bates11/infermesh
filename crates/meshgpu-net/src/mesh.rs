@@ -246,7 +246,7 @@ fn classify_incoming_stream(data: &[u8]) -> Option<StreamKind> {
 
 /// Maximum size of a non-relay control stream (capability / directory /
 /// punch_hint). These carry a single short JSON line, so cap them well below
-/// the 32 MiB relay budget — a peer must not be able to force large buffers
+/// the 32 MiB relay budget, a peer must not be able to force large buffers
 /// using the cheap stream kinds. Matches the capability handler's own limit.
 const NON_RELAY_MAX_BYTES: usize = 64 * 1024;
 
@@ -1381,8 +1381,8 @@ impl Mesh {
     /// sources: peers saved in `peers.json` plus the keys backing currently
     /// active connections.
     ///
-    /// `trusted_keys` is otherwise insert-only — TOFU and outbound admissions
-    /// accumulate and are never revoked — so `meshgpu peers remove` (which
+    /// `trusted_keys` is otherwise insert-only, TOFU and outbound admissions
+    /// accumulate and are never revoked, so `meshgpu peers remove` (which
     /// rewrites `peers.json` out-of-process) and a later switch to `--no-tofu`
     /// have no effect on an already-admitted key until the daemon restarts.
     /// Pruning to `saved ∪ active` means a key the operator removed (and that

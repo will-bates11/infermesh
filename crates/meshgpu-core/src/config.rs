@@ -105,9 +105,9 @@ impl Default for OllamaConfig {
 #[derive(Debug, Deserialize, Clone)]
 pub struct BackendConfig {
     /// Backend kind. One of:
-    ///   * `"ollama"` — talk Ollama's native /api/* endpoints (default for `[backend]`)
-    ///   * `"openai"` — talk any OpenAI-compatible server
-    ///   * `"auto"`   — probe known ports and pick the first that responds
+    ///   * `"ollama"`: talk Ollama's native /api/* endpoints (default for `[backend]`)
+    ///   * `"openai"`: talk any OpenAI-compatible server
+    ///   * `"auto"`: probe known ports and pick the first that responds
     #[serde(default = "default_backend_kind")]
     pub kind: String,
     /// Backend base URL. Optional; when None, falls back to `[ollama] url`

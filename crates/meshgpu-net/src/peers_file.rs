@@ -45,8 +45,8 @@ impl PeersFile {
     ///
     /// The staging temp file has a name unique to this process and call
     /// (`<name>.tmp.<pid>.<seq>`), not a fixed `peers.tmp`. A fixed name lets
-    /// an out-of-process writer — e.g. the daemon's debounced saver and a
-    /// concurrent `meshgpu peers remove` — stage to the *same* file and clobber
+    /// an out-of-process writer, e.g. the daemon's debounced saver and a
+    /// concurrent `meshgpu peers remove`, stage to the *same* file and clobber
     /// each other's write, so a partial file could be renamed into place. A
     /// unique name keeps each writer's staging file private; the rename itself
     /// is atomic.

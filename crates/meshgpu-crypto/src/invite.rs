@@ -18,16 +18,16 @@ pub enum InviteError {
 ///
 /// Three on-wire formats are supported.
 ///
-///   * `mesh3-<base58>` — direct. The address is the target's own
+///   * `mesh3-<base58>`: direct. The address is the target's own
 ///     reachable mesh endpoint. IPv4 or IPv6.
-///   * `mesh3r-<base58>` — rendezvous-brokered. The address is a
+///   * `mesh3r-<base58>`: rendezvous-brokered. The address is a
 ///     directory-mode peer that knows where the target currently is.
 ///     The redeeming peer connects to the rendezvous, looks up
 ///     `public_key`, and dials the result. Same on-wire payload as
 ///     `mesh3-`; only the prefix differs so legacy decoders won't
 ///     accidentally accept one for the other.
-///   * `mesh2-<base58>` — previous. IPv4 only, expiry + checksum.
-///   * `mesh-<base58>` and bare base58 — legacy. IPv4 only, no expiry, no
+///   * `mesh2-<base58>`: previous. IPv4 only, expiry + checksum.
+///   * `mesh-<base58>` and bare base58: legacy. IPv4 only, no expiry, no
 ///     checksum.
 ///
 /// All earlier formats are still accepted on decode so existing invites
