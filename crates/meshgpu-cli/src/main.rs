@@ -733,17 +733,7 @@ async fn run() -> Result<()> {
                         .iter()
                         .map(|m| {
                             tracing::debug!(model = %m.name, "local model available");
-                            ModelCapability {
-                                name: m.name.clone(),
-                                parameter_size: m
-                                    .details
-                                    .as_ref()
-                                    .and_then(|d| d.parameter_size.clone()),
-                                quantization: m
-                                    .details
-                                    .as_ref()
-                                    .and_then(|d| d.quantization_level.clone()),
-                            }
+                            ModelCapability::from_ollama_model(m)
                         })
                         .collect::<Vec<_>>()
                 }
