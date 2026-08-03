@@ -319,14 +319,17 @@ async fn handle_mesh_completion(
         );
 
         let guard = peer.metrics.start_request();
+        let score = peer.metrics.score();
 
         match try_mesh_completion_peer(peer, req, stream, request_id).await {
             Ok(response) => {
                 peer.metrics.record_success(guard);
+                mesh.record_route(&req.model, &peer.capabilities.node_name, score, true);
                 return Ok(response);
             }
             Err(e) => {
                 peer.metrics.record_failure(guard);
+                mesh.record_route(&req.model, &peer.capabilities.node_name, score, false);
                 tracing::warn!(
                     peer = %peer.capabilities.node_name,
                     error = %e.1.error.message,

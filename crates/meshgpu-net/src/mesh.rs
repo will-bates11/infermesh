@@ -96,6 +96,9 @@ pub struct Mesh {
     /// requester here (with an expiry) instead of in `trusted_keys`, so a
     /// failed or unused punch leaves no permanent trust grant.
     pending_punch_keys: transport::PendingPunchKeys,
+    /// Ring buffer of recent mesh routing decisions, for the status endpoint
+    /// and dashboard. Purely observational; never consulted for routing.
+    routing_log: Arc<crate::routing_log::RoutingLog>,
 }
 
 /// How often the directory registry is pruned of expired entries when a
@@ -552,7 +555,23 @@ impl Mesh {
             directory_rate_limiter: Arc::new(meshgpu_core::trust::RateLimiter::new()),
             rendezvous_keys: Arc::new(PlRwLock::new(HashSet::new())),
             pending_punch_keys,
+            routing_log: Arc::new(crate::routing_log::RoutingLog::default()),
         })
+    }
+
+    /// Record a mesh routing decision (which peer served `model`, at what
+    /// score, and whether it succeeded) for the status endpoint / dashboard.
+    pub fn record_route(&self, model: &str, peer: &str, score: u64, ok: bool) {
+        let unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.routing_log.record(model, peer, score, ok, unix_secs);
+    }
+
+    /// Recent mesh routing decisions, newest first.
+    pub fn recent_routes(&self) -> Vec<crate::routing_log::RouteRecord> {
+        self.routing_log.recent()
     }
 
     /// Turn this node into a directory server. After this returns, the

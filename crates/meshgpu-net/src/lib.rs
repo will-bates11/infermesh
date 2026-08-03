@@ -7,4 +7,5 @@ pub mod peer;
 pub mod peers_file;
 pub mod prom;
 pub mod relay;
+pub mod routing_log;
 pub mod transport;
