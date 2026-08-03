@@ -491,8 +491,8 @@ async fn test_request_connect_brokers_simultaneous_open_punch() {
 
 /// Regression guard for #16: `remove_peer_active_only` must not evict a peer
 /// whose stored connection differs from the (now stale) one the health
-/// monitor snapshotted. A removal carrying a stale stable_id — what happens
-/// when the peer has reconnected since the snapshot — must be a no-op; only a
+/// monitor snapshotted. A removal carrying a stale stable_id, what happens
+/// when the peer has reconnected since the snapshot, must be a no-op; only a
 /// matching id evicts.
 #[tokio::test]
 async fn remove_peer_active_only_only_evicts_the_snapshotted_connection() {
@@ -645,7 +645,7 @@ async fn reconcile_trusted_keys_keeps_active_connections() {
 
 /// Regression guard for #21: a control stream (here a directory REGISTER)
 /// padded past the 64 KiB non-relay cap must be dropped before the handler
-/// runs — not buffered up to the 32 MiB relay budget — while a normal-size
+/// runs (not buffered up to the 32 MiB relay budget) while a normal-size
 /// request over the same connection still succeeds.
 #[tokio::test]
 async fn oversized_control_stream_is_dropped_not_buffered() {
@@ -680,7 +680,7 @@ async fn oversized_control_stream_is_dropped_not_buffered() {
         snap.get(&dir_key).unwrap().connection.clone()
     };
 
-    // A valid directory REGISTER first line, then 128 KiB of padding — over
+    // A valid directory REGISTER first line, then 128 KiB of padding, over
     // the 64 KiB non-relay cap.
     let req = DirectoryRequest {
         kind: "directory".to_string(),

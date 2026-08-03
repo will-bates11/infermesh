@@ -1,4 +1,4 @@
-//! `meshgpu self-update` — download the latest released binary, verify its
+//! `meshgpu self-update`: download the latest released binary, verify its
 //! Ed25519 signature (and sha256), and replace the running executable in
 //! place.
 //!
@@ -240,7 +240,7 @@ pub fn is_newer_version(running: &str, tag: &str) -> bool {
     // Full semver precedence, including pre-release: per the spec a
     // pre-release (0.2.0-rc1) is *lower* than its release (0.2.0). If either
     // side fails to parse (a malformed release tag) we fail safe and report
-    // "not newer" rather than guessing — we never replace the binary on an
+    // "not newer" rather than guessing, we never replace the binary on an
     // uncertain comparison.
     match (parse_version(tag), parse_version(running)) {
         (Some(tag), Some(running)) => tag > running,

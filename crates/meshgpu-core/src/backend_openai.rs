@@ -623,8 +623,8 @@ fn openai_completion_resp_to_ollama(
 /// (so the trailing token is never dropped). Streamed tool-call fragments
 /// are accumulated by index across chunks and emitted, fully assembled, on a
 /// single terminal (`done: true`) line. Exactly one terminal line is
-/// produced — on the first `finish_reason`, or on `[DONE]`, or at stream end
-/// — so downstream never sees a duplicate or missing termination.
+/// produced: on the first `finish_reason`, or on `[DONE]`, or at stream end,
+/// so downstream never sees a duplicate or missing termination.
 fn openai_sse_to_ollama_chat<S>(
     upstream: S,
     model: String,
