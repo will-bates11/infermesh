@@ -7,11 +7,11 @@ Thank you for your interest in contributing! This document covers how to set up 
 ## Prerequisites
 
 - [Rust](https://rustup.rs/) (stable toolchain, edition 2024, MSRV 1.88)
-- [Ollama](https://ollama.com/) — optional, only for manually exercising inference against a real backend
+- [Ollama](https://ollama.com/): optional, only for manually exercising inference against a real backend
 
 The toolchain is pinned in `rust-toolchain.toml` (`channel = "stable"`), so
 `rustup` selects the correct toolchain automatically when you build in the
-repo — no manual `rustup override` is needed.
+repo, no manual `rustup override` is needed.
 
 ---
 

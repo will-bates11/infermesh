@@ -8,9 +8,9 @@ This document describes the internal architecture of MeshGPU for contributors an
 
 MeshGPU is a peer-to-peer system where each node runs:
 
-1. **HTTP Proxy** — An axum web server exposing the OpenAI-compatible API
-2. **QUIC Mesh Listener** — A Quinn QUIC endpoint for peer-to-peer communication
-3. **Health Monitor** — A background task that detects and removes dead peers
+1. **HTTP Proxy**: An axum web server exposing the OpenAI-compatible API
+2. **QUIC Mesh Listener**: A Quinn QUIC endpoint for peer-to-peer communication
+3. **Health Monitor**: A background task that detects and removes dead peers
 
 ```
                     ┌──────────────────────────────────────────────┐
@@ -53,7 +53,7 @@ Shared types and client code with no networking logic.
 | `ollama_types.rs` | Ollama API request/response types (serde) |
 | `translate.rs` | Conversion functions between OpenAI and Ollama formats |
 | `ollama_client.rs` | HTTP client wrapping Ollama's REST API |
-| `capability.rs` | `CapabilityMessage` — what a node advertises to peers |
+| `capability.rs` | `CapabilityMessage`: what a node advertises to peers |
 | `peer_types.rs` | `PeerInfo`, `PeerStatus` enums |
 | `config.rs` | TOML configuration structures |
 
@@ -74,25 +74,25 @@ All peer-to-peer networking logic.
 | Module | Purpose |
 |--------|---------|
 | `transport.rs` | QUIC client/server config with mutual TLS and keep-alive |
-| `mesh.rs` | `Mesh` struct — peer map, connection handling, scored routing |
+| `mesh.rs` | `Mesh` struct: peer map, connection handling, scored routing |
 | `peer.rs` | Capability exchange protocol over bidirectional QUIC streams |
-| `relay.rs` | Request relay — forward Ollama requests between peers |
-| `metrics.rs` | `PeerMetrics` — atomic counters, EMA latency, scoring algorithm |
+| `relay.rs` | Request relay: forward Ollama requests between peers |
+| `metrics.rs` | `PeerMetrics`: atomic counters, EMA latency, scoring algorithm |
 | `peers_file.rs` | Persistent peer storage (`peers.json`) |
 | `health.rs` | Background health monitor loop |
 
 ### `meshgpu-cli`
 
-The binary crate — CLI commands and HTTP handlers.
+The binary crate: CLI commands and HTTP handlers.
 
 | Module | Purpose |
 |--------|---------|
 | `main.rs` | CLI entry point (clap), command dispatch |
 | `proxy.rs` | axum `Router` setup, `AppState` |
-| `handlers/chat_completions.rs` | `/v1/chat/completions` — local + mesh routing with retry |
-| `handlers/completions.rs` | `/v1/completions` — same pattern |
-| `handlers/models.rs` | `/v1/models` — aggregates local + mesh models |
-| `handlers/status.rs` | `/v1/status` — mesh state and metrics |
+| `handlers/chat_completions.rs` | `/v1/chat/completions`: local + mesh routing with retry |
+| `handlers/completions.rs` | `/v1/completions`: same pattern |
+| `handlers/models.rs` | `/v1/models`: aggregates local + mesh models |
+| `handlers/status.rs` | `/v1/status`: mesh state and metrics |
 
 ---
 
@@ -172,7 +172,7 @@ Supported methods:
 - `"generate"` → forwarded to Ollama's `/api/generate`
 - `"embed"` → forwarded to Ollama's `/api/embed` (embeddings fall back to mesh peers when the model is not available locally)
 
-For streaming requests, the relay handler sends the response body incrementally as Ollama produces it — true end-to-end streaming with no buffering.
+For streaming requests, the relay handler sends the response body incrementally as Ollama produces it: true end-to-end streaming with no buffering.
 
 ---
 
@@ -245,13 +245,13 @@ This means:
 
 ### Threat model
 
-MeshGPU is designed for **trusted networks** — machines that you own or trust. The current security model protects against:
+MeshGPU is designed for **trusted networks**: machines that you own or trust. The current security model protects against:
 
-- **Eavesdropping** — All mesh traffic is encrypted (QUIC/TLS 1.3)
-- **MITM** — Invite codes pin the peer's public key; connections are rejected if the key doesn't match
-- **Impersonation** — Mutual TLS ensures both sides authenticate with their Ed25519 identity
-- **Unauthorized HTTP API access** — Optional Bearer API-key auth (`[auth] api_key` in `meshgpu.toml`, enforced by the proxy's auth middleware) gates all `/v1/*` requests when configured
-- **Peer authorization / DoS from mesh peers** — A per-peer trust policy (`trust.toml`, `meshgpu trust`) restricts which models a peer may relay, and a per-peer token-bucket rate limiter caps request rate; both are enforced on the relay path and the limiter's consumed-token state is snapshotted across restarts
+- **Eavesdropping**: All mesh traffic is encrypted (QUIC/TLS 1.3)
+- **MITM**: Invite codes pin the peer's public key; connections are rejected if the key doesn't match
+- **Impersonation**: Mutual TLS ensures both sides authenticate with their Ed25519 identity
+- **Unauthorized HTTP API access**: Optional Bearer API-key auth (`[auth] api_key` in `meshgpu.toml`, enforced by the proxy's auth middleware) gates all `/v1/*` requests when configured
+- **Peer authorization / DoS from mesh peers**: A per-peer trust policy (`trust.toml`, `meshgpu trust`) restricts which models a peer may relay, and a per-peer token-bucket rate limiter caps request rate; both are enforced on the relay path and the limiter's consumed-token state is snapshotted across restarts
 
 Not currently protected against:
 - Malicious peers sending harmful responses (content is relayed verbatim; no response validation)

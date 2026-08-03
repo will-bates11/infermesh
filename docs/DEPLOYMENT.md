@@ -8,7 +8,7 @@ behave the same way they do on a LAN, and avoids opening the mesh port
 on any public-facing router.
 
 The running example below uses three nodes: `workstation`, `laptop`, and
-`server`. They could be anywhere — three rooms, three cities — as long as
+`server`. They could be anywhere (three rooms, three cities) as long as
 the server has a publicly reachable address (or a stable hostname that
 resolves to one).
 
@@ -90,8 +90,8 @@ wg genkey | tee privatekey | wg pubkey > publickey
 ```
 
 Each machine ends up with two files:
-- `privatekey` — keep secret, never share
-- `publickey` — share with the other peers
+- `privatekey`: keep secret, never share
+- `publickey`: share with the other peers
 
 You will paste these into config files in the next step.
 
@@ -176,7 +176,7 @@ meshgpu init --name "<machine name>"
 
 ### On the server
 
-Start the daemon. It binds to `0.0.0.0:9990` by default, which is fine —
+Start the daemon. It binds to `0.0.0.0:9990` by default, which is fine:
 WireGuard is the only network the server should be accepting QUIC on,
 but we leave the OS firewall responsible for that (covered below):
 
@@ -447,7 +447,7 @@ QUIC simultaneous-open hole punching:
    direction wins the dedup-by-pubkey insert.
 
 The mTLS pin on both sides is the target's / redeemer's identity, not
-the rendezvous's, so a hostile rendezvous can only deny service —
+the rendezvous's, so a hostile rendezvous can only deny service;
 it cannot impersonate either party or insert itself in the middle.
 
 ### When hole punching works

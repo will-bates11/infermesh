@@ -61,7 +61,7 @@ MeshGPU enforces an **explicit peer allowlist**:
 
 ## Invite Codes
 
-Invite codes are short-lived, self-describing codes (replayable until they expire, not single-use — see Limitations below) that encode:
+Invite codes are short-lived, self-describing codes (replayable until they expire, not single-use, see Limitations below) that encode:
 
 - The inviting node's IP address (IPv4 or IPv6) and mesh port.
 - The inviting node's 32-byte Ed25519 public key.

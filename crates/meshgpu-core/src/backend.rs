@@ -7,11 +7,11 @@
 //!
 //! Two implementations ship today:
 //!
-//!   * `OllamaBackend` — talks Ollama's native protocol at /api/chat,
+//!   * `OllamaBackend`: talks Ollama's native protocol at /api/chat,
 //!     /api/generate, /api/embed, /api/tags. This is the historical
 //!     code path; behavior is preserved bit-for-bit.
 //!
-//!   * `OpenAiBackend` — talks any OpenAI-compatible HTTP server
+//!   * `OpenAiBackend`: talks any OpenAI-compatible HTTP server
 //!     (llama.cpp's `llama-server`, vLLM, mlx-lm.server, LiteLLM, etc).
 //!     Translates the in-memory Ollama-flavored request types to OpenAI
 //!     chat/completions/embeddings calls on the way out and translates
