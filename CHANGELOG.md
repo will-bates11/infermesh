@@ -25,6 +25,10 @@ All notable changes to MeshGPU are documented here.
 
 - Invite codes now use the `mesh2-` prefix and include an expiry timestamp and checksum byte by default. Legacy `mesh-` codes are still accepted.
 
+### Security
+
+- Bumped `quinn-proto` to 0.11.16 to pick up the fix for RUSTSEC-2026-0185, a high-severity remote memory-exhaustion flaw in QUIC out-of-order stream reassembly. Because a MeshGPU node exposes its QUIC endpoint to peers, a connected peer could otherwise drive unbounded reassembly buffering. Also bumped `crossbeam-epoch` to 0.9.20 (RUSTSEC-2026-0204, invalid pointer dereference) and `anyhow` to 1.0.104 (RUSTSEC-2026-0190, `Error::downcast_mut` unsoundness). Lockfile-only; no API or behavior change.
+
 ### Fixed
 
 - `/v1/status` `node_name` field now correctly reflects the name set via `meshgpu init --name` instead of always returning the system hostname.
