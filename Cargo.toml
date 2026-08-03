@@ -96,6 +96,9 @@ hostname = "0.4"
 # Prometheus metrics
 prometheus = { version = "0.13", default-features = false }
 
+# mDNS / DNS-SD for opt-in LAN peer discovery
+mdns-sd = "0.20"
+
 # Test utilities
 tempfile = "3"
 
