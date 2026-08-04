@@ -37,6 +37,17 @@ pub static REQUESTS_BY_KEY: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .expect("failed to register REQUESTS_BY_KEY")
 });
 
+pub static TOKENS_BY_KEY: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    prometheus::register_int_counter_vec!(
+        Opts::new(
+            "meshgpu_http_tokens_by_key_total",
+            "Tokens attributed to each API key by kind (prompt or completion)",
+        ),
+        &["key", "kind"]
+    )
+    .expect("failed to register TOKENS_BY_KEY")
+});
+
 pub static PEERS_CONNECTED: LazyLock<IntGauge> = LazyLock::new(|| {
     prometheus::register_int_gauge!(Opts::new(
         "meshgpu_peers_connected",

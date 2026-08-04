@@ -1,7 +1,7 @@
-use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
+use axum::{Extension, Json};
 use meshgpu_core::ollama_types::{OllamaEmbedRequest, OllamaEmbedResponse};
 use meshgpu_core::openai_types::{
     EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage,
@@ -10,6 +10,7 @@ use meshgpu_net::mesh::Mesh;
 use meshgpu_net::relay::{MAX_RELAY_RESPONSE_BYTES, RelayHeader, RelayMethod};
 use std::sync::Arc;
 
+use crate::auth::{Caller, CallerId};
 use crate::handlers::common::{
     OaiErrorResponse, extract_request_id, map_relay_read_to_end_error, oai_error,
 };
@@ -18,8 +19,10 @@ use crate::proxy::{AppState, OaiJson};
 pub async fn embeddings(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Extension(caller_id): Extension<CallerId>,
     OaiJson(req): OaiJson<EmbeddingRequest>,
 ) -> Result<impl IntoResponse, OaiErrorResponse> {
+    let caller = Caller::new(state.auth.clone(), caller_id);
     let ollama_req = OllamaEmbedRequest {
         model: req.model.clone(),
         input: req.input,
@@ -27,7 +30,12 @@ pub async fn embeddings(
     let request_id = extract_request_id(&headers);
 
     match state.backend.embed(&ollama_req).await {
-        Ok(result) => Ok(Json(embed_response_from_ollama(result))),
+        Ok(result) => {
+            let resp = embed_response_from_ollama(result);
+            // Embeddings produce no completion tokens.
+            caller.record(resp.usage.prompt_tokens, 0);
+            Ok(Json(resp))
+        }
         Err(e) => {
             let status = if e.is_model_not_found() {
                 StatusCode::NOT_FOUND
@@ -45,7 +53,10 @@ pub async fn embeddings(
                 );
                 return mesh_embeddings(mesh, &ollama_req, request_id.as_deref())
                     .await
-                    .map(Json);
+                    .map(|resp| {
+                        caller.record(resp.usage.prompt_tokens, 0);
+                        Json(resp)
+                    });
             }
 
             Err(oai_error(
