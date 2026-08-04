@@ -19,6 +19,10 @@ pub struct StatusResponse {
     /// Recent mesh routing decisions (newest first): which peer served which
     /// model, at what score, and whether it succeeded.
     pub recent_routes: Vec<meshgpu_net::routing_log::RouteRecord>,
+    /// Per-API-key usage (name, optional per-minute quota, admitted request
+    /// count). Empty and omitted when the proxy is unauthenticated.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub auth_keys: Vec<crate::auth::KeyUsage>,
 }
 
 #[derive(Serialize)]
@@ -79,6 +83,8 @@ pub async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
         .map(|m| m.recent_routes())
         .unwrap_or_default();
 
+    let auth_keys = state.auth.key_usage();
+
     Json(StatusResponse {
         node_name: state.node_name,
         mesh_active,
@@ -88,5 +94,6 @@ pub async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
         local_models,
         mesh_models,
         recent_routes,
+        auth_keys,
     })
 }
