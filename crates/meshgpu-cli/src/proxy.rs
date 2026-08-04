@@ -11,9 +11,10 @@ use meshgpu_net::mesh::Mesh;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use std::time::Instant;
-use subtle::ConstantTimeEq;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 use tracing::Instrument;
+
+use crate::auth::{AuthOutcome, AuthState};
 
 /// HTTP header name used to surface the per-request id back to clients and
 /// to ingest a caller-provided id (e.g. from an API gateway). Lower-case
@@ -34,8 +35,9 @@ pub struct AppState {
     /// OpenAI-compatible server (vLLM, llama.cpp, MLX, ...) at startup.
     pub backend: Arc<dyn Backend>,
     pub mesh: Option<Arc<Mesh>>,
-    /// Optional Bearer token that clients must supply for /v1/* routes.
-    pub api_key: Option<String>,
+    /// HTTP API authentication (named keys + per-key quotas). When no key is
+    /// configured this is disabled and /v1/* routes are unauthenticated.
+    pub auth: Arc<AuthState>,
     /// This node's display name (from node_name.txt or hostname).
     pub node_name: String,
 }
@@ -141,31 +143,47 @@ fn is_safe_request_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-/// Middleware that enforces Bearer token authentication when an API key is
-/// configured. Requests without a matching token receive 401 Unauthorized.
+/// Middleware that enforces Bearer token authentication when one or more API
+/// keys are configured. Requests without a matching token receive 401; a
+/// matched key over its per-minute quota receives 429. On success the request
+/// is attributed to the matched key (per-key request counter + Prometheus
+/// label).
 async fn auth_middleware(
     State(state): State<AppState>,
     headers: HeaderMap,
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let Some(ref expected) = state.api_key else {
-        return next.run(request).await;
-    };
-
-    let provided = headers
+    let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
 
-    let authorized = provided
-        .map(|token| token.as_bytes().ct_eq(expected.as_bytes()).into())
-        .unwrap_or(false);
-
-    if authorized {
-        next.run(request).await
-    } else {
-        (
+    match state.auth.authenticate(token) {
+        AuthOutcome::Disabled => next.run(request).await,
+        AuthOutcome::Authorized(idx) => {
+            let response = next.run(request).await;
+            state.auth.record_request(idx, response.status().as_str());
+            response
+        }
+        AuthOutcome::RateLimited(idx) => {
+            let name = state.auth.key_name(idx).to_string();
+            prom_metrics::REQUESTS_BY_KEY
+                .with_label_values(&[name.as_str(), "429"])
+                .inc();
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(ErrorResponse {
+                    error: ErrorBody {
+                        message: "Per-key request rate limit exceeded".to_string(),
+                        r#type: "rate_limit_error".to_string(),
+                        code: Some("rate_limit_exceeded".to_string()),
+                    },
+                }),
+            )
+                .into_response()
+        }
+        AuthOutcome::Unauthenticated => (
             StatusCode::UNAUTHORIZED,
             Json(ErrorResponse {
                 error: ErrorBody {
@@ -175,7 +193,7 @@ async fn auth_middleware(
                 },
             }),
         )
-            .into_response()
+            .into_response(),
     }
 }
 

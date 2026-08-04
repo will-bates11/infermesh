@@ -167,10 +167,37 @@ pub struct TimeoutsConfig {
 }
 
 /// Optional API key authentication for the HTTP proxy.
+///
+/// Two forms, which may be combined:
+///   - `api_key`: a single shared Bearer token (the original form). Kept for
+///     backward compatibility; internally it is treated as a key named
+///     `"default"`.
+///   - `keys`: multiple named keys (`[[auth.keys]]`), each identifying a
+///     distinct caller so usage can be attributed and a per-key request-rate
+///     quota applied.
+///
+/// If neither is set, the HTTP API is unauthenticated (unchanged default).
 #[derive(Debug, Deserialize, Default)]
 pub struct AuthConfig {
     /// If set, all /v1/* requests must include `Authorization: Bearer <api_key>`.
     pub api_key: Option<String>,
+    /// Named API keys. Each is a distinct caller for attribution and quotas.
+    #[serde(default)]
+    pub keys: Vec<ApiKeyConfig>,
+}
+
+/// A single named API key.
+#[derive(Debug, Deserialize, Clone)]
+pub struct ApiKeyConfig {
+    /// Human-readable caller name used for usage attribution (e.g. in
+    /// `/v1/status` and Prometheus labels). Should be unique.
+    pub name: String,
+    /// The secret Bearer token this caller presents.
+    pub key: String,
+    /// Optional per-minute request quota for this caller, enforced by a
+    /// token-bucket limiter. `None` means unlimited.
+    #[serde(default)]
+    pub rate_per_minute: Option<u32>,
 }
 
 /// CORS configuration for the HTTP proxy.

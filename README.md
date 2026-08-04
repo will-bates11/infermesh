@@ -453,7 +453,7 @@ All persistent state is stored in `~/.meshgpu/` (configurable with `--data-dir`)
 - **Public key pinning** - Invite codes contain the peer's public key. Connections are rejected if the certificate does not match.
 - **No central authority** - No certificate authority, no token server, no cloud dependency.
 - **Transport encryption** - All mesh traffic is encrypted via QUIC (TLS 1.3).
-- **Optional API auth** - Protect the HTTP API with a Bearer token via `[auth] api_key` in config.
+- **Optional API auth** - Protect the HTTP API with a Bearer token via `[auth] api_key`, or define multiple named keys (`[[auth.keys]]`) for a shared node so usage is attributed per caller and each key can carry its own per-minute request quota.
 
 See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the full security model including what is and is not in scope.
 

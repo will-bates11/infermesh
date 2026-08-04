@@ -1,3 +1,4 @@
+mod auth;
 mod handlers;
 mod prom_metrics;
 mod proxy;
@@ -14,6 +15,7 @@ use meshgpu_core::ollama_client::OllamaClient;
 // Models subcommand keeps its hand-rolled Ollama path for `meshgpu models`
 // since that subcommand has its own --ollama-url flag and predates the
 // backend trait; it isn't worth special-casing through build_backend.
+use auth::AuthState;
 use meshgpu_crypto::identity::NodeIdentity;
 use meshgpu_crypto::invite::InviteData;
 use meshgpu_net::mesh::Mesh;
@@ -919,10 +921,17 @@ async fn run() -> Result<()> {
             tracing::info!(port = mesh_port, "mesh listening on 0.0.0.0");
 
             // Start HTTP proxy with mesh-aware state
+            let auth = Arc::new(AuthState::from_config(&config.auth));
+            if auth.is_enabled() {
+                tracing::info!(
+                    keys = auth.key_usage().len(),
+                    "HTTP API authentication enabled"
+                );
+            }
             let state = AppState {
                 backend: Arc::clone(&backend),
                 mesh: Some(Arc::clone(&mesh)),
-                api_key: config.auth.api_key.clone(),
+                auth,
                 node_name,
             };
             let router_config = RouterConfig {
@@ -1090,10 +1099,17 @@ async fn run() -> Result<()> {
                 }
             }
 
+            let auth = Arc::new(AuthState::from_config(&config.auth));
+            if auth.is_enabled() {
+                tracing::info!(
+                    keys = auth.key_usage().len(),
+                    "HTTP API authentication enabled"
+                );
+            }
             let state = AppState {
                 backend,
                 mesh: None,
-                api_key: config.auth.api_key.clone(),
+                auth,
                 node_name,
             };
             let router_config = RouterConfig {
