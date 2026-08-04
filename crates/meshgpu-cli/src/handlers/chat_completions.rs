@@ -1,8 +1,8 @@
-use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::{Extension, Json};
 use bytes::BytesMut;
 use meshgpu_core::ollama_types::OllamaChatResponse;
 use meshgpu_core::openai_types::*;
@@ -14,6 +14,7 @@ use meshgpu_net::relay::{MAX_RELAY_RESPONSE_BYTES, RelayHeader, RelayMethod};
 use std::sync::Arc;
 use tokio_stream::StreamExt;
 
+use crate::auth::{Caller, CallerId};
 use crate::handlers::common::{
     OaiErrorResponse, chat_completion_id, extract_request_id, map_relay_read_to_end_error,
     now_unix, oai_error, pop_ndjson_line,
@@ -23,8 +24,10 @@ use crate::proxy::{AppState, OaiJson};
 pub async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Extension(caller_id): Extension<CallerId>,
     OaiJson(req): OaiJson<ChatCompletionRequest>,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
+    let caller = Caller::new(state.auth.clone(), caller_id);
     if let Some(n) = req.n
         && n > 1
     {
@@ -61,9 +64,9 @@ pub async fn chat_completions(
 
     // Try local first
     let local_result = if stream {
-        handle_streaming(state.clone(), req.clone()).await
+        handle_streaming(state.clone(), req.clone(), caller.clone()).await
     } else {
-        handle_non_streaming(state.clone(), req.clone()).await
+        handle_non_streaming(state.clone(), req.clone(), caller.clone()).await
     };
 
     // If local succeeded, return it
@@ -82,7 +85,7 @@ pub async fn chat_completions(
         && (*status == StatusCode::NOT_FOUND || *status == StatusCode::BAD_GATEWAY)
     {
         tracing::info!(model = %req.model, status = %status, "local Ollama failed, trying mesh peers");
-        return handle_mesh_chat(mesh, &req, stream, request_id.as_deref()).await;
+        return handle_mesh_chat(mesh, &req, stream, request_id.as_deref(), caller).await;
     }
 
     // Return the original local error
@@ -92,6 +95,7 @@ pub async fn chat_completions(
 async fn handle_non_streaming(
     state: AppState,
     req: ChatCompletionRequest,
+    caller: Caller,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let ollama_req = chat_request_to_ollama(&req, false);
 
@@ -139,6 +143,10 @@ async fn handle_non_streaming(
     let id = chat_completion_id();
     let created = now_unix();
     let response = ollama_chat_to_openai(&ollama_resp, &id, created);
+    caller.record(
+        response.usage.prompt_tokens,
+        response.usage.completion_tokens,
+    );
     Ok(Json(response).into_response())
 }
 
@@ -180,6 +188,7 @@ fn trim_ascii_whitespace(s: &[u8]) -> &[u8] {
 async fn handle_streaming(
     state: AppState,
     req: ChatCompletionRequest,
+    caller: Caller,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let ollama_req = chat_request_to_ollama(&req, true);
 
@@ -268,6 +277,13 @@ async fn handle_streaming(
                 );
 
                 if ollama_chunk.done {
+                    // Attribute token usage to the caller regardless of whether
+                    // the client asked for a usage chunk in the stream.
+                    caller.record(
+                        ollama_chunk.prompt_eval_count.unwrap_or(0),
+                        ollama_chunk.eval_count.unwrap_or(0),
+                    );
+
                     let finish = if tool_calls.is_some() {
                         "tool_calls"
                     } else {
@@ -359,6 +375,7 @@ async fn handle_mesh_chat(
     req: &ChatCompletionRequest,
     stream: bool,
     request_id: Option<&str>,
+    caller: Caller,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     // A request carrying an image needs a vision-capable peer. Prefer peers
     // whose matching model advertises vision; the mesh falls back to name-only
@@ -399,7 +416,7 @@ async fn handle_mesh_chat(
         let guard = peer.metrics.start_request();
         let score = peer.metrics.score();
 
-        match try_mesh_chat_peer(peer, req, stream, request_id).await {
+        match try_mesh_chat_peer(peer, req, stream, request_id, caller.clone()).await {
             Ok(response) => {
                 peer.metrics.record_success(guard);
                 mesh.record_route(&req.model, &peer.capabilities.node_name, score, true);
@@ -428,6 +445,7 @@ async fn try_mesh_chat_peer(
     req: &ChatCompletionRequest,
     stream: bool,
     request_id: Option<&str>,
+    caller: Caller,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let ollama_req = chat_request_to_ollama(req, stream);
     let body = serde_json::to_vec(&ollama_req).map_err(|e| {
@@ -519,6 +537,11 @@ async fn try_mesh_chat_peer(
                             }
 
                             if ollama_chunk.done {
+                                caller.record(
+                                    ollama_chunk.prompt_eval_count.unwrap_or(0),
+                                    ollama_chunk.eval_count.unwrap_or(0),
+                                );
+
                                 let finish = if tool_calls.is_some() {
                                     "tool_calls"
                                 } else {
@@ -653,6 +676,10 @@ async fn try_mesh_chat_peer(
         })?;
 
         let response = ollama_chat_to_openai(&ollama_resp, &id, created);
+        caller.record(
+            response.usage.prompt_tokens,
+            response.usage.completion_tokens,
+        );
         Ok(Json(response).into_response())
     }
 }

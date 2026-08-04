@@ -1,8 +1,8 @@
-use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::{Extension, Json};
 use bytes::BytesMut;
 use meshgpu_core::ollama_types::OllamaGenerateResponse;
 use meshgpu_core::openai_types::*;
@@ -14,6 +14,7 @@ use meshgpu_net::relay::{MAX_RELAY_RESPONSE_BYTES, RelayHeader, RelayMethod};
 use std::sync::Arc;
 use tokio_stream::StreamExt;
 
+use crate::auth::{Caller, CallerId};
 use crate::handlers::common::{
     OaiErrorResponse, extract_request_id, map_relay_read_to_end_error, now_unix, oai_error,
     pop_ndjson_line, text_completion_id,
@@ -23,8 +24,10 @@ use crate::proxy::{AppState, OaiJson};
 pub async fn completions(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Extension(caller_id): Extension<CallerId>,
     OaiJson(req): OaiJson<CompletionRequest>,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
+    let caller = Caller::new(state.auth.clone(), caller_id);
     if let Some(n) = req.n
         && n > 1
     {
@@ -54,9 +57,9 @@ pub async fn completions(
 
     // Try local first
     let local_result = if stream {
-        handle_streaming(state.clone(), req.clone()).await
+        handle_streaming(state.clone(), req.clone(), caller.clone()).await
     } else {
-        handle_non_streaming(state.clone(), req.clone()).await
+        handle_non_streaming(state.clone(), req.clone(), caller.clone()).await
     };
 
     if local_result.is_ok() {
@@ -71,7 +74,7 @@ pub async fn completions(
         && (*status == StatusCode::NOT_FOUND || *status == StatusCode::BAD_GATEWAY)
     {
         tracing::info!(model = %req.model, status = %status, "local Ollama failed, trying mesh peers");
-        return handle_mesh_completion(mesh, &req, stream, request_id.as_deref()).await;
+        return handle_mesh_completion(mesh, &req, stream, request_id.as_deref(), caller).await;
     }
 
     local_result
@@ -80,6 +83,7 @@ pub async fn completions(
 async fn handle_non_streaming(
     state: AppState,
     req: CompletionRequest,
+    caller: Caller,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let ollama_req = completion_request_to_ollama(&req, false);
 
@@ -126,6 +130,10 @@ async fn handle_non_streaming(
     let id = text_completion_id();
     let created = now_unix();
     let response = ollama_generate_to_openai(&ollama_resp, &id, created);
+    caller.record(
+        response.usage.prompt_tokens,
+        response.usage.completion_tokens,
+    );
     Ok(Json(response).into_response())
 }
 
@@ -160,6 +168,7 @@ fn first_ndjson_line(buf: &[u8]) -> Option<&[u8]> {
 async fn handle_streaming(
     state: AppState,
     req: CompletionRequest,
+    caller: Caller,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let ollama_req = completion_request_to_ollama(&req, true);
 
@@ -217,6 +226,11 @@ async fn handle_streaming(
                 };
 
                 if ollama_chunk.done {
+                    caller.record(
+                        ollama_chunk.prompt_eval_count.unwrap_or(0),
+                        ollama_chunk.eval_count.unwrap_or(0),
+                    );
+
                     let finish = map_finish_reason(ollama_chunk.done_reason.as_deref());
                     let final_chunk = CompletionChunk {
                         id: id.clone(),
@@ -296,6 +310,7 @@ async fn handle_mesh_completion(
     req: &CompletionRequest,
     stream: bool,
     request_id: Option<&str>,
+    caller: Caller,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let peers = mesh.find_peers_for_model(&req.model).await;
 
@@ -321,7 +336,7 @@ async fn handle_mesh_completion(
         let guard = peer.metrics.start_request();
         let score = peer.metrics.score();
 
-        match try_mesh_completion_peer(peer, req, stream, request_id).await {
+        match try_mesh_completion_peer(peer, req, stream, request_id, caller.clone()).await {
             Ok(response) => {
                 peer.metrics.record_success(guard);
                 mesh.record_route(&req.model, &peer.capabilities.node_name, score, true);
@@ -350,6 +365,7 @@ async fn try_mesh_completion_peer(
     req: &CompletionRequest,
     stream: bool,
     request_id: Option<&str>,
+    caller: Caller,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let ollama_req = completion_request_to_ollama(req, stream);
     let body = serde_json::to_vec(&ollama_req).map_err(|e| {
@@ -404,6 +420,11 @@ async fn try_mesh_completion_peer(
                                 };
 
                             if ollama_chunk.done {
+                                caller.record(
+                                    ollama_chunk.prompt_eval_count.unwrap_or(0),
+                                    ollama_chunk.eval_count.unwrap_or(0),
+                                );
+
                                 let finish = map_finish_reason(ollama_chunk.done_reason.as_deref());
                                 let final_chunk = CompletionChunk {
                                     id: id.clone(),
@@ -526,6 +547,10 @@ async fn try_mesh_completion_peer(
         })?;
 
         let response = ollama_generate_to_openai(&ollama_resp, &id, created);
+        caller.record(
+            response.usage.prompt_tokens,
+            response.usage.completion_tokens,
+        );
         Ok(Json(response).into_response())
     }
 }

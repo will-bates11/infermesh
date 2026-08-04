@@ -14,7 +14,7 @@ use std::time::Instant;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 use tracing::Instrument;
 
-use crate::auth::{AuthOutcome, AuthState};
+use crate::auth::{AuthOutcome, AuthState, CallerId};
 
 /// HTTP header name used to surface the per-request id back to clients and
 /// to ingest a caller-provided id (e.g. from an API gateway). Lower-case
@@ -151,7 +151,7 @@ fn is_safe_request_id(s: &str) -> bool {
 async fn auth_middleware(
     State(state): State<AppState>,
     headers: HeaderMap,
-    request: Request<axum::body::Body>,
+    mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
     let token = headers
@@ -160,8 +160,12 @@ async fn auth_middleware(
         .and_then(|v| v.strip_prefix("Bearer "));
 
     match state.auth.authenticate(token) {
-        AuthOutcome::Disabled => next.run(request).await,
+        AuthOutcome::Disabled => {
+            request.extensions_mut().insert(CallerId(None));
+            next.run(request).await
+        }
         AuthOutcome::Authorized(idx) => {
+            request.extensions_mut().insert(CallerId(Some(idx)));
             let response = next.run(request).await;
             state.auth.record_request(idx, response.status().as_str());
             response
