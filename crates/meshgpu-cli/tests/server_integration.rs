@@ -1438,3 +1438,54 @@ async fn test_per_key_quota_returns_429() {
         "third request over quota is 429"
     );
 }
+
+/// A completed chat request attributes its prompt/completion token counts to
+/// the calling key, visible on /v1/status.
+#[tokio::test]
+async fn test_token_usage_attributed_per_key() {
+    init_crypto();
+    // mock_ollama's /api/chat reports prompt_eval_count=5, eval_count=3.
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: None,
+        keys: vec![key("alice", "sk-alice", None)],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+
+    let r = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .bearer_auth("sk-alice")
+        .json(&serde_json::json!({
+            "model": "m1",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "chat request succeeds");
+
+    let r = client
+        .get(format!("http://{addr}/v1/status"))
+        .bearer_auth("sk-alice")
+        .send()
+        .await
+        .unwrap();
+    let body: serde_json::Value = r.json().await.unwrap();
+    let k = body["auth_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["name"] == "alice")
+        .expect("alice present");
+    assert_eq!(
+        k["prompt_tokens"].as_u64().unwrap(),
+        5,
+        "prompt tokens attributed"
+    );
+    assert_eq!(
+        k["completion_tokens"].as_u64().unwrap(),
+        3,
+        "completion tokens attributed"
+    );
+}

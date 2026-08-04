@@ -108,7 +108,7 @@ name = "bob"
 key = "sk-bob-secret"
 ```
 
-Each key identifies a distinct caller, so one person can be revoked without rotating everyone's key, usage is attributed per key (`/v1/status` `auth_keys` and the `meshgpu_http_requests_by_key_total` metric), and a key with `rate_per_minute` set is throttled by a per-key token-bucket limiter that returns `429 Too Many Requests` when the quota is exceeded. All configured keys are compared in constant time on every request, so timing does not reveal which key (if any) matched. The single `api_key` form is still accepted and behaves as a key named `default`.
+Each key identifies a distinct caller, so one person can be revoked without rotating everyone's key, usage is attributed per key (request counts and prompt/completion token totals on `/v1/status` `auth_keys`, plus the `meshgpu_http_requests_by_key_total` and `meshgpu_http_tokens_by_key_total` metrics), and a key with `rate_per_minute` set is throttled by a per-key token-bucket limiter that returns `429 Too Many Requests` when the quota is exceeded. All configured keys are compared in constant time on every request, so timing does not reveal which key (if any) matched. The single `api_key` form is still accepted and behaves as a key named `default`.
 
 **Without an API key configured**, anyone who can reach the HTTP port can call the API. By default, MeshGPU binds to `127.0.0.1`, so only local processes can reach it. If you bind to `0.0.0.0`, set an API key.
 

@@ -10,6 +10,7 @@
 //! configured keys are compared on every request so total comparison time does
 //! not depend on which key (if any) matched.
 
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -20,12 +21,15 @@ use subtle::ConstantTimeEq;
 use crate::prom_metrics;
 
 /// One resolved API key: the secret plus its attribution name and optional
-/// quota. `requests` counts admitted requests for this key.
+/// quota. `requests` counts admitted requests for this key; `prompt_tokens` /
+/// `completion_tokens` accumulate this caller's token usage.
 struct ApiKey {
     name: String,
     secret: String,
     rate_per_minute: Option<u32>,
     requests: AtomicU64,
+    prompt_tokens: AtomicU64,
+    completion_tokens: AtomicU64,
 }
 
 /// Result of authenticating a request's Bearer token.
@@ -46,6 +50,38 @@ pub struct KeyUsage {
     pub name: String,
     pub rate_per_minute: Option<u32>,
     pub requests: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+/// The API key a request authenticated as, carried in request extensions from
+/// the auth middleware to the handlers so token usage can be attributed.
+/// `None` means the request was unauthenticated (auth disabled).
+#[derive(Clone, Copy, Default)]
+pub struct CallerId(pub Option<usize>);
+
+/// Handle a request handler uses to attribute token usage to its caller.
+/// Cheap to clone (holds an `Arc`); recording is a no-op for unauthenticated
+/// requests.
+#[derive(Clone)]
+pub struct Caller {
+    auth: Arc<AuthState>,
+    idx: Option<usize>,
+}
+
+impl Caller {
+    pub fn new(auth: Arc<AuthState>, id: CallerId) -> Self {
+        Self { auth, idx: id.0 }
+    }
+
+    /// Attribute `prompt_tokens` / `completion_tokens` to this caller's key.
+    /// No-op when the request was unauthenticated.
+    pub fn record(&self, prompt_tokens: u32, completion_tokens: u32) {
+        if let Some(idx) = self.idx {
+            self.auth
+                .record_tokens(idx, prompt_tokens, completion_tokens);
+        }
+    }
 }
 
 /// Runtime authentication state for the HTTP proxy. Cheap to clone via `Arc`
@@ -68,6 +104,8 @@ impl AuthState {
                 secret: secret.clone(),
                 rate_per_minute: None,
                 requests: AtomicU64::new(0),
+                prompt_tokens: AtomicU64::new(0),
+                completion_tokens: AtomicU64::new(0),
             });
         }
 
@@ -81,6 +119,8 @@ impl AuthState {
                 secret: k.key.clone(),
                 rate_per_minute: k.rate_per_minute,
                 requests: AtomicU64::new(0),
+                prompt_tokens: AtomicU64::new(0),
+                completion_tokens: AtomicU64::new(0),
             });
         }
 
@@ -136,6 +176,28 @@ impl AuthState {
             .inc();
     }
 
+    /// Attribute token usage to key `idx`. Bumps the per-key prompt/completion
+    /// counters and the Prometheus per-key token counter.
+    pub fn record_tokens(&self, idx: usize, prompt_tokens: u32, completion_tokens: u32) {
+        let Some(key) = self.keys.get(idx) else {
+            return;
+        };
+        if prompt_tokens > 0 {
+            key.prompt_tokens
+                .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
+            prom_metrics::TOKENS_BY_KEY
+                .with_label_values(&[key.name.as_str(), "prompt"])
+                .inc_by(prompt_tokens as u64);
+        }
+        if completion_tokens > 0 {
+            key.completion_tokens
+                .fetch_add(completion_tokens as u64, Ordering::Relaxed);
+            prom_metrics::TOKENS_BY_KEY
+                .with_label_values(&[key.name.as_str(), "completion"])
+                .inc_by(completion_tokens as u64);
+        }
+    }
+
     /// The name of the key at `idx`, for logging/errors.
     pub fn key_name(&self, idx: usize) -> &str {
         self.keys.get(idx).map(|k| k.name.as_str()).unwrap_or("")
@@ -149,6 +211,8 @@ impl AuthState {
                 name: k.name.clone(),
                 rate_per_minute: k.rate_per_minute,
                 requests: k.requests.load(Ordering::Relaxed),
+                prompt_tokens: k.prompt_tokens.load(Ordering::Relaxed),
+                completion_tokens: k.completion_tokens.load(Ordering::Relaxed),
             })
             .collect()
     }
@@ -330,5 +394,18 @@ mod tests {
         assert_eq!(usage[0].name, "alice");
         assert_eq!(usage[0].rate_per_minute, Some(60));
         assert_eq!(usage[0].requests, 2);
+    }
+
+    #[test]
+    fn usage_reflects_recorded_tokens() {
+        let auth = AuthState::from_config(&cfg(None, vec![key("alice", "sk-alice", None)]));
+        let AuthOutcome::Authorized(idx) = auth.authenticate(Some("sk-alice")) else {
+            panic!("expected authorized");
+        };
+        auth.record_tokens(idx, 5, 3);
+        auth.record_tokens(idx, 10, 7);
+        let usage = auth.key_usage();
+        assert_eq!(usage[0].prompt_tokens, 15);
+        assert_eq!(usage[0].completion_tokens, 10);
     }
 }
