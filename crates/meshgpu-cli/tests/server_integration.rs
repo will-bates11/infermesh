@@ -1,7 +1,9 @@
 use axum::Router;
 use axum::routing::{get, post};
+use meshgpu::auth::AuthState;
 use meshgpu::proxy::{AppState, RouterConfig, create_router_with_config};
 use meshgpu_core::backend_ollama::OllamaBackend;
+use meshgpu_core::config::{ApiKeyConfig, AuthConfig};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -14,7 +16,7 @@ fn no_mesh_state(ollama_url: &str) -> AppState {
     AppState {
         backend: Arc::new(OllamaBackend::new(ollama_url)),
         mesh: None,
-        api_key: None,
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "test-node".to_string(),
     }
 }
@@ -316,7 +318,7 @@ async fn test_chat_falls_back_to_mesh_peer_when_local_lacks_model() {
     let state = AppState {
         backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
         mesh: Some(Arc::clone(&mesh_a)),
-        api_key: None,
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
     };
     let app = create_router_with_config(
@@ -381,7 +383,7 @@ async fn test_chat_falls_back_to_mesh_when_local_ollama_down() {
     let state = AppState {
         backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
         mesh: Some(Arc::clone(&mesh_a)),
-        api_key: None,
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
     };
     let app = create_router_with_config(
@@ -633,7 +635,7 @@ async fn test_chat_fails_over_to_second_peer_when_first_is_broken() {
     let state = AppState {
         backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
         mesh: Some(Arc::clone(&mesh_origin)),
-        api_key: None,
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "origin".to_string(),
     };
     let app = create_router_with_config(
@@ -795,7 +797,7 @@ async fn test_relay_works_across_heterogeneous_backends() {
     let state = AppState {
         backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
         mesh: Some(Arc::clone(&mesh_a)),
-        api_key: None,
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
     };
     let app = create_router_with_config(
@@ -880,7 +882,7 @@ async fn test_relay_denied_by_responder_trust_policy() {
     let state = AppState {
         backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
         mesh: Some(Arc::clone(&mesh_a)),
-        api_key: None,
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
     };
     let app = create_router_with_config(
@@ -958,7 +960,7 @@ async fn test_relay_rate_limit_returns_429_after_quota() {
     let state = AppState {
         backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
         mesh: Some(Arc::clone(&mesh_a)),
-        api_key: None,
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
     };
     let app = create_router_with_config(
@@ -1051,7 +1053,7 @@ async fn test_relay_allowed_by_explicit_grant() {
     let state = AppState {
         backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
         mesh: Some(Arc::clone(&mesh_a)),
-        api_key: None,
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
     };
     let app = create_router_with_config(
@@ -1114,7 +1116,7 @@ async fn test_models_catalog_exposes_mesh_providers_and_capabilities() {
     let state = AppState {
         backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
         mesh: Some(Arc::clone(&mesh_a)),
-        api_key: None,
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
     };
     let app = create_router_with_config(
@@ -1228,7 +1230,7 @@ async fn test_status_records_mesh_routing_decision() {
     let state = AppState {
         backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
         mesh: Some(Arc::clone(&mesh_a)),
-        api_key: None,
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
     };
     let app = create_router_with_config(
@@ -1270,4 +1272,169 @@ async fn test_status_records_mesh_routing_decision() {
     assert_eq!(routes[0]["model"], "only-on-b");
     assert_eq!(routes[0]["peer"], "node-b");
     assert_eq!(routes[0]["ok"], true);
+}
+
+/// Spin up an auth-enabled proxy (no mesh) against a mock Ollama and return
+/// its address.
+async fn auth_server(ollama_url: &str, auth: AuthConfig) -> SocketAddr {
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(ollama_url)),
+        mesh: None,
+        auth: Arc::new(AuthState::from_config(&auth)),
+        node_name: "test-node".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+fn key(name: &str, secret: &str, rate: Option<u32>) -> ApiKeyConfig {
+    ApiKeyConfig {
+        name: name.to_string(),
+        key: secret.to_string(),
+        rate_per_minute: rate,
+    }
+}
+
+/// Multiple named keys each authenticate, a wrong/absent token is rejected,
+/// and per-key request counts are attributed on /v1/status.
+#[tokio::test]
+async fn test_multi_key_auth_and_per_key_attribution() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: None,
+        keys: vec![key("alice", "sk-alice", None), key("bob", "sk-bob", None)],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+    let models = format!("http://{addr}/v1/models");
+
+    // No token and wrong token are both rejected.
+    let r = client.get(&models).send().await.unwrap();
+    assert_eq!(r.status(), 401, "missing token must be 401");
+    let r = client
+        .get(&models)
+        .bearer_auth("nope")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401, "wrong token must be 401");
+
+    // Both configured keys authenticate.
+    let r = client
+        .get(&models)
+        .bearer_auth("sk-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "alice authenticates");
+    for _ in 0..2 {
+        let r = client
+            .get(&models)
+            .bearer_auth("sk-bob")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "bob authenticates");
+    }
+
+    // /v1/status (itself behind auth) surfaces per-key attribution. The
+    // in-flight status call is recorded after its body is built, so the body
+    // reflects the earlier calls: alice >= 1 (the models call), bob == 2.
+    let r = client
+        .get(format!("http://{addr}/v1/status"))
+        .bearer_auth("sk-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: serde_json::Value = r.json().await.unwrap();
+    let keys = body["auth_keys"].as_array().expect("auth_keys present");
+    let count = |name: &str| -> u64 {
+        keys.iter()
+            .find(|k| k["name"] == name)
+            .unwrap_or_else(|| panic!("key {name} missing"))["requests"]
+            .as_u64()
+            .unwrap()
+    };
+    assert!(
+        count("alice") >= 1,
+        "alice attributed at least the models call"
+    );
+    assert_eq!(count("bob"), 2, "bob attributed exactly two calls");
+}
+
+/// The legacy single `api_key` form still works and is attributed as
+/// "default".
+#[tokio::test]
+async fn test_legacy_single_api_key_still_authenticates() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: Some("legacy-secret".to_string()),
+        keys: vec![],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+    let models = format!("http://{addr}/v1/models");
+
+    assert_eq!(
+        client.get(&models).send().await.unwrap().status(),
+        401,
+        "no token rejected"
+    );
+    assert_eq!(
+        client
+            .get(&models)
+            .bearer_auth("legacy-secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "legacy key accepted"
+    );
+}
+
+/// A per-key quota returns 429 once the bucket is drained.
+#[tokio::test]
+async fn test_per_key_quota_returns_429() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: None,
+        keys: vec![key("capped", "sk-capped", Some(2))],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+    let models = format!("http://{addr}/v1/models");
+
+    // Bucket starts full at cap=2: two admitted, the third over quota.
+    let mut statuses = Vec::new();
+    for _ in 0..3 {
+        let s = client
+            .get(&models)
+            .bearer_auth("sk-capped")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16();
+        statuses.push(s);
+    }
+    assert_eq!(
+        statuses,
+        vec![200, 200, 429],
+        "third request over quota is 429"
+    );
 }

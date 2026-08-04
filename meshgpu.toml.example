@@ -37,6 +37,20 @@ recent_failure_penalty_ms = 500
 # If set, clients must include: Authorization: Bearer <api_key>
 # Leave commented out (or omit the [auth] section) to allow unauthenticated access.
 # api_key = "your-secret-key-here"
+#
+# For a node shared by several people, define multiple named keys instead of
+# (or alongside) the single api_key above. Each key identifies a caller so
+# usage is attributed per key (see /v1/status and the
+# meshgpu_http_requests_by_key_total metric), and an optional rate_per_minute
+# applies a per-key request quota (callers over quota get HTTP 429).
+# [[auth.keys]]
+# name = "alice"
+# key = "sk-alice-your-secret"
+# rate_per_minute = 60
+#
+# [[auth.keys]]
+# name = "bob"
+# key = "sk-bob-your-secret"
 
 [cors]
 # Origins allowed to make cross-origin requests to the proxy.
