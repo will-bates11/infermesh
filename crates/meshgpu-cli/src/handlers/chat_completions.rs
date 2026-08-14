@@ -483,153 +483,178 @@ async fn try_mesh_chat_peer(
         .unwrap_or(false);
 
     if stream {
+        // #89: read the first chunk from the peer BEFORE committing to a
+        // streaming response. A peer that opens the relay stream but yields
+        // nothing -- a dropped stream, or a dead peer (bounded by the QUIC
+        // idle timeout) -- becomes a failover-able Err here instead of a
+        // broken SSE stream handed to the client that can no longer fail over.
+        let mut seed_buf = vec![0u8; 8192];
+        let seed = match recv.read(&mut seed_buf).await {
+            Ok(Some(n)) if n > 0 => seed_buf[..n].to_vec(),
+            Ok(_) => {
+                return Err(oai_error(
+                    StatusCode::BAD_GATEWAY,
+                    "Mesh peer closed the relay stream without responding",
+                    "mesh_error",
+                    None,
+                ));
+            }
+            Err(e) => {
+                return Err(oai_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Mesh relay read error: {e}"),
+                    "mesh_error",
+                    None,
+                ));
+            }
+        };
+
         let stream = async_stream::stream! {
             let mut buffer = BytesMut::with_capacity(8192);
+            // Seed with the first chunk already read, which confirmed the peer
+            // is responding; process it before reading any more.
+            buffer.extend_from_slice(&seed);
             let mut raw_buf = vec![0u8; 8192];
-            // Delay the role chunk until the peer starts responding so we do
-            // not commit output before confirming the peer is actually alive.
             let mut role_emitted = false;
 
             loop {
-                match recv.read(&mut raw_buf).await {
-                    Ok(Some(n)) => {
-                        buffer.extend_from_slice(&raw_buf[..n]);
+                // Drain complete lines currently buffered (the seed on the
+                // first pass, leftovers on later passes) before reading more.
+                while let Some(line) = pop_ndjson_line(&mut buffer) {
+                    let ollama_chunk: OllamaChatResponse =
+                        match serde_json::from_str(&line) {
+                            Ok(c) => c,
+                            Err(_) => continue,
+                        };
 
-                        while let Some(line) = pop_ndjson_line(&mut buffer) {
-                            let ollama_chunk: OllamaChatResponse =
-                                match serde_json::from_str(&line) {
-                                    Ok(c) => c,
-                                    Err(_) => continue,
-                                };
+                    let tool_calls = ollama_tool_calls_to_openai(
+                        ollama_chunk.message.tool_calls.as_ref(),
+                    );
 
-                            let tool_calls = ollama_tool_calls_to_openai(
-                                ollama_chunk.message.tool_calls.as_ref(),
-                            );
-
-                            // Emit the role chunk only once we know the peer is responding.
-                            if !role_emitted && !ollama_chunk.done {
-                                role_emitted = true;
-                                let initial = ChatCompletionChunk {
-                                    id: id.clone(),
-                                    object: "chat.completion.chunk".to_string(),
-                                    created,
-                                    model: model.clone(),
-                                    choices: vec![ChatChunkChoice {
-                                        index: 0,
-                                        delta: ChatDelta {
-                                            role: Some("assistant".to_string()),
-                                            content: Some(String::new()),
-                                            tool_calls: None,
-                                        },
-                                        finish_reason: None,
-                                    }],
-                                    usage: None,
-                                };
-                                match serde_json::to_string(&initial) {
-                                    Ok(json) => yield Ok::<_, std::convert::Infallible>(
-                                        Event::default().data(json)
-                                    ),
-                                    Err(e) => {
-                                        tracing::error!("Failed to serialize role chunk: {e}");
-                                        return;
-                                    }
-                                }
-                            }
-
-                            if ollama_chunk.done {
-                                caller.record(
-                                    ollama_chunk.prompt_eval_count.unwrap_or(0),
-                                    ollama_chunk.eval_count.unwrap_or(0),
-                                );
-
-                                let finish = if tool_calls.is_some() {
-                                    "tool_calls"
-                                } else {
-                                    map_finish_reason(ollama_chunk.done_reason.as_deref())
-                                };
-                                let final_chunk = ChatCompletionChunk {
-                                    id: id.clone(),
-                                    object: "chat.completion.chunk".to_string(),
-                                    created,
-                                    model: model.clone(),
-                                    choices: vec![ChatChunkChoice {
-                                        index: 0,
-                                        delta: ChatDelta {
-                                            role: None,
-                                            content: None,
-                                            tool_calls,
-                                        },
-                                        finish_reason: Some(finish.to_string()),
-                                    }],
-                                    usage: None,
-                                };
-                                match serde_json::to_string(&final_chunk) {
-                                    Ok(json) => yield Ok::<_, std::convert::Infallible>(
-                                        Event::default().data(json)
-                                    ),
-                                    Err(e) => {
-                                        tracing::error!("Failed to serialize final chunk: {e}");
-                                        return;
-                                    }
-                                }
-
-                                if include_usage {
-                                    let usage_chunk = ChatCompletionChunk {
-                                        id: id.clone(),
-                                        object: "chat.completion.chunk".to_string(),
-                                        created,
-                                        model: model.clone(),
-                                        choices: Vec::new(),
-                                        usage: Some(Usage {
-                                            prompt_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0),
-                                            completion_tokens: ollama_chunk.eval_count.unwrap_or(0),
-                                            total_tokens: ollama_chunk
-                                                .prompt_eval_count
-                                                .unwrap_or(0)
-                                                .saturating_add(
-                                                    ollama_chunk.eval_count.unwrap_or(0),
-                                                ),
-                                        }),
-                                    };
-                                    if let Ok(json) = serde_json::to_string(&usage_chunk) {
-                                        yield Ok::<_, std::convert::Infallible>(
-                                            Event::default().data(json)
-                                        );
-                                    }
-                                }
-
-                                yield Ok::<_, std::convert::Infallible>(
-                                    Event::default().data("[DONE]")
-                                );
-                            } else {
-                                let chunk = ChatCompletionChunk {
-                                    id: id.clone(),
-                                    object: "chat.completion.chunk".to_string(),
-                                    created,
-                                    model: model.clone(),
-                                    choices: vec![ChatChunkChoice {
-                                        index: 0,
-                                        delta: ChatDelta {
-                                            role: None,
-                                            content: Some(ollama_chunk.message.content.clone()),
-                                            tool_calls,
-                                        },
-                                        finish_reason: None,
-                                    }],
-                                    usage: None,
-                                };
-                                match serde_json::to_string(&chunk) {
-                                    Ok(json) => yield Ok::<_, std::convert::Infallible>(
-                                        Event::default().data(json)
-                                    ),
-                                    Err(e) => {
-                                        tracing::error!("Failed to serialize chunk: {e}");
-                                        return;
-                                    }
-                                }
+                    // Emit the role chunk only once we know the peer is responding.
+                    if !role_emitted && !ollama_chunk.done {
+                        role_emitted = true;
+                        let initial = ChatCompletionChunk {
+                            id: id.clone(),
+                            object: "chat.completion.chunk".to_string(),
+                            created,
+                            model: model.clone(),
+                            choices: vec![ChatChunkChoice {
+                                index: 0,
+                                delta: ChatDelta {
+                                    role: Some("assistant".to_string()),
+                                    content: Some(String::new()),
+                                    tool_calls: None,
+                                },
+                                finish_reason: None,
+                            }],
+                            usage: None,
+                        };
+                        match serde_json::to_string(&initial) {
+                            Ok(json) => yield Ok::<_, std::convert::Infallible>(
+                                Event::default().data(json)
+                            ),
+                            Err(e) => {
+                                tracing::error!("Failed to serialize role chunk: {e}");
+                                return;
                             }
                         }
                     }
+
+                    if ollama_chunk.done {
+                        caller.record(
+                            ollama_chunk.prompt_eval_count.unwrap_or(0),
+                            ollama_chunk.eval_count.unwrap_or(0),
+                        );
+
+                        let finish = if tool_calls.is_some() {
+                            "tool_calls"
+                        } else {
+                            map_finish_reason(ollama_chunk.done_reason.as_deref())
+                        };
+                        let final_chunk = ChatCompletionChunk {
+                            id: id.clone(),
+                            object: "chat.completion.chunk".to_string(),
+                            created,
+                            model: model.clone(),
+                            choices: vec![ChatChunkChoice {
+                                index: 0,
+                                delta: ChatDelta {
+                                    role: None,
+                                    content: None,
+                                    tool_calls,
+                                },
+                                finish_reason: Some(finish.to_string()),
+                            }],
+                            usage: None,
+                        };
+                        match serde_json::to_string(&final_chunk) {
+                            Ok(json) => yield Ok::<_, std::convert::Infallible>(
+                                Event::default().data(json)
+                            ),
+                            Err(e) => {
+                                tracing::error!("Failed to serialize final chunk: {e}");
+                                return;
+                            }
+                        }
+
+                        if include_usage {
+                            let usage_chunk = ChatCompletionChunk {
+                                id: id.clone(),
+                                object: "chat.completion.chunk".to_string(),
+                                created,
+                                model: model.clone(),
+                                choices: Vec::new(),
+                                usage: Some(Usage {
+                                    prompt_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0),
+                                    completion_tokens: ollama_chunk.eval_count.unwrap_or(0),
+                                    total_tokens: ollama_chunk
+                                        .prompt_eval_count
+                                        .unwrap_or(0)
+                                        .saturating_add(ollama_chunk.eval_count.unwrap_or(0)),
+                                }),
+                            };
+                            if let Ok(json) = serde_json::to_string(&usage_chunk) {
+                                yield Ok::<_, std::convert::Infallible>(
+                                    Event::default().data(json)
+                                );
+                            }
+                        }
+
+                        yield Ok::<_, std::convert::Infallible>(
+                            Event::default().data("[DONE]")
+                        );
+                    } else {
+                        let chunk = ChatCompletionChunk {
+                            id: id.clone(),
+                            object: "chat.completion.chunk".to_string(),
+                            created,
+                            model: model.clone(),
+                            choices: vec![ChatChunkChoice {
+                                index: 0,
+                                delta: ChatDelta {
+                                    role: None,
+                                    content: Some(ollama_chunk.message.content.clone()),
+                                    tool_calls,
+                                },
+                                finish_reason: None,
+                            }],
+                            usage: None,
+                        };
+                        match serde_json::to_string(&chunk) {
+                            Ok(json) => yield Ok::<_, std::convert::Infallible>(
+                                Event::default().data(json)
+                            ),
+                            Err(e) => {
+                                tracing::error!("Failed to serialize chunk: {e}");
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                match recv.read(&mut raw_buf).await {
+                    Ok(Some(n)) => buffer.extend_from_slice(&raw_buf[..n]),
                     Ok(None) => break,
                     Err(e) => {
                         let (msg, ty) = match meshgpu_net::relay::classify_read_error(&e) {

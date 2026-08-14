@@ -1631,3 +1631,92 @@ async fn test_hub_relays_to_spoke_that_dialed_it() {
         "response must come from peer B via acceptor->dialer relay"
     );
 }
+
+/// A mock Ollama whose /api/chat returns an empty 200 body: the peer opens the
+/// relay stream but yields no tokens (models it via an empty response).
+async fn mock_ollama_empty_chat(model: &'static str) -> SocketAddr {
+    let app = Router::new()
+        .route(
+            "/api/tags",
+            get(
+                move || async move { axum::Json(serde_json::json!({"models": [{"name": model}]})) },
+            ),
+        )
+        .route(
+            "/api/chat",
+            post(move || async move {
+                // 200 with an empty body: stream opens, no NDJSON ever arrives.
+                axum::http::Response::builder()
+                    .status(200)
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// Regression for #89: a streaming request to a mesh peer that opens the relay
+/// stream but yields nothing must surface a failover-able error, not a 200 SSE
+/// stream with no tokens. Here the only peer yields nothing, so the request
+/// fails (502) instead of handing the client a broken stream.
+#[tokio::test]
+async fn test_streaming_relay_empty_peer_is_error_not_broken_stream() {
+    init_crypto();
+
+    let ollama_a = mock_ollama(vec!["only-on-a"], "from-a").await;
+    let empty_b = mock_ollama_empty_chat("shared").await;
+
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{empty_b}")).await;
+
+    mesh_b
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "shared".to_string(),
+            ..Default::default()
+        }])
+        .await;
+
+    let invite =
+        meshgpu_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "shared",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        resp.status(),
+        200,
+        "a peer that yields nothing must be a failover-able error, not a 200 broken stream (#89)"
+    );
+}
