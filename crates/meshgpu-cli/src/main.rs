@@ -731,13 +731,17 @@ async fn run() -> Result<()> {
                 Ok(tags) => {
                     let count = tags.models.len();
                     tracing::info!(count, kind = backend.kind(), "connected to backend");
-                    tags.models
-                        .iter()
-                        .map(|m| {
-                            tracing::debug!(model = %m.name, "local model available");
-                            ModelCapability::from_ollama_model(m)
-                        })
-                        .collect::<Vec<_>>()
+                    let mut caps = Vec::with_capacity(tags.models.len());
+                    for m in &tags.models {
+                        tracing::debug!(model = %m.name, "local model available");
+                        let mut cap = ModelCapability::from_ollama_model(m);
+                        // One /api/show per local model at startup fills the
+                        // context length (and warms the backend cache) so it
+                        // rides the capability exchange to peers.
+                        cap.context_length = backend.context_length(&m.name).await;
+                        caps.push(cap);
+                    }
+                    caps
                 }
                 Err(e) => {
                     tracing::warn!(kind = backend.kind(), error = %e, "cannot reach backend");

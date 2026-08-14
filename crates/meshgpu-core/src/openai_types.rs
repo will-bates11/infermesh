@@ -381,6 +381,9 @@ pub struct ModelProvenance {
     /// Structured capabilities, e.g. `["vision"]`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// Maximum context window (tokens), when a serving node reports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u32>,
 }
 
 // ── Shared ──

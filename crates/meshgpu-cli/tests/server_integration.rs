@@ -167,8 +167,37 @@ async fn test_models_aggregates_from_mock_ollama() {
 async fn mock_ollama(models: Vec<&'static str>, reply: &'static str) -> SocketAddr {
     let allowed: Arc<Vec<&'static str>> = Arc::new(models.clone());
     let allowed_for_chat = Arc::clone(&allowed);
+    let allowed_for_show = Arc::clone(&allowed);
 
     let app = Router::new()
+        .route(
+            // /api/show reports model_info with an arch-prefixed context length.
+            "/api/show",
+            post(move |body: axum::Json<serde_json::Value>| {
+                let allowed = Arc::clone(&allowed_for_show);
+                async move {
+                    let model = body
+                        .get("model")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or_default();
+                    if !allowed.contains(&model) {
+                        return (
+                            axum::http::StatusCode::NOT_FOUND,
+                            axum::Json(serde_json::json!({"error": "not found"})),
+                        )
+                            .into_response();
+                    }
+                    use axum::response::IntoResponse;
+                    axum::Json(serde_json::json!({
+                        "model_info": {
+                            "general.architecture": "llama",
+                            "llama.context_length": 4096
+                        }
+                    }))
+                    .into_response()
+                }
+            }),
+        )
         .route(
             "/api/tags",
             get(move || {
@@ -1487,5 +1516,43 @@ async fn test_token_usage_attributed_per_key() {
         k["completion_tokens"].as_u64().unwrap(),
         3,
         "completion tokens attributed"
+    );
+}
+
+/// /v1/models surfaces the model's context length (from /api/show) in the
+/// meshgpu catalog extension.
+#[tokio::test]
+async fn test_models_catalog_exposes_context_length() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let state = no_mesh_state(&format!("http://{ollama}"));
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let body: serde_json::Value = reqwest::get(format!("http://{addr}/v1/models"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "m1")
+        .expect("m1 present");
+    assert_eq!(
+        entry["meshgpu"]["context_length"].as_u64().unwrap(),
+        4096,
+        "context length surfaced in the meshgpu extension"
     );
 }
