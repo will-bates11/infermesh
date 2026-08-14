@@ -67,7 +67,7 @@ parking_lot = "0.12"
 bytes = "1"
 
 # Hashing (used by self-update for release-artifact verification)
-sha2 = "0.10"
+sha2 = "0.11"
 
 # Semantic version comparison (self-update newer-version check)
 semver = "1"
