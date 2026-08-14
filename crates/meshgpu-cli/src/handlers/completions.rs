@@ -403,104 +403,126 @@ async fn try_mesh_completion_peer(
         .unwrap_or(false);
 
     if stream {
+        // #89: read the first chunk before committing to a streaming response
+        // so a peer that opens the relay stream but yields nothing becomes a
+        // failover-able Err instead of a broken SSE stream. See the chat
+        // handler for the full rationale.
+        let mut seed_buf = vec![0u8; 8192];
+        let seed = match recv.read(&mut seed_buf).await {
+            Ok(Some(n)) if n > 0 => seed_buf[..n].to_vec(),
+            Ok(_) => {
+                return Err(oai_error(
+                    StatusCode::BAD_GATEWAY,
+                    "Mesh peer closed the relay stream without responding",
+                    "mesh_error",
+                    None,
+                ));
+            }
+            Err(e) => {
+                return Err(oai_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Mesh relay read error: {e}"),
+                    "mesh_error",
+                    None,
+                ));
+            }
+        };
+
         let stream = async_stream::stream! {
             let mut buffer = BytesMut::with_capacity(8192);
+            buffer.extend_from_slice(&seed);
             let mut raw_buf = vec![0u8; 8192];
 
             loop {
-                match recv.read(&mut raw_buf).await {
-                    Ok(Some(n)) => {
-                        buffer.extend_from_slice(&raw_buf[..n]);
+                while let Some(line) = pop_ndjson_line(&mut buffer) {
+                    let ollama_chunk: OllamaGenerateResponse =
+                        match serde_json::from_str(&line) {
+                            Ok(c) => c,
+                            Err(_) => continue,
+                        };
 
-                        while let Some(line) = pop_ndjson_line(&mut buffer) {
-                            let ollama_chunk: OllamaGenerateResponse =
-                                match serde_json::from_str(&line) {
-                                    Ok(c) => c,
-                                    Err(_) => continue,
-                                };
+                    if ollama_chunk.done {
+                        caller.record(
+                            ollama_chunk.prompt_eval_count.unwrap_or(0),
+                            ollama_chunk.eval_count.unwrap_or(0),
+                        );
 
-                            if ollama_chunk.done {
-                                caller.record(
-                                    ollama_chunk.prompt_eval_count.unwrap_or(0),
-                                    ollama_chunk.eval_count.unwrap_or(0),
-                                );
+                        let finish = map_finish_reason(ollama_chunk.done_reason.as_deref());
+                        let final_chunk = CompletionChunk {
+                            id: id.clone(),
+                            object: "text_completion".to_string(),
+                            created,
+                            model: model.clone(),
+                            choices: vec![CompletionChunkChoice {
+                                index: 0,
+                                text: String::new(),
+                                finish_reason: Some(finish.to_string()),
+                            }],
+                            usage: None,
+                        };
+                        match serde_json::to_string(&final_chunk) {
+                            Ok(json) => yield Ok::<_, std::convert::Infallible>(
+                                Event::default().data(json)
+                            ),
+                            Err(e) => {
+                                tracing::error!("Failed to serialize final chunk: {e}");
+                                return;
+                            }
+                        }
 
-                                let finish = map_finish_reason(ollama_chunk.done_reason.as_deref());
-                                let final_chunk = CompletionChunk {
-                                    id: id.clone(),
-                                    object: "text_completion".to_string(),
-                                    created,
-                                    model: model.clone(),
-                                    choices: vec![CompletionChunkChoice {
-                                        index: 0,
-                                        text: String::new(),
-                                        finish_reason: Some(finish.to_string()),
-                                    }],
-                                    usage: None,
-                                };
-                                match serde_json::to_string(&final_chunk) {
-                                    Ok(json) => yield Ok::<_, std::convert::Infallible>(
-                                        Event::default().data(json)
-                                    ),
-                                    Err(e) => {
-                                        tracing::error!("Failed to serialize final chunk: {e}");
-                                        return;
-                                    }
-                                }
-
-                                if include_usage {
-                                    let usage_chunk = CompletionChunk {
-                                        id: id.clone(),
-                                        object: "text_completion".to_string(),
-                                        created,
-                                        model: model.clone(),
-                                        choices: Vec::new(),
-                                        usage: Some(Usage {
-                                            prompt_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0),
-                                            completion_tokens: ollama_chunk.eval_count.unwrap_or(0),
-                                            total_tokens: ollama_chunk
-                                                .prompt_eval_count
-                                                .unwrap_or(0)
-                                                .saturating_add(
-                                                    ollama_chunk.eval_count.unwrap_or(0),
-                                                ),
-                                        }),
-                                    };
-                                    if let Ok(json) = serde_json::to_string(&usage_chunk) {
-                                        yield Ok::<_, std::convert::Infallible>(
-                                            Event::default().data(json)
-                                        );
-                                    }
-                                }
-
+                        if include_usage {
+                            let usage_chunk = CompletionChunk {
+                                id: id.clone(),
+                                object: "text_completion".to_string(),
+                                created,
+                                model: model.clone(),
+                                choices: Vec::new(),
+                                usage: Some(Usage {
+                                    prompt_tokens: ollama_chunk.prompt_eval_count.unwrap_or(0),
+                                    completion_tokens: ollama_chunk.eval_count.unwrap_or(0),
+                                    total_tokens: ollama_chunk
+                                        .prompt_eval_count
+                                        .unwrap_or(0)
+                                        .saturating_add(ollama_chunk.eval_count.unwrap_or(0)),
+                                }),
+                            };
+                            if let Ok(json) = serde_json::to_string(&usage_chunk) {
                                 yield Ok::<_, std::convert::Infallible>(
-                                    Event::default().data("[DONE]")
+                                    Event::default().data(json)
                                 );
-                            } else {
-                                let chunk = CompletionChunk {
-                                    id: id.clone(),
-                                    object: "text_completion".to_string(),
-                                    created,
-                                    model: model.clone(),
-                                    choices: vec![CompletionChunkChoice {
-                                        index: 0,
-                                        text: ollama_chunk.response.clone(),
-                                        finish_reason: None,
-                                    }],
-                                    usage: None,
-                                };
-                                match serde_json::to_string(&chunk) {
-                                    Ok(json) => yield Ok::<_, std::convert::Infallible>(
-                                        Event::default().data(json)
-                                    ),
-                                    Err(e) => {
-                                        tracing::error!("Failed to serialize chunk: {e}");
-                                        return;
-                                    }
-                                }
+                            }
+                        }
+
+                        yield Ok::<_, std::convert::Infallible>(
+                            Event::default().data("[DONE]")
+                        );
+                    } else {
+                        let chunk = CompletionChunk {
+                            id: id.clone(),
+                            object: "text_completion".to_string(),
+                            created,
+                            model: model.clone(),
+                            choices: vec![CompletionChunkChoice {
+                                index: 0,
+                                text: ollama_chunk.response.clone(),
+                                finish_reason: None,
+                            }],
+                            usage: None,
+                        };
+                        match serde_json::to_string(&chunk) {
+                            Ok(json) => yield Ok::<_, std::convert::Infallible>(
+                                Event::default().data(json)
+                            ),
+                            Err(e) => {
+                                tracing::error!("Failed to serialize chunk: {e}");
+                                return;
                             }
                         }
                     }
+                }
+
+                match recv.read(&mut raw_buf).await {
+                    Ok(Some(n)) => buffer.extend_from_slice(&raw_buf[..n]),
                     Ok(None) => break,
                     Err(e) => {
                         let (msg, ty) = match meshgpu_net::relay::classify_read_error(&e) {
