@@ -22,6 +22,9 @@ fn merge_meta(entry: &mut ModelProvenance, cap: &ModelCapability) {
     if entry.family.is_none() {
         entry.family = cap.family.clone();
     }
+    if entry.context_length.is_none() {
+        entry.context_length = cap.context_length;
+    }
     for c in &cap.capabilities {
         if !entry.capabilities.contains(c) {
             entry.capabilities.push(c.clone());
@@ -41,7 +44,10 @@ pub async fn list_models(
 
     if let Ok(tags) = &backend_result {
         for m in &tags.models {
-            let cap = ModelCapability::from_ollama_model(m);
+            let mut cap = ModelCapability::from_ollama_model(m);
+            // /api/tags omits context length; fill it from the backend's cache
+            // (populated at startup, so this is a cheap lookup here).
+            cap.context_length = state.backend.context_length(&m.name).await;
             let entry = catalog.entry(m.name.clone()).or_default();
             entry.providers.push("local".to_string());
             merge_meta(entry, &cap);

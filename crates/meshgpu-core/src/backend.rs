@@ -82,4 +82,13 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Embeddings are non-streaming; return the parsed response.
     async fn embed(&self, req: &OllamaEmbedRequest) -> Result<OllamaEmbedResponse, BackendError>;
+
+    /// The model's maximum context window in tokens, if the backend reports
+    /// it. Ollama exposes it via `/api/show`; OpenAI-compatible servers
+    /// generally do not, so the default returns `None`. Implementations are
+    /// expected to cache the result rather than probe on every call.
+    async fn context_length(&self, model: &str) -> Option<u32> {
+        let _ = model;
+        None
+    }
 }
