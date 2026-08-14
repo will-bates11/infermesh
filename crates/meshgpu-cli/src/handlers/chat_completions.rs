@@ -28,6 +28,14 @@ pub async fn chat_completions(
     OaiJson(req): OaiJson<ChatCompletionRequest>,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let caller = Caller::new(state.auth.clone(), caller_id);
+    if req.messages.is_empty() {
+        return Err(oai_error(
+            StatusCode::BAD_REQUEST,
+            "messages must contain at least one message",
+            "invalid_request_error",
+            Some("missing_required_parameter"),
+        ));
+    }
     if let Some(n) = req.n
         && n > 1
     {

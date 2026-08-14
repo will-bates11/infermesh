@@ -481,6 +481,72 @@ async fn test_chat_n_greater_than_one_rejected_with_400() {
 }
 
 #[tokio::test]
+async fn test_chat_empty_messages_rejected_with_400() {
+    init_crypto();
+    // Backend points nowhere reachable: a 400 here proves validation happens
+    // up front, before any dispatch to the backend or the mesh.
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "anything",
+            "messages": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["code"], "missing_required_parameter");
+}
+
+#[tokio::test]
+async fn test_completion_empty_prompt_rejected_with_400() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/v1/completions"))
+        .json(&serde_json::json!({
+            "model": "anything",
+            "prompt": ""
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["code"], "missing_required_parameter");
+}
+
+#[tokio::test]
 async fn test_request_id_is_generated_when_absent() {
     init_crypto();
     let state = no_mesh_state("http://localhost:11434");
