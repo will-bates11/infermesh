@@ -196,7 +196,7 @@ fn is_punch_target_forbidden_from_remote(ip: &IpAddr) -> bool {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum StreamKind {
     Relay,
     Capability,
@@ -718,11 +718,110 @@ impl Mesh {
         Ok(())
     }
 
-    /// Run `accept_bi` on a connection we opened outbound, dispatching
-    /// any pushed streams the same way inbound connections do. Today the
-    /// only push messages from peers are `PunchHint` (and, in principle,
-    /// directory/relay traffic if a peer ever wants to push it back),
-    /// but the dispatch is shared with the inbound path.
+    /// Serve one accepted bidirectional stream that carries a relay or control
+    /// request (`Relay` / `Directory` / `PunchHint`). Shared by the inbound
+    /// (`handle_incoming`) and outbound (`spawn_outbound_stream_acceptor`)
+    /// acceptor loops so relay and directory traffic are served regardless of
+    /// which side originally dialed the connection.
+    ///
+    /// `StreamKind::Capability` is intentionally NOT handled here: the two
+    /// loops treat capability streams differently (inbound registers the peer;
+    /// outbound ignores a redundant push), so callers must branch on it before
+    /// calling this and never pass it in.
+    async fn dispatch_control_or_relay(
+        self: &Arc<Self>,
+        connection: &Connection,
+        send: quinn::SendStream,
+        kind: StreamKind,
+        data: &[u8],
+    ) {
+        let remote_addr = connection.remote_address();
+        match kind {
+            StreamKind::PunchHint => {
+                let Some(pusher_key) = connection_peer_key(connection) else {
+                    tracing::warn!(
+                        remote_addr = %remote_addr,
+                        "dropping punch hint: could not extract pusher identity",
+                    );
+                    return;
+                };
+                if let Err(e) =
+                    handle_punch_hint(Arc::clone(self), data, pusher_key, remote_addr).await
+                {
+                    tracing::warn!(error = %e, "error handling punch hint");
+                }
+            }
+            StreamKind::Directory => {
+                let Some(registry) = self.directory_registry.as_ref() else {
+                    tracing::warn!(
+                        remote_addr = %remote_addr,
+                        "received directory request but directory mode is disabled; \
+                         start the daemon with --enable-directory to accept these",
+                    );
+                    return;
+                };
+                let pusher = self.directory_punch_pusher();
+                let requester_key =
+                    connection
+                        .peer_identity()
+                        .and_then(|certs: Box<dyn std::any::Any>| {
+                            let certs = certs.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+                            certs.first().and_then(NodeCert::extract_public_key)
+                        });
+                if let Err(e) = crate::directory::handle_directory_stream(
+                    send,
+                    data,
+                    remote_addr,
+                    requester_key,
+                    registry,
+                    Some(&pusher),
+                    &self.directory_rate_limiter,
+                )
+                .await
+                {
+                    tracing::error!(error = %e, "error handling directory request");
+                }
+            }
+            StreamKind::Relay => {
+                // Build the per-stream auth context from the peer's
+                // mTLS-verified pubkey. Drop the stream if we cannot extract it
+                // (would otherwise bypass the trust policy entirely).
+                let peer_key =
+                    connection
+                        .peer_identity()
+                        .and_then(|certs: Box<dyn std::any::Any>| {
+                            let certs = certs.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+                            certs.first().and_then(NodeCert::extract_public_key)
+                        });
+                let Some(peer_key) = peer_key else {
+                    tracing::warn!(
+                        remote_addr = %remote_addr,
+                        "dropping relay stream: could not extract peer public key",
+                    );
+                    return;
+                };
+                let auth = relay::PeerAuth {
+                    peer: peer_key,
+                    policy: Arc::clone(&self.trust_policy),
+                    rate_limiter: Arc::clone(&self.rate_limiter),
+                };
+                if let Err(e) =
+                    relay::handle_relay_request_data(send, data, &self.backend, Some(&auth)).await
+                {
+                    tracing::error!(error = %e, "error handling relay request");
+                }
+            }
+            StreamKind::Capability => {
+                // Callers handle capability streams; never reached.
+                drop(send);
+            }
+        }
+    }
+
+    /// Run `accept_bi` on a connection we opened outbound, dispatching pushed
+    /// streams (relay / directory / punch hint) exactly like the inbound path
+    /// via [`dispatch_control_or_relay`]. This is what lets a node serve relay
+    /// requests to a peer that dialed *it*, not only to peers it dialed.
     fn spawn_outbound_stream_acceptor(self: Arc<Self>, connection: Connection) {
         let mesh = Arc::clone(&self);
         tokio::spawn(async move {
@@ -730,7 +829,7 @@ impl Mesh {
                 match connection.accept_bi().await {
                     Ok((send, mut recv)) => {
                         let mesh_clone = Arc::clone(&mesh);
-                        let conn_for_hint = connection.clone();
+                        let conn_clone = connection.clone();
                         tokio::spawn(async move {
                             let (kind, data) = match read_classified_stream(&mut recv).await {
                                 Ok(kd) => kd,
@@ -742,31 +841,19 @@ impl Mesh {
                                     return;
                                 }
                             };
-                            if matches!(kind, StreamKind::PunchHint) {
-                                let Some(pusher_key) = connection_peer_key(&conn_for_hint) else {
-                                    tracing::warn!(
-                                        "dropping pushed punch hint: could not extract pusher identity",
-                                    );
-                                    return;
-                                };
-                                let pusher_addr = conn_for_hint.remote_address();
-                                if let Err(e) =
-                                    handle_punch_hint(mesh_clone, &data, pusher_key, pusher_addr)
-                                        .await
-                                {
-                                    tracing::warn!(error = %e, "error handling pushed punch hint");
-                                }
+                            // A capability push on a connection we dialed is
+                            // redundant (the peer was registered when we
+                            // connected), so ignore it. Relay / directory /
+                            // punch-hint streams are served exactly as on the
+                            // inbound path so relay works in both directions.
+                            if matches!(kind, StreamKind::Capability) {
+                                drop(send);
+                                tracing::debug!("ignoring capability push on outbound connection",);
                                 return;
                             }
-                            // Other pushed kinds are unexpected on
-                            // outbound connections today. Closing the
-                            // SendStream tells the remote we are
-                            // ignoring whatever they asked for.
-                            drop(send);
-                            tracing::debug!(
-                                pushed_kind = ?kind,
-                                "ignoring pushed stream on outbound connection",
-                            );
+                            mesh_clone
+                                .dispatch_control_or_relay(&conn_clone, send, kind, &data)
+                                .await;
                         });
                     }
                     Err(quinn::ConnectionError::ApplicationClosed(_))
@@ -909,9 +996,6 @@ impl Mesh {
                     Ok((send, mut recv)) => {
                         let mesh_clone = Arc::clone(&mesh);
                         let conn_clone = conn.clone();
-                        let backend = Arc::clone(&mesh.backend);
-                        let trust_policy = Arc::clone(&mesh.trust_policy);
-                        let rate_limiter = Arc::clone(&mesh.rate_limiter);
 
                         tokio::spawn(async move {
                             // Read only enough to classify the stream, then read
@@ -934,104 +1018,19 @@ impl Mesh {
                                 }
                             };
 
-                            if matches!(kind, StreamKind::PunchHint) {
-                                let Some(pusher_key) = connection_peer_key(&conn_clone) else {
-                                    tracing::warn!(
-                                        remote_addr = %remote_addr,
-                                        "dropping punch hint: could not extract pusher identity",
-                                    );
-                                    return;
-                                };
-                                let target_mesh = Arc::clone(&mesh_clone);
-                                if let Err(e) =
-                                    handle_punch_hint(target_mesh, &data, pusher_key, remote_addr)
-                                        .await
-                                {
-                                    tracing::warn!(
-                                        error = %e,
-                                        "error handling punch hint",
-                                    );
-                                }
+                            // Relay / directory / punch-hint requests are served
+                            // identically whether we dialed the peer or it
+                            // dialed us. Capability is the one kind handled
+                            // here, because the inbound path also registers the
+                            // peer from its first capability exchange.
+                            if !matches!(kind, StreamKind::Capability) {
+                                mesh_clone
+                                    .dispatch_control_or_relay(&conn_clone, send, kind, &data)
+                                    .await;
                                 return;
                             }
 
-                            if matches!(kind, StreamKind::Directory) {
-                                if let Some(registry) = mesh_clone.directory_registry.as_ref() {
-                                    let pusher = mesh_clone.directory_punch_pusher();
-                                    // Extract the requester's pubkey from the
-                                    // client cert so handle_request_connect
-                                    // can authenticate the introduction.
-                                    let requester_key = conn_clone.peer_identity().and_then(
-                                        |certs: Box<dyn std::any::Any>| {
-                                            let certs = certs
-                                                .downcast::<Vec<CertificateDer<'static>>>()
-                                                .ok()?;
-                                            certs.first().and_then(NodeCert::extract_public_key)
-                                        },
-                                    );
-                                    if let Err(e) = crate::directory::handle_directory_stream(
-                                        send,
-                                        &data,
-                                        remote_addr,
-                                        requester_key,
-                                        registry,
-                                        Some(&pusher),
-                                        &mesh_clone.directory_rate_limiter,
-                                    )
-                                    .await
-                                    {
-                                        tracing::error!(
-                                            error = %e,
-                                            "error handling directory request",
-                                        );
-                                    }
-                                } else {
-                                    tracing::warn!(
-                                        remote_addr = %remote_addr,
-                                        "received directory request but directory mode is disabled; \
-                                         start the daemon with --enable-directory to accept these",
-                                    );
-                                }
-                                return;
-                            }
-
-                            let is_relay = matches!(kind, StreamKind::Relay);
-                            if is_relay {
-                                // Build the per-stream auth context from the
-                                // peer's mTLS-verified pubkey. Drop the stream
-                                // if we cannot extract it (would otherwise
-                                // bypass the trust policy entirely).
-                                let peer_key = conn_clone.peer_identity().and_then(
-                                    |certs: Box<dyn std::any::Any>| {
-                                        let certs = certs
-                                            .downcast::<Vec<CertificateDer<'static>>>()
-                                            .ok()?;
-                                        certs.first().and_then(NodeCert::extract_public_key)
-                                    },
-                                );
-                                let Some(peer_key) = peer_key else {
-                                    tracing::warn!(
-                                        remote_addr = %remote_addr,
-                                        "dropping inbound relay stream: could not extract peer public key",
-                                    );
-                                    return;
-                                };
-                                let auth = relay::PeerAuth {
-                                    peer: peer_key,
-                                    policy: Arc::clone(&trust_policy),
-                                    rate_limiter: Arc::clone(&rate_limiter),
-                                };
-                                if let Err(e) = relay::handle_relay_request_data(
-                                    send,
-                                    &data,
-                                    &backend,
-                                    Some(&auth),
-                                )
-                                .await
-                                {
-                                    tracing::error!(error = %e, "error handling relay request");
-                                }
-                            } else {
+                            {
                                 let our_caps = mesh_clone.our_capabilities.read().await.clone();
                                 match peer::handle_capability_exchange_data(send, &data, &our_caps)
                                     .await

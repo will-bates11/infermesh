@@ -1556,3 +1556,78 @@ async fn test_models_catalog_exposes_context_length() {
         "context length surfaced in the meshgpu extension"
     );
 }
+
+/// Regression for #87: a node must be able to relay to a peer that dialed IT,
+/// not only to peers it dialed. Here B connects to A (A is the acceptor), and
+/// a request to A for a model only B has must relay to B. Before the fix the
+/// acceptor's outbound-stream loop dropped Relay streams, so this returned
+/// EOF/502.
+#[tokio::test]
+async fn test_hub_relays_to_spoke_that_dialed_it() {
+    init_crypto();
+
+    let ollama_a = mock_ollama(vec!["only-on-a"], "from-a").await;
+    let ollama_b = mock_ollama(vec!["only-on-b"], "from-b").await;
+
+    let (mesh_a, addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+    let (mesh_b, _addr_b) = make_mesh_node("node-b", format!("http://{ollama_b}")).await;
+
+    mesh_a
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "only-on-a".to_string(),
+            ..Default::default()
+        }])
+        .await;
+    mesh_b
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            ..Default::default()
+        }])
+        .await;
+
+    // B dials A: A is the acceptor of this connection.
+    let invite_a =
+        meshgpu_crypto::invite::InviteData::new(addr_a, mesh_a.identity().public_key_bytes());
+    mesh_b.connect_to_peer(&invite_a).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    // A's HTTP server.
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Ask A for a model only B has. A must relay to B (the peer that dialed A).
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "only-on-b",
+            "messages": [{"role": "user", "content": "ping"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "hub must relay to the spoke that dialed it (regression #87)"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"], "from-b",
+        "response must come from peer B via acceptor->dialer relay"
+    );
+}
