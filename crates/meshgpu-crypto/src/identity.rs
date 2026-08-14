@@ -1,5 +1,4 @@
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use rand::rngs::OsRng;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -19,9 +18,11 @@ pub struct NodeIdentity {
 }
 
 impl NodeIdentity {
-    /// Generate a new random identity.
+    /// Generate a new random identity. `rand::rng()` is a thread-local CSPRNG
+    /// seeded from OS entropy, which is what rand recommends for cryptographic
+    /// key generation.
     pub fn generate() -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut rand::rng());
         Self { signing_key }
     }
 
