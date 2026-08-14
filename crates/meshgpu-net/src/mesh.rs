@@ -1171,7 +1171,7 @@ impl Mesh {
         };
 
         // Shuffle before stable-sort so equal scores are ordered randomly.
-        candidates.shuffle(&mut rand::thread_rng());
+        candidates.shuffle(&mut rand::rng());
         let weights = &self.score_weights;
         candidates.sort_by_key(|p| p.metrics.score_with_weights(weights));
         candidates
