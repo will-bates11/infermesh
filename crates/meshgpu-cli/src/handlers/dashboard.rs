@@ -85,6 +85,10 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     <h2>Models</h2>
     <div id="models"></div>
   </section>
+  <section class="card" id="keys-card" style="display:none">
+    <h2>API keys</h2>
+    <div id="keys"></div>
+  </section>
   <section class="card">
     <h2>Recent routing decisions</h2>
     <div id="routes"></div>
@@ -143,6 +147,21 @@ function render(s) {
     { label: 'Served by', cell: m => '<span class="tags"><span>' + esc(m.where) + '</span></span>' },
   ], models);
 
+  // Per-key usage, only when the proxy has API-key auth configured.
+  const keys = s.auth_keys || [];
+  $('keys-card').style.display = keys.length ? '' : 'none';
+  if (keys.length) {
+    $('keys').innerHTML = table([
+      { label: 'Key', cell: k => esc(k.name) },
+      { label: 'Requests', cell: k => k.requests },
+      { label: 'Prompt tokens', cell: k => k.prompt_tokens },
+      { label: 'Completion tokens', cell: k => k.completion_tokens },
+      { label: 'Rate limit', cell: k => k.rate_per_minute != null
+          ? esc(k.rate_per_minute) + '/min'
+          : '<span class="muted">none</span>' },
+    ], keys);
+  }
+
   $('routes').innerHTML = table([
     { label: 'When', cell: r => '<span class="muted">' + ago(r.unix_secs) + '</span>' },
     { label: 'Model', cell: r => esc(r.model) },
@@ -185,3 +204,25 @@ setInterval(refresh, 3000);
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::DASHBOARD_HTML;
+
+    #[test]
+    fn dashboard_renders_per_key_usage_section() {
+        // The page must carry the API-keys card and read every field the
+        // `/v1/status` `auth_keys` snapshot exposes, so real usage shows up.
+        assert!(DASHBOARD_HTML.contains(r#"id="keys-card""#));
+        assert!(DASHBOARD_HTML.contains("API keys"));
+        assert!(DASHBOARD_HTML.contains("s.auth_keys"));
+        for field in [
+            "k.requests",
+            "k.prompt_tokens",
+            "k.completion_tokens",
+            "k.rate_per_minute",
+        ] {
+            assert!(DASHBOARD_HTML.contains(field), "dashboard missing {field}");
+        }
+    }
+}
