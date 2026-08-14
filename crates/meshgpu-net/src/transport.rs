@@ -13,6 +13,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
+/// How often each side sends a QUIC keep-alive ping. An alive peer therefore
+/// pings well within [`MESH_MAX_IDLE`], so an otherwise-idle mesh connection
+/// stays up indefinitely; only a peer that stops answering is torn down.
+const MESH_KEEPALIVE: Duration = Duration::from_secs(10);
+
+/// How long a connection may go without acknowledged traffic before QUIC
+/// declares it dead. Kept to a few missed keep-alives (not the protocol
+/// maximum) so an abruptly-dead peer -- SIGKILL, crash, network partition --
+/// is detected in ~30s: its connection then errors, in-flight relay reads
+/// fail instead of hanging, the routing loop fails over to a healthy peer, and
+/// the health monitor evicts it. Previously this was 300s, so a dead peer
+/// stayed the preferred route with requests hanging for up to 5 minutes (#88).
+const MESH_MAX_IDLE: Duration = Duration::from_secs(30);
+
 /// Shared trust-set type used by the verifier and the mesh manager.
 /// `parking_lot::RwLock` is used so the verifier (called inside rustls' TLS
 /// handshake) cannot deadlock on poisoning and so reads are cheap.
@@ -74,12 +88,8 @@ pub fn build_server_config(
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_config));
 
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(10)));
-    transport.max_idle_timeout(Some(
-        Duration::from_secs(300)
-            .try_into()
-            .expect("300 s fits in VarInt"),
-    ));
+    transport.keep_alive_interval(Some(MESH_KEEPALIVE));
+    transport.max_idle_timeout(Some(MESH_MAX_IDLE.try_into().expect("30 s fits in VarInt")));
     server_config.transport_config(Arc::new(transport));
 
     Ok(server_config)
@@ -106,12 +116,8 @@ pub fn build_client_config(
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic_config));
 
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(10)));
-    transport.max_idle_timeout(Some(
-        Duration::from_secs(300)
-            .try_into()
-            .expect("300 s fits in VarInt"),
-    ));
+    transport.keep_alive_interval(Some(MESH_KEEPALIVE));
+    transport.max_idle_timeout(Some(MESH_MAX_IDLE.try_into().expect("30 s fits in VarInt")));
     client_config.transport_config(Arc::new(transport));
 
     Ok(client_config)
