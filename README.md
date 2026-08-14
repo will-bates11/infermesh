@@ -338,7 +338,8 @@ Each `/v1/models` entry carries a `meshgpu` extension (ignored by plain OpenAI c
 ```json
 { "id": "llava:7b", "object": "model", "owned_by": "ollama",
   "meshgpu": { "providers": ["local", "mesh:studio-box"],
-               "parameter_size": "7B", "family": "llava", "capabilities": ["vision"] } }
+               "parameter_size": "7B", "family": "llava", "capabilities": ["vision"],
+               "context_length": 4096 } }
 ```
 
 Routing is capability-aware: a chat request carrying an image is preferentially routed to a peer whose model advertises `vision`, falling back to name matching when no peer advertises the capability.

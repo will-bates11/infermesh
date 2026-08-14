@@ -9,10 +9,12 @@
 use crate::backend::{Backend, BackendError, BackendStream};
 use crate::ollama_types::{
     OllamaChatRequest, OllamaEmbedRequest, OllamaEmbedResponse, OllamaGenerateRequest,
-    OllamaTagsResponse,
+    OllamaShowResponse, OllamaTagsResponse,
 };
 use async_trait::async_trait;
 use reqwest::Client;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_stream::StreamExt;
 
@@ -28,6 +30,11 @@ pub struct OllamaBackend {
     /// Total-deadline applied (per request) to the quick metadata calls
     /// (`list_models`, `embed`). Inference calls deliberately omit it.
     timeout_secs: u64,
+    /// Cache of per-model context length, keyed by model name. Populated on
+    /// first lookup (via `/api/show`) so the extra round-trip is paid once,
+    /// not on every `/v1/models` request. Shared across clones via `Arc`.
+    /// A present entry may hold `None` (fetched, but the model reports none).
+    context_cache: Arc<Mutex<HashMap<String, Option<u32>>>>,
 }
 
 impl OllamaBackend {
@@ -52,7 +59,28 @@ impl OllamaBackend {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
             timeout_secs,
+            context_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Fetch a model's context length from `/api/show`. Returns `None` on any
+    /// error or when the backend does not report it.
+    async fn fetch_context_length(&self, model: &str) -> Option<u32> {
+        let resp = self
+            .client
+            .post(format!("{}/api/show", self.base_url))
+            .timeout(Duration::from_secs(self.timeout_secs))
+            .json(&serde_json::json!({ "model": model }))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<OllamaShowResponse>()
+            .await
+            .ok()?
+            .context_length()
     }
 
     async fn post_stream(
@@ -123,5 +151,17 @@ impl Backend for OllamaBackend {
             return Err(BackendError::Api { status, body });
         }
         Ok(resp.json().await?)
+    }
+
+    async fn context_length(&self, model: &str) -> Option<u32> {
+        if let Some(cached) = self.context_cache.lock().unwrap().get(model).copied() {
+            return cached;
+        }
+        let result = self.fetch_context_length(model).await;
+        self.context_cache
+            .lock()
+            .unwrap()
+            .insert(model.to_string(), result);
+        result
     }
 }

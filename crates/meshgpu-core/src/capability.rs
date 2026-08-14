@@ -21,6 +21,12 @@ pub struct ModelCapability {
     /// with no recognized special capabilities, or a peer on an older protocol.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Maximum context window (tokens) the model supports, when the backend
+    /// reports it (Ollama via `/api/show`). `None` when unknown or the backend
+    /// does not expose it. `#[serde(default)]` so an older peer that omits it
+    /// still deserializes.
+    #[serde(default)]
+    pub context_length: Option<u32>,
 }
 
 impl ModelCapability {
@@ -38,6 +44,9 @@ impl ModelCapability {
                 .and_then(|d| d.quantization_level.clone()),
             family,
             capabilities,
+            // /api/tags does not report context length; it is filled in
+            // separately via /api/show (see Backend::context_length).
+            context_length: None,
         }
     }
 
@@ -267,5 +276,24 @@ mod tests {
         assert_eq!(cap.quantization.as_deref(), Some("Q4_0"));
         assert_eq!(cap.family.as_deref(), Some("llava"));
         assert_eq!(cap.capabilities, vec![CAP_VISION.to_string()]);
+        // /api/tags carries no context length; it is filled in later.
+        assert_eq!(cap.context_length, None);
+    }
+
+    #[test]
+    fn context_length_survives_capability_serde() {
+        let model = ModelCapability {
+            name: "llama3:8b".to_string(),
+            context_length: Some(8192),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&model).unwrap();
+        let decoded: ModelCapability = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.context_length, Some(8192));
+
+        // A peer on an older protocol omits the field: defaults to None.
+        let legacy = r#"{"name":"llama3:8b","parameter_size":null,"quantization":null}"#;
+        let decoded: ModelCapability = serde_json::from_str(legacy).unwrap();
+        assert_eq!(decoded.context_length, None);
     }
 }

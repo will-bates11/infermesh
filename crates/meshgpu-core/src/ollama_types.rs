@@ -113,6 +113,31 @@ pub struct OllamaEmbedResponse {
     pub prompt_eval_count: Option<u32>,
 }
 
+// ── Show (model metadata) ──
+
+/// Subset of Ollama's `/api/show` response. `model_info` is a free-form map
+/// whose keys are architecture-prefixed (e.g. `"llama.context_length"`,
+/// `"qwen2.context_length"`), so context length is found by key suffix rather
+/// than a fixed field name.
+#[derive(Debug, Deserialize)]
+pub struct OllamaShowResponse {
+    #[serde(default)]
+    pub model_info: std::collections::HashMap<String, serde_json::Value>,
+}
+
+impl OllamaShowResponse {
+    /// Extract the model's context length from `model_info`, matching the
+    /// `<arch>.context_length` key. Returns `None` when absent or not a
+    /// u32-representable integer.
+    pub fn context_length(&self) -> Option<u32> {
+        self.model_info
+            .iter()
+            .find(|(k, _)| k.ends_with(".context_length"))
+            .and_then(|(_, v)| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+    }
+}
+
 // ── Options ──
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -155,4 +180,33 @@ pub struct OllamaModelDetails {
     pub family: Option<String>,
     pub parameter_size: Option<String>,
     pub quantization_level: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_response_extracts_arch_prefixed_context_length() {
+        let json = r#"{
+            "model_info": {
+                "general.architecture": "llama",
+                "llama.context_length": 8192,
+                "llama.embedding_length": 4096
+            }
+        }"#;
+        let show: OllamaShowResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(show.context_length(), Some(8192));
+    }
+
+    #[test]
+    fn show_response_context_length_none_when_absent() {
+        let json = r#"{"model_info": {"general.architecture": "bert"}}"#;
+        let show: OllamaShowResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(show.context_length(), None);
+
+        // Empty / missing model_info also yields None.
+        let empty: OllamaShowResponse = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.context_length(), None);
+    }
 }
