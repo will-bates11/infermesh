@@ -38,7 +38,7 @@ If your goal is "share the models my machines can each already run, across all o
 - **Persistent mesh** - Peers are saved to disk and automatically reconnected on restart.
 - **Local-first** - Always tries local Ollama first. Routes to the mesh only when local can't serve the request: the model is not pulled locally, or the local backend is unreachable.
 - **Prometheus metrics** - Request counters, latency histograms, and peer count at `/metrics`.
-- **Web dashboard** - A self-contained page at `/dashboard` shows connected peers, their models and routing scores, and a live log of recent routing decisions. Read-only; open `http://localhost:8080/dashboard`.
+- **Web dashboard / operator console** - A self-contained page at `/dashboard` shows connected peers, their models and routing scores, and a live log of recent routing decisions. It is also a control surface: a chat playground to smoke-test the mesh, add/remove peers at runtime, show this node's invite, and view/edit the trust policy. Open `http://localhost:8080/dashboard`.
 
 ## Quick Start
 
@@ -362,6 +362,11 @@ MeshGPU exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for the
 | `POST` | `/v1/chat/completions` | Chat completion (streaming and non-streaming) |
 | `POST` | `/v1/completions` | Text completion (streaming and non-streaming) |
 | `POST` | `/v1/embeddings` | Generate embeddings (served locally; falls back to mesh peers when the model is not available locally or the local backend is unreachable) |
+| `POST` | `/v1/models/pull` | Ask a mesh peer to download/warm a model, streaming its progress |
+| `POST` | `/v1/peers` | Connect to a new peer by invite at runtime |
+| `DELETE` | `/v1/peers/{fingerprint}` | Disconnect and forget a peer at runtime |
+| `POST` | `/v1/invite` | Mint an invite code for this node |
+| `GET` / `POST` | `/v1/trust` | View or edit the per-peer trust policy (hot-reloaded) |
 | `GET` | `/v1/status` | Mesh status, peer list, routing metrics |
 
 Each `/v1/models` entry carries a `meshgpu` extension (ignored by plain OpenAI clients) describing which nodes can serve the model and its aggregated metadata, so a client can see the whole fleet's coverage and pick by capability:

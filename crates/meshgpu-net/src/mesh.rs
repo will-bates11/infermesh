@@ -70,9 +70,12 @@ pub struct Mesh {
     directory_registry: Option<Arc<crate::directory::DirectoryRegistry>>,
     /// Authorization policy applied to incoming relay requests. Defaults
     /// to allow-all so upgrading nodes do not silently lock out their
-    /// existing LAN peers; operators harden by editing `trust.toml` or
-    /// running `meshgpu trust add ... --default-deny`.
-    trust_policy: Arc<meshgpu_core::trust::TrustPolicy>,
+    /// existing LAN peers; operators harden by editing `trust.toml`,
+    /// running `meshgpu trust add ... --default-deny`, or editing it live
+    /// through the admin API. Wrapped in a lock so a runtime edit takes
+    /// effect on the next relay without a restart; each inbound stream
+    /// snapshots the current `Arc` under the lock.
+    trust_policy: PlRwLock<Arc<meshgpu_core::trust::TrustPolicy>>,
     /// Per-peer rate-limiter shared across all inbound relay streams.
     /// Lives on the Mesh so concurrent requests from one peer compete
     /// for the same token bucket.
@@ -549,8 +552,10 @@ impl Mesh {
             score_weights,
             saver,
             directory_registry: None,
-            trust_policy: trust_policy
-                .unwrap_or_else(|| Arc::new(meshgpu_core::trust::TrustPolicy::allow_all())),
+            trust_policy: PlRwLock::new(
+                trust_policy
+                    .unwrap_or_else(|| Arc::new(meshgpu_core::trust::TrustPolicy::allow_all())),
+            ),
             rate_limiter,
             directory_rate_limiter: Arc::new(meshgpu_core::trust::RateLimiter::new()),
             rendezvous_keys: Arc::new(PlRwLock::new(HashSet::new())),
@@ -802,7 +807,7 @@ impl Mesh {
                 };
                 let auth = relay::PeerAuth {
                     peer: peer_key,
-                    policy: Arc::clone(&self.trust_policy),
+                    policy: Arc::clone(&self.trust_policy.read()),
                     rate_limiter: Arc::clone(&self.rate_limiter),
                 };
                 if let Err(e) =
@@ -1220,14 +1225,23 @@ impl Mesh {
         self.peers_snapshot().await.values().cloned().collect()
     }
 
-    /// Get a snapshot of connected peers for status display.
+    /// Get a snapshot of connected peers for status display. The trailing
+    /// `String` is the peer's fingerprint (first 8 bytes of the public key,
+    /// base58) so callers can address it for `remove_peer_by_fingerprint`.
     pub async fn connected_peers(
         &self,
-    ) -> Vec<(String, SocketAddr, Vec<String>, MetricsSnapshot, u64)> {
+    ) -> Vec<(
+        String,
+        SocketAddr,
+        Vec<String>,
+        MetricsSnapshot,
+        u64,
+        String,
+    )> {
         let peers = self.peers.read().await;
         peers
-            .values()
-            .map(|p| {
+            .iter()
+            .map(|(key, p)| {
                 let models: Vec<String> = p
                     .capabilities
                     .models
@@ -1240,6 +1254,7 @@ impl Mesh {
                     models,
                     p.metrics.snapshot(),
                     p.metrics.score_with_weights(&self.score_weights),
+                    bs58::encode(&key[..8]).into_string(),
                 )
             })
             .collect()
@@ -1248,6 +1263,27 @@ impl Mesh {
     /// Get the identity for invite code generation.
     pub fn identity(&self) -> &NodeIdentity {
         &self.identity
+    }
+
+    /// Snapshot the live trust policy for display or editing.
+    pub fn trust_policy(&self) -> Arc<meshgpu_core::trust::TrustPolicy> {
+        Arc::clone(&self.trust_policy.read())
+    }
+
+    /// Replace the live trust policy and persist it to `trust.toml` (when this
+    /// node has a data directory). The in-memory swap happens only after a
+    /// successful write, so a failed persist does not leave memory and disk
+    /// diverged. Takes effect on the next inbound relay stream, no restart.
+    pub fn set_and_save_trust_policy(
+        &self,
+        policy: meshgpu_core::trust::TrustPolicy,
+    ) -> std::io::Result<()> {
+        if let Some(ref data_dir) = self.data_dir {
+            let path = meshgpu_core::trust::TrustPolicy::default_path(data_dir);
+            policy.save(&path)?;
+        }
+        *self.trust_policy.write() = Arc::new(policy);
+        Ok(())
     }
 
     /// True when a peer with this public key currently has an active
@@ -1480,6 +1516,69 @@ impl Mesh {
         let mut map = (**guard).clone();
         map.remove(key);
         *guard = Arc::new(map);
+    }
+
+    /// Remove a peer identified by its fingerprint (first 8 bytes of the
+    /// public key, base58, as shown by `peers list` and the dashboard) from
+    /// both the live connection table and the saved peers file, closing its
+    /// connection. Returns the removed peer's full public key, or `None` if no
+    /// active or saved peer matched.
+    ///
+    /// Operator-initiated, so it evicts regardless of connection stable id
+    /// (unlike `remove_peer_active_only`, which only drops a specifically
+    /// observed-dead connection). Reconciles the trusted-key set afterward so
+    /// a removed peer cannot immediately re-admit itself.
+    pub async fn remove_peer_by_fingerprint(&self, fingerprint: &str) -> Option<[u8; 32]> {
+        // Match against active connections first, then the saved file so a
+        // known-but-disconnected peer can still be forgotten.
+        let mut found = {
+            let guard = self.peers.read().await;
+            guard
+                .keys()
+                .find(|k| bs58::encode(&k[..8]).into_string() == fingerprint)
+                .copied()
+        };
+        if found.is_none()
+            && let Some(ref data_dir) = self.data_dir
+        {
+            let path = PeersFile::default_path(data_dir);
+            let _guard = self.peers_file_lock.lock().await;
+            let file = PeersFile::load(&path).await.unwrap_or_default();
+            found = file
+                .peers
+                .iter()
+                .find(|p| bs58::encode(&p.public_key[..8]).into_string() == fingerprint)
+                .map(|p| p.public_key);
+        }
+        let key = found?;
+
+        // Evict the active connection if present, closing it so the peer sees
+        // a clean shutdown rather than a silent stall.
+        {
+            let mut guard = self.peers.write().await;
+            let mut map = (**guard).clone();
+            if let Some(peer) = map.remove(&key) {
+                peer.connection.close(0u32.into(), b"removed by operator");
+            }
+            *guard = Arc::new(map);
+        }
+
+        // Drop it from the saved file so it is not reconnected on restart.
+        if let Some(ref data_dir) = self.data_dir {
+            let path = PeersFile::default_path(data_dir);
+            let _guard = self.peers_file_lock.lock().await;
+            let mut file = PeersFile::load(&path).await.unwrap_or_default();
+            file.peers.retain(|p| p.public_key != key);
+            if let Err(e) = file.save(&path).await {
+                tracing::error!(error = %e, "failed to persist peer removal");
+            }
+        }
+
+        // Prune trusted keys so a --no-tofu node won't re-admit the removed
+        // peer and a TOFU node requires a fresh invite to re-add it.
+        self.reconcile_trusted_keys().await;
+
+        Some(key)
     }
 
     /// Attempt to reconnect a single previously-connected peer.

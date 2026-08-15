@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use meshgpu_crypto::invite::InviteData;
 use serde::{Deserialize, Serialize};
@@ -72,4 +72,41 @@ pub async fn add_peer(
         fingerprint,
         addr,
     }))
+}
+
+/// Result of a runtime peer removal.
+#[derive(Serialize)]
+pub struct RemovePeerResponse {
+    pub removed: bool,
+    pub fingerprint: String,
+}
+
+/// Forget a peer at runtime: close its connection and drop it from
+/// `peers.json` so it is not reconnected on restart. The counterpart to
+/// `add_peer`, addressed by the fingerprint shown in `/v1/status`.
+pub async fn remove_peer(
+    State(state): State<AppState>,
+    Path(fingerprint): Path<String>,
+) -> Result<Json<RemovePeerResponse>, OaiErrorResponse> {
+    let Some(mesh) = state.mesh.as_ref() else {
+        return Err(oai_error(
+            StatusCode::BAD_REQUEST,
+            "mesh is not enabled on this node; no peers to remove",
+            "invalid_request_error",
+            None,
+        ));
+    };
+
+    match mesh.remove_peer_by_fingerprint(&fingerprint).await {
+        Some(_) => Ok(Json(RemovePeerResponse {
+            removed: true,
+            fingerprint,
+        })),
+        None => Err(oai_error(
+            StatusCode::NOT_FOUND,
+            format!("no active or saved peer with fingerprint '{fingerprint}'"),
+            "not_found",
+            None,
+        )),
+    }
 }

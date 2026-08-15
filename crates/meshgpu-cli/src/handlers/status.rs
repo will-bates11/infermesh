@@ -29,6 +29,9 @@ pub struct StatusResponse {
 pub struct PeerStatusEntry {
     pub node_name: String,
     pub addr: String,
+    /// First 8 bytes of the peer's public key, base58. The handle used to
+    /// address the peer for removal (`DELETE /v1/peers/{fingerprint}`).
+    pub fingerprint: String,
     pub model_count: usize,
     pub routing_score: u64,
     pub metrics: MetricsSnapshot,
@@ -52,17 +55,20 @@ pub async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
             let peer_count = connected.len();
             let total_mesh_requests: u64 = connected
                 .iter()
-                .map(|(_, _, _, m, _)| m.successes + m.failures)
+                .map(|(_, _, _, m, _, _)| m.successes + m.failures)
                 .sum();
             let peers: Vec<PeerStatusEntry> = connected
                 .iter()
-                .map(|(name, addr, models, metrics, score)| PeerStatusEntry {
-                    node_name: name.clone(),
-                    addr: addr.to_string(),
-                    model_count: models.len(),
-                    routing_score: *score,
-                    metrics: metrics.clone(),
-                })
+                .map(
+                    |(name, addr, models, metrics, score, fingerprint)| PeerStatusEntry {
+                        node_name: name.clone(),
+                        addr: addr.to_string(),
+                        fingerprint: fingerprint.clone(),
+                        model_count: models.len(),
+                        routing_score: *score,
+                        metrics: metrics.clone(),
+                    },
+                )
                 .collect();
 
             let mesh_models: Vec<MeshModelEntry> = mesh

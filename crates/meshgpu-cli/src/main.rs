@@ -1506,7 +1506,7 @@ fn print_pull_line(line: &str, in_progress: &mut bool) {
 }
 
 fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
-    use meshgpu_core::trust::{TrustGrant, TrustPolicy, hex_decode_32, hex_encode_32};
+    use meshgpu_core::trust::TrustPolicy;
     let path = TrustPolicy::default_path(data_dir);
     let mut policy = TrustPolicy::load(data_dir).context("failed to load trust.toml")?;
 
@@ -1546,9 +1546,6 @@ fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
             expires_hours,
             note,
         } => {
-            if hex_decode_32(&peer).is_none() {
-                bail!("invalid peer key: expected 64 lowercase hex chars");
-            }
             let expires_at = expires_hours.map(|h| {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1557,35 +1554,13 @@ fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
                 now + h * 3600
             });
             policy
-                .grants
-                .retain(|g| !g.peer.eq_ignore_ascii_case(&peer));
-            policy.grants.push(TrustGrant {
-                peer: peer.to_ascii_lowercase(),
-                models,
-                rate_per_minute: rate,
-                expires_at,
-                note,
-            });
+                .upsert_grant(&peer, models, rate, expires_at, note)
+                .map_err(|e| anyhow!(e))?;
             policy.save(&path).context("failed to write trust.toml")?;
             println!("Wrote grant to {}.", path.display());
         }
         TrustAction::Revoke { peer } => {
-            let key = hex_decode_32(&peer)
-                .ok_or_else(|| anyhow!("invalid peer key: expected 64 lowercase hex chars"))?;
-            let canon = hex_encode_32(&key);
-            policy
-                .grants
-                .retain(|g| !g.peer.eq_ignore_ascii_case(&canon));
-            // Push an explicit empty-models grant so future relay
-            // attempts get "peer explicitly revoked" instead of falling
-            // through to default_allow.
-            policy.grants.push(TrustGrant {
-                peer: canon,
-                models: Vec::new(),
-                rate_per_minute: None,
-                expires_at: None,
-                note: Some("revoked".into()),
-            });
+            policy.revoke_peer(&peer).map_err(|e| anyhow!(e))?;
             policy.save(&path).context("failed to write trust.toml")?;
             println!("Revoked peer in {}.", path.display());
         }
