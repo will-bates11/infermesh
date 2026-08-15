@@ -239,6 +239,7 @@ pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Route
         .route("/v1/completions", post(handlers::completions::completions))
         .route("/v1/embeddings", post(handlers::embeddings::embeddings))
         .route("/v1/models/pull", post(handlers::pull::pull_model))
+        .route("/v1/peers", post(handlers::peers::add_peer))
         .route("/v1/status", get(handlers::status::status))
         .layer(middleware::from_fn_with_state(
             state.clone(),

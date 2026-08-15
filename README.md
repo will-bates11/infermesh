@@ -262,6 +262,20 @@ List saved peers from `peers.json`.
 |------|-------------|
 | `--json` | Emit machine-readable JSON instead of a human-formatted list |
 
+### `meshgpu peers add <INVITE>`
+
+Connect a running daemon to a new peer by invite, without a restart. The daemon dials and persists the peer just like `start --connect`, so there is no need to bounce a live node to grow the mesh.
+
+```bash
+meshgpu peers add mesh3-...
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--host` | `127.0.0.1` | Local daemon host |
+| `--port` | `8080` | Local daemon port |
+| `--api-key` | (none) | API key to present if the daemon has auth configured |
+
 ### `meshgpu peers remove <FINGERPRINT>`
 
 Remove a saved peer by fingerprint.
