@@ -5,5 +5,6 @@ pub mod dashboard;
 pub mod embeddings;
 pub mod metrics;
 pub mod models;
+pub mod peers;
 pub mod pull;
 pub mod status;

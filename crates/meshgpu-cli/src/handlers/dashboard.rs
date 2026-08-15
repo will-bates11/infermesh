@@ -68,8 +68,11 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; }
   textarea { resize: vertical; }
   .pg-row { display: flex; gap: 8px; margin-bottom: 8px; }
-  .pg-row select { flex: 1; }
+  .pg-row select, .pg-row input { flex: 1; }
+  .pg-row input { padding: 6px 8px; border: 1px solid var(--border);
+    border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; }
   .pg-row button { flex: 0 0 auto; }
+  button:disabled { opacity: .6; cursor: default; }
   .pg-out { margin-top: 10px; white-space: pre-wrap; word-break: break-word;
     min-height: 1.4em; }
   .pg-out.err { color: var(--bad); }
@@ -100,6 +103,12 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
   </section>
   <section class="card">
     <h2>Peers</h2>
+    <div class="pg-row">
+      <input id="peer-invite" type="text" autocomplete="off"
+        placeholder="Paste a peer invite (mesh3-...) to connect at runtime">
+      <button id="peer-add">Add peer</button>
+    </div>
+    <div id="peer-add-out" class="pg-out muted" style="display:none;margin-top:0;margin-bottom:10px"></div>
     <div id="peers"></div>
   </section>
   <section class="card">
@@ -309,6 +318,48 @@ $('pg-input').addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); pgSend(); }
 });
 
+// ── Add a peer at runtime (POST /v1/peers) ──
+async function addPeer() {
+  const invite = $('peer-invite').value.trim();
+  const out = $('peer-add-out');
+  if (!invite) { $('peer-invite').focus(); return; }
+  out.style.display = '';
+  out.className = 'pg-out muted';
+  out.textContent = 'Connecting…';
+  $('peer-add').disabled = true;
+  try {
+    const resp = await fetch('/v1/peers', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
+      body: JSON.stringify({ invite }),
+    });
+    if (resp.status === 401) {
+      showAuth(true);
+      out.className = 'pg-out err';
+      out.textContent = 'This proxy requires an API key.';
+      return;
+    }
+    const j = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      out.className = 'pg-out err';
+      out.textContent = (j.error && j.error.message) ? j.error.message : ('Error ' + resp.status);
+      return;
+    }
+    out.className = 'pg-out ok';
+    out.textContent = 'Connected to peer ' + (j.fingerprint || '') + '.';
+    $('peer-invite').value = '';
+    refresh();
+  } catch (e) {
+    out.className = 'pg-out err';
+    out.textContent = 'Request failed: ' + e.message;
+  } finally {
+    $('peer-add').disabled = false;
+  }
+}
+
+$('peer-add').addEventListener('click', addPeer);
+$('peer-invite').addEventListener('keydown', e => { if (e.key === 'Enter') addPeer(); });
+
 refresh();
 setInterval(refresh, 3000);
 </script>
@@ -348,5 +399,14 @@ mod tests {
         assert!(
             DASHBOARD_HTML.contains(r#""stream": true"#) || DASHBOARD_HTML.contains("stream: true")
         );
+    }
+
+    #[test]
+    fn dashboard_has_runtime_add_peer_control() {
+        // The Peers card must offer a runtime add-peer control that posts an
+        // invite to the /v1/peers admin endpoint.
+        assert!(DASHBOARD_HTML.contains(r#"id="peer-invite""#));
+        assert!(DASHBOARD_HTML.contains(r#"id="peer-add""#));
+        assert!(DASHBOARD_HTML.contains("/v1/peers"));
     }
 }

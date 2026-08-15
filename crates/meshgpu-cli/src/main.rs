@@ -280,6 +280,21 @@ enum PeersAction {
         #[arg(long)]
         json: bool,
     },
+    /// Connect a running daemon to a new peer by invite, without a restart.
+    /// The peer is dialed and persisted just like `start --connect`.
+    Add {
+        /// Invite code from the peer (`meshgpu invite create`).
+        invite: String,
+        /// Local daemon host to send the request through.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Local daemon port to send the request through.
+        #[arg(short, long, default_value = "8080")]
+        port: u16,
+        /// API key to present if the daemon has authentication configured.
+        #[arg(long)]
+        api_key: Option<String>,
+    },
     /// Remove a saved peer by fingerprint (first 8 bytes of public key, base58)
     Remove {
         /// Peer fingerprint to remove
@@ -1289,6 +1304,14 @@ async fn run() -> Result<()> {
                         }
                     }
                 }
+                PeersAction::Add {
+                    invite,
+                    host,
+                    port,
+                    api_key,
+                } => {
+                    add_peer_at_runtime(&invite, &host, port, api_key.as_deref()).await?;
+                }
                 PeersAction::Remove { fingerprint } => {
                     let mut file = PeersFile::load(&peers_path).await.unwrap_or_default();
                     let before = file.peers.len();
@@ -1309,6 +1332,56 @@ async fn run() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Tell a running daemon to connect to a new peer by invite, without a
+/// restart. Sends the invite to the daemon's `POST /v1/peers`, which dials
+/// and persists the peer.
+async fn add_peer_at_runtime(
+    invite: &str,
+    host: &str,
+    port: u16,
+    api_key: Option<&str>,
+) -> Result<()> {
+    let url = format!("http://{host}:{port}/v1/peers");
+    let client = reqwest::Client::builder()
+        .build()
+        .context("failed to build HTTP client")?;
+    let mut request = client
+        .post(&url)
+        .json(&serde_json::json!({ "invite": invite }));
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+
+    let resp = request.send().await.with_context(|| {
+        format!("cannot reach MeshGPU daemon at {url}. Is `meshgpu start` running?")
+    })?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let msg = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or(body);
+        bail!("could not add peer (HTTP {status}): {msg}");
+    }
+
+    let body: serde_json::Value = resp.json().await.context("failed to parse response")?;
+    let fingerprint = body
+        .get("fingerprint")
+        .and_then(|f| f.as_str())
+        .unwrap_or("?");
+    let addr = body.get("addr").and_then(|a| a.as_str()).unwrap_or("?");
+    println!("Connected to peer at {addr} (fingerprint {fingerprint}).");
+    println!("Use `meshgpu peers remove {fingerprint}` to forget it.");
     Ok(())
 }
 

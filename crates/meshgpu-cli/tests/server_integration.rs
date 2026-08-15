@@ -1923,3 +1923,120 @@ async fn test_models_pull_unknown_peer_is_404() {
         .unwrap();
     assert_eq!(resp.status(), 404);
 }
+
+/// #92: `POST /v1/peers` connects a running daemon to a new peer at runtime.
+/// Node A, already up with an empty mesh, is handed B's invite over HTTP and
+/// must dial B without a restart, growing its peer count to 1.
+#[tokio::test]
+async fn test_add_peer_at_runtime_connects_without_restart() {
+    init_crypto();
+
+    let ollama_b = mock_ollama(vec!["only-on-b"], "from-b").await;
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{ollama_b}")).await;
+
+    // A starts with no peers.
+    assert_eq!(mesh_a.peer_count().await, 0);
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Hand A the invite B would print from `meshgpu invite create`.
+    let invite =
+        meshgpu_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    let code = invite.encode().unwrap();
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_addr}/v1/peers"))
+        .json(&serde_json::json!({ "invite": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "runtime peer add should succeed");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["connected"], true);
+
+    // The daemon is now connected to B without ever restarting.
+    assert_eq!(
+        mesh_a.peer_count().await,
+        1,
+        "the running node must have dialed the new peer"
+    );
+}
+
+/// A runtime peer add on a node with no mesh is rejected, not silently
+/// swallowed.
+#[tokio::test]
+async fn test_add_peer_without_mesh_is_rejected() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/peers"))
+        .json(&serde_json::json!({ "invite": "mesh3-whatever" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
+
+/// A malformed invite is a clean 400, not a 500 or a hang.
+#[tokio::test]
+async fn test_add_peer_rejects_garbage_invite() {
+    init_crypto();
+
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/peers"))
+        .json(&serde_json::json!({ "invite": "not-a-real-invite" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+}
