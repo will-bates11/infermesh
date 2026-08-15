@@ -17,6 +17,10 @@ pub enum RelayMethod {
     Chat,
     Generate,
     Embed,
+    /// Ask the peer to provision (download/warm) a model on its backend and
+    /// stream the pull progress back. Gated by the same trust policy as
+    /// inference: a peer must be allowed to use the model to request its pull.
+    Pull,
 }
 
 impl RelayMethod {
@@ -25,8 +29,16 @@ impl RelayMethod {
             RelayMethod::Chat => "chat",
             RelayMethod::Generate => "generate",
             RelayMethod::Embed => "embed",
+            RelayMethod::Pull => "pull",
         }
     }
+}
+
+/// Body of a `pull` relay request: the model to provision on the peer. Sent
+/// as the single JSON payload after the relay header.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PullRequestBody {
+    pub model: String,
 }
 
 #[derive(Error, Debug)]
@@ -278,6 +290,18 @@ async fn relay_through_backend(
             let bytes = serde_json::to_vec(&resp)?;
             send.write_all(&bytes).await?;
         }
+        "pull" => {
+            let req: PullRequestBody = serde_json::from_slice(body)?;
+            // A pull provisions a model on the responder's disk, so it is
+            // gated by the same (peer, model) trust check as invocation: a
+            // peer allowed to use the model may ask us to make it available.
+            authorize(&mut send, auth, &req.model)?;
+            let mut stream = backend.pull(&req.model).await.map_err(map_backend_err)?;
+            while let Some(chunk) = stream.next().await {
+                let bytes = chunk.map_err(RelayError::from)?;
+                send.write_all(&bytes).await?;
+            }
+        }
         other => return Err(RelayError::Upstream(format!("Unknown method: {other}"))),
     }
     send.finish()?;
@@ -384,6 +408,24 @@ mod tests {
         let json = r#"{"method":"chat","stream":false}"#;
         let decoded: RelayHeader = serde_json::from_str(json).unwrap();
         assert_eq!(decoded.kind, KIND_RELAY);
+    }
+
+    #[test]
+    fn relay_method_pull_wire_string() {
+        assert_eq!(RelayMethod::Pull.as_wire_str(), "pull");
+        let header = RelayHeader::new(RelayMethod::Pull, true);
+        assert_eq!(header.method, "pull");
+        assert!(header.stream);
+    }
+
+    #[test]
+    fn pull_request_body_roundtrip() {
+        let body = PullRequestBody {
+            model: "qwen2.5-coder".to_string(),
+        };
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let back: PullRequestBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back.model, "qwen2.5-coder");
     }
 
     #[test]

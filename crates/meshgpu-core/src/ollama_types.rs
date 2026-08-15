@@ -96,6 +96,14 @@ pub struct OllamaGenerateResponse {
     pub eval_count: Option<u32>,
 }
 
+// ── Pull (model download / warm) ──
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OllamaPullRequest {
+    pub model: String,
+    pub stream: bool,
+}
+
 // ── Embeddings ──
 
 #[derive(Debug, Serialize, Deserialize)]

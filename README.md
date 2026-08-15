@@ -228,6 +228,23 @@ List locally available Ollama models.
 | `--json` | off | Emit machine-readable JSON instead of a human-formatted list |
 | `--ollama-url` | `http://localhost:11434` | Ollama server URL to query |
 
+### `meshgpu models pull <MODEL>`
+
+Ask a mesh peer to download/warm a model, streaming its pull progress. Runs through a local daemon (`meshgpu start`), which relays the pull to the peer over the mesh. The peer gates the request through its trust policy.
+
+```bash
+meshgpu models pull qwen2.5-coder --peer workshop-box
+meshgpu models pull llama3.1:8b --anywhere
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--peer` | (none) | Node name of the peer to pull on (exclusive with `--anywhere`) |
+| `--anywhere` | off | Pull on any one connected peer |
+| `--host` | `127.0.0.1` | Local daemon host |
+| `--port` | `8080` | Local daemon port |
+| `--api-key` | (none) | API key to present if the daemon has auth configured |
+
 ### `meshgpu status`
 
 Query a running daemon's mesh state.

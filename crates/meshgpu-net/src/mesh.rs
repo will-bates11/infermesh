@@ -1202,6 +1202,24 @@ impl Mesh {
         models
     }
 
+    /// The connected peer advertising `node_name`, if any. Used to target a
+    /// peer by name for operations that are not model-routed (e.g. asking a
+    /// specific peer to pull a model it does not yet serve). Node names are
+    /// not guaranteed unique; the first match wins.
+    pub async fn connected_peer_by_name(&self, node_name: &str) -> Option<ConnectedPeer> {
+        self.peers_snapshot()
+            .await
+            .values()
+            .find(|p| p.capabilities.node_name == node_name)
+            .cloned()
+    }
+
+    /// All currently-connected peers. Used by operations that pick a target
+    /// independent of which model a peer serves (e.g. a "pull anywhere").
+    pub async fn all_connected_peers(&self) -> Vec<ConnectedPeer> {
+        self.peers_snapshot().await.values().cloned().collect()
+    }
+
     /// Get a snapshot of connected peers for status display.
     pub async fn connected_peers(
         &self,

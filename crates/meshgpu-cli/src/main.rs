@@ -132,13 +132,15 @@ enum Commands {
         #[arg(long)]
         ollama_url: Option<String>,
     },
-    /// Check available models (local + mesh)
+    /// Check available models (local + mesh), or pull one onto a peer
     Models {
         #[arg(long, default_value = "http://localhost:11434")]
         ollama_url: String,
         /// Emit machine-readable JSON instead of a human-formatted listing.
         #[arg(long)]
         json: bool,
+        #[command(subcommand)]
+        action: Option<ModelsAction>,
     },
     /// Show mesh status (requires running daemon)
     Status {
@@ -171,6 +173,31 @@ enum Commands {
     Trust {
         #[command(subcommand)]
         action: TrustAction,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum ModelsAction {
+    /// Ask a mesh peer to download/warm a model, streaming its pull progress.
+    /// Requires a running local daemon (`meshgpu start`) with mesh peers.
+    Pull {
+        /// Model to provision on the peer (e.g. "qwen2.5-coder").
+        model: String,
+        /// Node name of the peer to pull on. Mutually exclusive with --anywhere.
+        #[arg(long, conflicts_with = "anywhere")]
+        peer: Option<String>,
+        /// Pull on any one connected peer instead of a named one.
+        #[arg(long, conflicts_with = "peer")]
+        anywhere: bool,
+        /// Local daemon host to send the request through.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Local daemon port to send the request through.
+        #[arg(short, long, default_value = "8080")]
+        port: u16,
+        /// API key to present if the daemon has authentication configured.
+        #[arg(long)]
+        api_key: Option<String>,
     },
 }
 
@@ -1143,7 +1170,33 @@ async fn run() -> Result<()> {
             };
         }
 
-        Commands::Models { ollama_url, json } => {
+        Commands::Models {
+            action:
+                Some(ModelsAction::Pull {
+                    model,
+                    peer,
+                    anywhere,
+                    host,
+                    port,
+                    api_key,
+                }),
+            ..
+        } => {
+            pull_model_on_peer(
+                &model,
+                peer.as_deref(),
+                anywhere,
+                &host,
+                port,
+                api_key.as_deref(),
+            )
+            .await?;
+        }
+        Commands::Models {
+            ollama_url,
+            json,
+            action: None,
+        } => {
             let client = OllamaClient::new(&ollama_url);
             match client.list_models().await {
                 Ok(tags) => {
@@ -1257,6 +1310,126 @@ async fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Drive a `meshgpu models pull` request through the local daemon and print
+/// the peer's streamed pull progress. The daemon relays the pull to the peer
+/// over the mesh; we just render the NDJSON it streams back.
+async fn pull_model_on_peer(
+    model: &str,
+    peer: Option<&str>,
+    anywhere: bool,
+    host: &str,
+    port: u16,
+    api_key: Option<&str>,
+) -> Result<()> {
+    use tokio_stream::StreamExt;
+
+    if peer.is_none() && !anywhere {
+        bail!("specify --peer <node> or --anywhere");
+    }
+
+    let url = format!("http://{host}:{port}/v1/models/pull");
+    let client = reqwest::Client::builder()
+        .build()
+        .context("failed to build HTTP client")?;
+    let mut request = client.post(&url).json(&serde_json::json!({
+        "model": model,
+        "peer": peer,
+        "anywhere": anywhere,
+    }));
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+
+    let resp = request.send().await.with_context(|| {
+        format!("cannot reach MeshGPU daemon at {url}. Is `meshgpu start` running?")
+    })?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let msg = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or(body);
+        bail!("pull failed (HTTP {status}): {msg}");
+    }
+
+    let target = peer
+        .map(str::to_string)
+        .unwrap_or_else(|| "a peer".to_string());
+    println!("Pulling '{model}' on {target} ...");
+
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut in_progress = false;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("error reading pull progress")?;
+        buf.extend_from_slice(&chunk);
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line[..line.len() - 1]);
+            let line = line.trim();
+            if !line.is_empty() {
+                print_pull_line(line, &mut in_progress);
+            }
+        }
+    }
+    if in_progress {
+        println!();
+    }
+    Ok(())
+}
+
+/// Render one NDJSON pull-progress line from Ollama. Download lines
+/// (`total`/`completed`) update in place; status-only lines print on their
+/// own line.
+fn print_pull_line(line: &str, in_progress: &mut bool) {
+    use std::io::Write;
+    let v: serde_json::Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(_) => {
+            println!("{line}");
+            return;
+        }
+    };
+    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+        if *in_progress {
+            println!();
+            *in_progress = false;
+        }
+        eprintln!("error: {err}");
+        return;
+    }
+    let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+    match (
+        v.get("total").and_then(|t| t.as_u64()),
+        v.get("completed").and_then(|c| c.as_u64()),
+    ) {
+        (Some(total), Some(completed)) if total > 0 => {
+            let pct = completed as f64 / total as f64 * 100.0;
+            print!(
+                "\r{status}: {pct:5.1}% ({:.0}/{:.0} MB)   ",
+                completed as f64 / 1e6,
+                total as f64 / 1e6
+            );
+            let _ = std::io::stdout().flush();
+            *in_progress = true;
+        }
+        _ => {
+            if *in_progress {
+                println!();
+                *in_progress = false;
+            }
+            println!("{status}");
+        }
+    }
 }
 
 fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
