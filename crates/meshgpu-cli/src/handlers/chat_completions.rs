@@ -413,28 +413,47 @@ async fn handle_mesh_chat(
 
     let mut last_error = None;
 
-    for peer in &peers {
+    for (attempt, peer) in peers.iter().enumerate() {
+        // Every peer past the first is a fallback we only reached because an
+        // earlier candidate failed.
+        if attempt > 0 {
+            meshgpu_net::prom::record_failover();
+        }
+
+        let node = peer.capabilities.node_name.as_str();
+        let score = peer.metrics.score();
+        meshgpu_net::prom::set_peer_routing_score(node, score as i64);
         tracing::info!(
             model = %req.model,
-            peer = %peer.capabilities.node_name,
-            score = peer.metrics.score(),
+            peer = %node,
+            score = score,
             "trying model on peer"
         );
 
         let guard = peer.metrics.start_request();
-        let score = peer.metrics.score();
+        let started = std::time::Instant::now();
 
         match try_mesh_chat_peer(peer, req, stream, request_id, caller.clone()).await {
             Ok(response) => {
                 peer.metrics.record_success(guard);
-                mesh.record_route(&req.model, &peer.capabilities.node_name, score, true);
+                mesh.record_route(&req.model, node, score, true);
+                meshgpu_net::prom::record_peer_relay(
+                    node,
+                    "success",
+                    started.elapsed().as_secs_f64(),
+                );
                 return Ok(response);
             }
             Err(e) => {
                 peer.metrics.record_failure(guard);
-                mesh.record_route(&req.model, &peer.capabilities.node_name, score, false);
+                mesh.record_route(&req.model, node, score, false);
+                meshgpu_net::prom::record_peer_relay(
+                    node,
+                    crate::handlers::common::relay_outcome(e.0),
+                    started.elapsed().as_secs_f64(),
+                );
                 tracing::warn!(
-                    peer = %peer.capabilities.node_name,
+                    peer = %node,
                     error = %e.1.error.message,
                     "peer failed"
                 );
