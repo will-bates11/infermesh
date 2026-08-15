@@ -4,7 +4,7 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use meshgpu_core::backend::Backend;
 use meshgpu_core::openai_types::{ErrorBody, ErrorResponse};
 use meshgpu_net::mesh::Mesh;
@@ -240,6 +240,15 @@ pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Route
         .route("/v1/embeddings", post(handlers::embeddings::embeddings))
         .route("/v1/models/pull", post(handlers::pull::pull_model))
         .route("/v1/peers", post(handlers::peers::add_peer))
+        .route(
+            "/v1/peers/{fingerprint}",
+            delete(handlers::peers::remove_peer),
+        )
+        .route("/v1/invite", post(handlers::invite::create_invite))
+        .route(
+            "/v1/trust",
+            get(handlers::trust::get_trust).post(handlers::trust::edit_trust),
+        )
         .route("/v1/status", get(handlers::status::status))
         .layer(middleware::from_fn_with_state(
             state.clone(),

@@ -307,7 +307,7 @@ async fn test_mesh3r_invite_redeems_via_rendezvous() {
         .connected_peers()
         .await
         .into_iter()
-        .map(|(name, _, _, _, _)| name)
+        .map(|(name, _, _, _, _, _)| name)
         .collect();
     assert!(names.iter().any(|n| n == "target"));
 }

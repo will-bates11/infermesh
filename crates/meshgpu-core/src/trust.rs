@@ -194,6 +194,51 @@ impl TrustPolicy {
         }
     }
 
+    /// Upsert a grant for `peer` (64 lowercase hex), replacing any existing
+    /// entry for that peer. Shared by the `meshgpu trust add` CLI and the
+    /// admin API so both apply identical validation and canonicalization.
+    /// Returns an error string if the key is not 64 hex chars.
+    pub fn upsert_grant(
+        &mut self,
+        peer: &str,
+        models: Vec<String>,
+        rate_per_minute: Option<u32>,
+        expires_at: Option<u64>,
+        note: Option<String>,
+    ) -> Result<(), String> {
+        if hex_decode_32(peer).is_none() {
+            return Err("invalid peer key: expected 64 lowercase hex chars".into());
+        }
+        self.grants.retain(|g| !g.peer.eq_ignore_ascii_case(peer));
+        self.grants.push(TrustGrant {
+            peer: peer.to_ascii_lowercase(),
+            models,
+            rate_per_minute,
+            expires_at,
+            note,
+        });
+        Ok(())
+    }
+
+    /// Revoke `peer` by replacing its entry with an explicit deny-all grant,
+    /// so future relay attempts get "peer explicitly revoked" rather than
+    /// falling through to `default_allow`. Returns an error string if the key
+    /// is malformed.
+    pub fn revoke_peer(&mut self, peer: &str) -> Result<(), String> {
+        let key = hex_decode_32(peer)
+            .ok_or_else(|| "invalid peer key: expected 64 lowercase hex chars".to_string())?;
+        let canon = hex_encode_32(&key);
+        self.grants.retain(|g| !g.peer.eq_ignore_ascii_case(&canon));
+        self.grants.push(TrustGrant {
+            peer: canon,
+            models: Vec::new(),
+            rate_per_minute: None,
+            expires_at: None,
+            note: Some("revoked".into()),
+        });
+        Ok(())
+    }
+
     /// Look up the per-peer rate cap; returns None when the peer has
     /// no entry or no per-minute limit set.
     pub fn rate_limit_for(&self, peer: &[u8; 32]) -> Option<u32> {

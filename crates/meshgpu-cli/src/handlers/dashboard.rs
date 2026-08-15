@@ -77,6 +77,11 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     min-height: 1.4em; }
   .pg-out.err { color: var(--bad); }
   .pg-out.muted { color: var(--muted); }
+  .pg-out.ok { color: var(--ok); }
+  button.mini { padding: 2px 9px; font-size: 12px; background: var(--chip);
+    color: var(--fg); }
+  .invite-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    word-break: break-all; user-select: all; color: var(--fg); }
 </style>
 </head>
 <body>
@@ -107,8 +112,10 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       <input id="peer-invite" type="text" autocomplete="off"
         placeholder="Paste a peer invite (mesh3-...) to connect at runtime">
       <button id="peer-add">Add peer</button>
+      <button id="invite-show">Show invite</button>
     </div>
     <div id="peer-add-out" class="pg-out muted" style="display:none;margin-top:0;margin-bottom:10px"></div>
+    <div id="invite-out" class="pg-out muted" style="display:none;margin-top:0;margin-bottom:10px"></div>
     <div id="peers"></div>
   </section>
   <section class="card">
@@ -118,6 +125,15 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
   <section class="card" id="keys-card" style="display:none">
     <h2>API keys</h2>
     <div id="keys"></div>
+  </section>
+  <section class="card" id="trust-card" style="display:none">
+    <h2>Trust policy</h2>
+    <div class="pg-row">
+      <span id="trust-default" class="muted" style="align-self:center"></span>
+      <button id="trust-toggle">Toggle</button>
+    </div>
+    <div id="trust-out" class="pg-out muted" style="display:none;margin-top:0;margin-bottom:10px"></div>
+    <div id="trust-grants"></div>
   </section>
   <section class="card">
     <h2>Recent routing decisions</h2>
@@ -168,6 +184,7 @@ function render(s) {
     { label: 'Fail', cell: p => '<span class="bad">' + p.metrics.failures + '</span>' },
     { label: 'Active', cell: p => p.metrics.active_requests },
     { label: 'Avg ms', cell: p => Math.round(p.metrics.avg_latency_ms) },
+    { label: '', cell: p => '<button class="mini" data-remove-peer="' + esc(p.fingerprint) + '">Remove</button>' },
   ], s.peers || []);
 
   const models = (s.local_models || []).map(m => ({ model: m, where: 'local' }))
@@ -360,8 +377,118 @@ async function addPeer() {
 $('peer-add').addEventListener('click', addPeer);
 $('peer-invite').addEventListener('keydown', e => { if (e.key === 'Enter') addPeer(); });
 
+// ── Show this node's invite (POST /v1/invite) ──
+async function showInvite() {
+  const out = $('invite-out');
+  out.style.display = '';
+  out.className = 'pg-out muted';
+  out.textContent = 'Generating…';
+  try {
+    const resp = await fetch('/v1/invite', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
+      body: '{}',
+    });
+    if (resp.status === 401) { showAuth(true); out.className = 'pg-out err'; out.textContent = 'This proxy requires an API key.'; return; }
+    const j = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      out.className = 'pg-out err';
+      out.textContent = (j.error && j.error.message) ? j.error.message : ('Error ' + resp.status);
+      return;
+    }
+    out.className = 'pg-out';
+    out.innerHTML = 'Invite (advertises ' + esc(j.addr) + '): <span class="invite-code">' + esc(j.invite) + '</span>';
+  } catch (e) {
+    out.className = 'pg-out err';
+    out.textContent = 'Request failed: ' + e.message;
+  }
+}
+$('invite-show').addEventListener('click', showInvite);
+
+// ── Remove a peer (DELETE /v1/peers/{fingerprint}) via table delegation ──
+$('peers').addEventListener('click', async (e) => {
+  const fp = e.target && e.target.getAttribute && e.target.getAttribute('data-remove-peer');
+  if (!fp) return;
+  if (!confirm('Disconnect and forget peer ' + fp + '?')) return;
+  e.target.disabled = true;
+  try {
+    const resp = await fetch('/v1/peers/' + encodeURIComponent(fp), {
+      method: 'DELETE',
+      headers: authHeaders(),
+    });
+    if (resp.status === 401) { showAuth(true); return; }
+    refresh();
+  } catch (err) {
+    $('err').textContent = 'Could not remove peer: ' + err.message;
+  }
+});
+
+// ── Trust policy: view + edit (GET/POST /v1/trust) ──
+let trustDefaultAllow = true;
+
+async function refreshTrust() {
+  try {
+    const resp = await fetch('/v1/trust', { headers: authHeaders() });
+    if (!resp.ok) { $('trust-card').style.display = 'none'; return; }
+    const p = await resp.json();
+    $('trust-card').style.display = '';
+    trustDefaultAllow = !!p.default_allow;
+    $('trust-default').textContent = 'Peers without a grant are '
+      + (trustDefaultAllow ? 'ALLOWED' : 'DENIED') + ' by default.';
+    const grants = p.grants || [];
+    $('trust-grants').innerHTML = table([
+      { label: 'Peer', cell: g => '<span class="muted">' + esc((g.peer || '').slice(0, 16)) + '…</span>' },
+      { label: 'Models', cell: g => (g.models && g.models.length) ? esc(g.models.join(', ')) : '<span class="bad">deny-all</span>' },
+      { label: 'Rate', cell: g => g.rate_per_minute != null ? esc(g.rate_per_minute) + '/min' : '<span class="muted">none</span>' },
+      { label: 'Note', cell: g => g.note ? esc(g.note) : '' },
+      { label: '', cell: g => '<button class="mini" data-revoke-peer="' + esc(g.peer) + '">Revoke</button>' },
+    ], grants);
+  } catch (e) {
+    $('trust-card').style.display = 'none';
+  }
+}
+
+async function trustEdit(payload) {
+  const out = $('trust-out');
+  out.style.display = '';
+  out.className = 'pg-out muted';
+  out.textContent = 'Applying…';
+  try {
+    const resp = await fetch('/v1/trust', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
+      body: JSON.stringify(payload),
+    });
+    if (resp.status === 401) { showAuth(true); out.className = 'pg-out err'; out.textContent = 'This proxy requires an API key.'; return; }
+    const j = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      out.className = 'pg-out err';
+      out.textContent = (j.error && j.error.message) ? j.error.message : ('Error ' + resp.status);
+      return;
+    }
+    out.className = 'pg-out ok';
+    out.textContent = 'Trust policy updated.';
+    refreshTrust();
+  } catch (e) {
+    out.className = 'pg-out err';
+    out.textContent = 'Request failed: ' + e.message;
+  }
+}
+
+$('trust-toggle').addEventListener('click', () => {
+  trustEdit({ action: 'set_default', allow: !trustDefaultAllow });
+});
+$('trust-grants').addEventListener('click', (e) => {
+  const peer = e.target && e.target.getAttribute && e.target.getAttribute('data-revoke-peer');
+  if (!peer) return;
+  if (!confirm('Revoke all access for this peer?')) return;
+  trustEdit({ action: 'revoke', peer });
+});
+
 refresh();
+refreshTrust();
 setInterval(refresh, 3000);
+setInterval(refreshTrust, 5000);
 </script>
 </body>
 </html>
@@ -408,5 +535,19 @@ mod tests {
         assert!(DASHBOARD_HTML.contains(r#"id="peer-invite""#));
         assert!(DASHBOARD_HTML.contains(r#"id="peer-add""#));
         assert!(DASHBOARD_HTML.contains("/v1/peers"));
+    }
+
+    #[test]
+    fn dashboard_has_operator_console_controls() {
+        // Invite generation, per-peer removal, and trust view/edit must all be
+        // wired to their admin endpoints.
+        assert!(DASHBOARD_HTML.contains(r#"id="invite-show""#));
+        assert!(DASHBOARD_HTML.contains("/v1/invite"));
+        assert!(DASHBOARD_HTML.contains("data-remove-peer"));
+        assert!(DASHBOARD_HTML.contains("/v1/peers/"));
+        assert!(DASHBOARD_HTML.contains(r#"id="trust-card""#));
+        assert!(DASHBOARD_HTML.contains("/v1/trust"));
+        assert!(DASHBOARD_HTML.contains("data-revoke-peer"));
+        assert!(DASHBOARD_HTML.contains("set_default"));
     }
 }

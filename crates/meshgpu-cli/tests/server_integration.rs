@@ -2040,3 +2040,170 @@ async fn test_add_peer_rejects_garbage_invite() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["error"]["type"], "invalid_request_error");
 }
+
+/// Spin up node A's HTTP proxy with its mesh attached, returning the proxy
+/// address. Shared by the console-endpoint tests below.
+async fn serve_node_proxy(mesh: Arc<meshgpu_net::mesh::Mesh>, name: &'static str) -> SocketAddr {
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        mesh: Some(mesh),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: name.to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// #93: `POST /v1/invite` mints a code that decodes back to this node's key.
+#[tokio::test]
+async fn test_create_invite_returns_this_nodes_key() {
+    init_crypto();
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let expected = mesh_a.identity().public_key_bytes();
+    let proxy = serve_node_proxy(Arc::clone(&mesh_a), "node-a").await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy}/v1/invite"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let code = body["invite"].as_str().unwrap();
+    let invite = meshgpu_crypto::invite::InviteData::decode(code).unwrap();
+    assert_eq!(
+        invite.public_key, expected,
+        "the invite must carry this node's public key"
+    );
+}
+
+/// #93: `DELETE /v1/peers/{fingerprint}` disconnects a peer at runtime.
+#[tokio::test]
+async fn test_remove_peer_disconnects_at_runtime() {
+    init_crypto();
+    let ollama_b = mock_ollama(vec!["m"], "x").await;
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{ollama_b}")).await;
+
+    let invite =
+        meshgpu_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert_eq!(mesh_a.peer_count().await, 1);
+
+    let proxy = serve_node_proxy(Arc::clone(&mesh_a), "node-a").await;
+    let client = reqwest::Client::new();
+
+    // Read the peer's fingerprint from status, then remove by it.
+    let status: serde_json::Value = client
+        .get(format!("http://{proxy}/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fp = status["peers"][0]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp = client
+        .delete(format!("http://{proxy}/v1/peers/{fp}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        mesh_a.peer_count().await,
+        0,
+        "removed peer must be dropped from the live connection table"
+    );
+
+    // Removing an unknown fingerprint is a 404.
+    let resp = client
+        .delete(format!("http://{proxy}/v1/peers/nonexistent"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+}
+
+/// #93: `GET`/`POST /v1/trust` view and edit the live policy, and the edit
+/// takes effect on the running mesh (hot-reload) without a restart.
+#[tokio::test]
+async fn test_trust_view_and_edit_hot_reloads() {
+    init_crypto();
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let proxy = serve_node_proxy(Arc::clone(&mesh_a), "node-a").await;
+    let client = reqwest::Client::new();
+
+    // Default policy is allow-all.
+    let p: serde_json::Value = client
+        .get(format!("http://{proxy}/v1/trust"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p["default_allow"], true);
+
+    // Flip the default to deny.
+    let p: serde_json::Value = client
+        .post(format!("http://{proxy}/v1/trust"))
+        .json(&serde_json::json!({ "action": "set_default", "allow": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p["default_allow"], false);
+
+    // Add a grant for a peer.
+    let peer_hex = "aa".repeat(32);
+    let p: serde_json::Value = client
+        .post(format!("http://{proxy}/v1/trust"))
+        .json(&serde_json::json!({
+            "action": "add", "peer": peer_hex, "models": ["llama*"], "rate": 60
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let grants = p["grants"].as_array().unwrap();
+    assert!(
+        grants
+            .iter()
+            .any(|g| g["peer"] == peer_hex && g["rate_per_minute"] == 60),
+        "the new grant must appear in the returned policy"
+    );
+
+    // The change hot-reloaded into the mesh's live policy, no restart.
+    assert!(!mesh_a.trust_policy().default_allow);
+
+    // A malformed peer key is a clean 400.
+    let resp = client
+        .post(format!("http://{proxy}/v1/trust"))
+        .json(&serde_json::json!({ "action": "add", "peer": "nothex", "models": ["*"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
