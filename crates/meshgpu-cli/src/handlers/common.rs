@@ -53,6 +53,34 @@ pub fn map_relay_read_to_end_error(e: &meshgpu_net::relay::ReadToEndError) -> Oa
     }
 }
 
+/// Translate a quinn `ReadError` (the variant used when reading a streamed
+/// relay response chunk-by-chunk) into an OpenAI-format error, surfacing the
+/// relay denial reset codes as 403/429 instead of 502. The streaming twin of
+/// [`map_relay_read_to_end_error`].
+pub fn map_relay_read_error(e: &meshgpu_net::relay::ReadError) -> OaiErrorResponse {
+    use meshgpu_net::relay::RelayDenialKind;
+    match meshgpu_net::relay::classify_read_error(e) {
+        Some(RelayDenialKind::Denied) => oai_error(
+            StatusCode::FORBIDDEN,
+            "Peer denied this request (trust policy)",
+            "permission_denied",
+            None,
+        ),
+        Some(RelayDenialKind::RateLimited) => oai_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Peer rate-limited this request",
+            "rate_limit_exceeded",
+            None,
+        ),
+        None => oai_error(
+            StatusCode::BAD_GATEWAY,
+            format!("Error reading peer response: {e}"),
+            "mesh_error",
+            None,
+        ),
+    }
+}
+
 /// Classify a caller-side relay error's HTTP status into a metrics outcome
 /// label for `meshgpu_mesh_peer_relay_total`. Mirrors the status codes
 /// `map_relay_read_to_end_error` produces: 403 -> denied, 429 ->

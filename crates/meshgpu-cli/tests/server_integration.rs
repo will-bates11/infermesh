@@ -1786,3 +1786,140 @@ async fn test_streaming_relay_empty_peer_is_error_not_broken_stream() {
         "a peer that yields nothing must be a failover-able error, not a 200 broken stream (#89)"
     );
 }
+
+/// A mock Ollama exposing /api/pull that streams two NDJSON progress lines,
+/// modeling `ollama pull`'s manifest-then-success sequence.
+async fn mock_ollama_with_pull() -> SocketAddr {
+    let app = Router::new().route(
+        "/api/pull",
+        post(|_body: axum::Json<serde_json::Value>| async {
+            use axum::response::IntoResponse;
+            (
+                [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+                "{\"status\":\"pulling manifest\"}\n{\"status\":\"success\"}\n",
+            )
+                .into_response()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// #95: `POST /v1/models/pull` with a target peer relays the pull to that
+/// peer's backend and streams its progress NDJSON back to the caller.
+#[tokio::test]
+async fn test_models_pull_relays_progress_from_peer() {
+    init_crypto();
+
+    let ollama_b = mock_ollama_with_pull().await;
+    // A's own backend is unreachable; the pull must run on B, not locally.
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{ollama_b}")).await;
+
+    let invite =
+        meshgpu_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_addr}/v1/models/pull"))
+        .json(&serde_json::json!({ "model": "qwen2.5-coder", "peer": "node-b" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "pull request should succeed");
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("pulling manifest"),
+        "progress from peer B must be relayed through: {body}"
+    );
+    assert!(
+        body.contains("success"),
+        "final status from peer B must be relayed through: {body}"
+    );
+}
+
+/// A pull request to a node with no mesh has no peer to pull on and is
+/// rejected up front rather than attempted locally.
+#[tokio::test]
+async fn test_models_pull_without_mesh_is_rejected() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/models/pull"))
+        .json(&serde_json::json!({ "model": "qwen2.5-coder", "anywhere": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+}
+
+/// A pull naming a peer that is not connected is a 404, not a hang or a
+/// generic 502.
+#[tokio::test]
+async fn test_models_pull_unknown_peer_is_404() {
+    init_crypto();
+
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/models/pull"))
+        .json(&serde_json::json!({ "model": "qwen2.5-coder", "peer": "ghost-node" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+}
