@@ -431,6 +431,40 @@ CLI: `meshgpu models pull <model> --peer <node>` or `--anywhere` drives this end
 
 ---
 
+## POST /v1/peers
+
+Connect a running daemon to a new peer at runtime, without a restart. The daemon decodes the invite, dials and mTLS-verifies the peer, and persists it to `peers.json` (so it is reconnected on the next restart), exactly as `meshgpu start --connect <invite>` does at startup. The peer is admitted through the node's existing trust model. Subject to the same optional API-key auth as the rest of `/v1/*`.
+
+### Request
+
+```json
+{
+  "invite": "mesh3-..."
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `invite` | string | Yes | Invite code from the peer (`meshgpu invite create`) |
+
+### Response
+
+`200 OK`:
+
+```json
+{
+  "connected": true,
+  "fingerprint": "3Qk9x2Ab",
+  "addr": "192.168.1.42:9990"
+}
+```
+
+Errors: `400` (mesh disabled or malformed invite), `502` (peer unreachable / dial failed). The `fingerprint` is the handle for `meshgpu peers remove`.
+
+CLI: `meshgpu peers add <invite>` drives this endpoint.
+
+---
+
 ## GET /v1/status
 
 MeshGPU-specific endpoint that returns the current mesh state, peer list, and routing metrics. Requires authentication if an API key is configured.
