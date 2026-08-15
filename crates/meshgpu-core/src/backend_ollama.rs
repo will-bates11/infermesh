@@ -9,7 +9,7 @@
 use crate::backend::{Backend, BackendError, BackendStream};
 use crate::ollama_types::{
     OllamaChatRequest, OllamaEmbedRequest, OllamaEmbedResponse, OllamaGenerateRequest,
-    OllamaShowResponse, OllamaTagsResponse,
+    OllamaPullRequest, OllamaShowResponse, OllamaTagsResponse,
 };
 use async_trait::async_trait;
 use reqwest::Client;
@@ -163,5 +163,13 @@ impl Backend for OllamaBackend {
             .unwrap()
             .insert(model.to_string(), result);
         result
+    }
+
+    async fn pull(&self, model: &str) -> Result<BackendStream, BackendError> {
+        let req = OllamaPullRequest {
+            model: model.to_string(),
+            stream: true,
+        };
+        self.post_stream("/api/pull", &req).await
     }
 }

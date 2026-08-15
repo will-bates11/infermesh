@@ -91,4 +91,16 @@ pub trait Backend: Send + Sync + 'static {
         let _ = model;
         None
     }
+
+    /// Provision a model on this backend, downloading it if necessary. Ollama
+    /// supports this via `POST /api/pull`, which streams NDJSON progress
+    /// lines (`{"status": ...}`, `{"total": ..., "completed": ...}`); the
+    /// returned stream yields that progress verbatim so a caller can display
+    /// it. Backends that cannot provision models (OpenAI-compatible servers
+    /// front a fixed model set) return `Unsupported`. The default returns
+    /// `Unsupported` so backends opt in.
+    async fn pull(&self, model: &str) -> Result<BackendStream, BackendError> {
+        let _ = model;
+        Err(BackendError::Unsupported("model pull"))
+    }
 }

@@ -396,6 +396,41 @@ Generate embeddings for one or more inputs. Requests route to the local Ollama i
 
 ---
 
+## POST /v1/models/pull
+
+Ask a mesh peer to provision (download or warm) a model and stream the peer's pull progress back. The proxy relays the request over the mesh to the target peer, which runs the pull on its own backend (Ollama `POST /api/pull`). Backends that cannot provision models (OpenAI-compatible servers) return an error. The peer gates the request through its trust policy, so a `403`/`429` means the peer refused or rate-limited it. Subject to the same optional API-key auth as the rest of `/v1/*`.
+
+### Request
+
+```json
+{
+  "model": "qwen2.5-coder",
+  "peer": "workshop-box"
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `model` | string | Yes | Model to provision on the peer |
+| `peer` | string | One of `peer`/`anywhere` | Node name of the peer to pull on |
+| `anywhere` | bool | One of `peer`/`anywhere` | Pull on any one connected peer instead of a named one |
+
+### Response
+
+`200 OK` with `Content-Type: application/x-ndjson`, streaming the peer's pull progress verbatim, one JSON object per line:
+
+```
+{"status":"pulling manifest"}
+{"status":"downloading sha256:...","total":4920750592,"completed":1203982336}
+{"status":"success"}
+```
+
+Errors: `400` (empty model, no target, or mesh disabled), `404` (named peer not connected / no peers), `403`/`429` (peer trust policy denied or rate-limited), `502` (peer unreachable or closed the stream).
+
+CLI: `meshgpu models pull <model> --peer <node>` or `--anywhere` drives this endpoint and renders the progress.
+
+---
+
 ## GET /v1/status
 
 MeshGPU-specific endpoint that returns the current mesh state, peer list, and routing metrics. Requires authentication if an API key is configured.
