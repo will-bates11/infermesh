@@ -94,7 +94,33 @@ meshgpu_mesh_capability_exchange_failures_total 0
 # TYPE meshgpu_mesh_reconnect_attempts_total counter
 meshgpu_mesh_reconnect_attempts_total{outcome="success"} 4
 meshgpu_mesh_reconnect_attempts_total{outcome="failure"} 1
+
+# Caller-side view: what happened when this node dialed OUT to a peer to serve
+# a model it lacked (the metrics above are the responder side of a relay).
+
+# HELP meshgpu_mesh_peer_relay_total Relay requests this node sent to a peer, by peer and outcome
+# TYPE meshgpu_mesh_peer_relay_total counter
+meshgpu_mesh_peer_relay_total{peer="node-b",outcome="success"} 15
+meshgpu_mesh_peer_relay_total{peer="node-b",outcome="failure"} 2
+meshgpu_mesh_peer_relay_total{peer="node-c",outcome="rate_limited"} 1
+
+# HELP meshgpu_mesh_peer_relay_duration_seconds Round-trip duration of a relay request sent to a peer
+# TYPE meshgpu_mesh_peer_relay_duration_seconds histogram
+meshgpu_mesh_peer_relay_duration_seconds_bucket{peer="node-b",le="1"} 11
+
+# HELP meshgpu_mesh_relay_failover_total Relay attempts against a fallback peer after an earlier peer failed
+# TYPE meshgpu_mesh_relay_failover_total counter
+meshgpu_mesh_relay_failover_total 3
+
+# HELP meshgpu_mesh_peer_routing_score Most recent routing score for a peer (lower is better)
+# TYPE meshgpu_mesh_peer_routing_score gauge
+meshgpu_mesh_peer_routing_score{peer="node-b"} 120
+meshgpu_mesh_peer_routing_score{peer="node-c"} 640
 ```
+
+Outcome labels on `meshgpu_mesh_peer_relay_total` are `success`, `failure`,
+`timeout`, `denied` (peer trust policy rejected the request), and
+`rate_limited` (peer quota exhausted).
 
 ---
 
