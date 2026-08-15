@@ -465,6 +465,64 @@ CLI: `meshgpu peers add <invite>` drives this endpoint.
 
 ---
 
+## DELETE /v1/peers/{fingerprint}
+
+Forget a peer at runtime: close its connection and drop it from `peers.json` so it is not reconnected on restart. The `fingerprint` is the value shown per peer in `/v1/status` (first 8 bytes of the public key, base58). Behind the same optional API-key auth as the rest of `/v1/*`.
+
+### Response
+
+`200 OK` `{ "removed": true, "fingerprint": "3Qk9x2Ab" }`. Errors: `400` (mesh disabled), `404` (no active or saved peer with that fingerprint).
+
+---
+
+## POST /v1/invite
+
+Mint a fresh invite code for this node so an operator can hand it to a peer (the console equivalent of `meshgpu invite create`). Both fields are optional; `POST` with `{}` for a one-hour invite advertising this node's mesh endpoint.
+
+### Request
+
+```json
+{
+  "addr": "192.168.1.42:9990",
+  "expires_hours": 24
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `addr` | string | No | Advertised address peers should dial. Defaults to this node's mesh endpoint (loopback when bound to a wildcard address) |
+| `expires_hours` | int | No | Hours until the invite expires (default 1) |
+
+### Response
+
+`200 OK` `{ "invite": "mesh3-...", "addr": "192.168.1.42:9990", "expires_at": 1765400000 }`. A peer redeems the code with `meshgpu peers add` (or `POST /v1/peers`).
+
+---
+
+## GET / POST /v1/trust
+
+View and edit the node's per-peer authorization policy, the same policy the relay enforces on inbound relay requests. Edits are persisted to `trust.toml` and take effect on the next relay without a restart. Behind the same optional API-key auth as the rest of `/v1/*`.
+
+**`GET`** returns the current policy: `{ "default_allow": true, "grants": [ ... ] }`.
+
+**`POST`** applies one edit (tagged by `action`) and returns the updated policy:
+
+```json
+{ "action": "set_default", "allow": false }
+{ "action": "revoke", "peer": "<64-hex public key>" }
+{ "action": "add", "peer": "<64-hex>", "models": ["llama*"], "rate": 60, "expires_hours": 24, "note": "Bob's laptop" }
+```
+
+| Action | Fields | Effect |
+|--------|--------|--------|
+| `set_default` | `allow` (bool) | Allow or deny peers with no explicit grant |
+| `revoke` | `peer` | Replace a peer's entry with deny-all |
+| `add` | `peer`, `models`, optional `rate`/`expires_hours`/`note` | Grant a peer access to model globs |
+
+Errors: `400` (mesh disabled, malformed peer key, or empty `models` on `add`). These mirror the `meshgpu trust` subcommands.
+
+---
+
 ## GET /v1/status
 
 MeshGPU-specific endpoint that returns the current mesh state, peer list, and routing metrics. Requires authentication if an API key is configured.
