@@ -53,6 +53,19 @@ pub fn map_relay_read_to_end_error(e: &meshgpu_net::relay::ReadToEndError) -> Oa
     }
 }
 
+/// Classify a caller-side relay error's HTTP status into a metrics outcome
+/// label for `meshgpu_mesh_peer_relay_total`. Mirrors the status codes
+/// `map_relay_read_to_end_error` produces: 403 -> denied, 429 ->
+/// rate_limited, 504 -> timeout, everything else -> failure.
+pub fn relay_outcome(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::FORBIDDEN => "denied",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
+        StatusCode::GATEWAY_TIMEOUT => "timeout",
+        _ => "failure",
+    }
+}
+
 /// Generate a unique chat completion id matching OpenAI's `chatcmpl-...`
 /// shape.
 pub fn chat_completion_id() -> String {
@@ -138,5 +151,14 @@ mod tests {
         // \xFF is not valid UTF-8 anywhere.
         let mut buf = BytesMut::from(&b"\xFFbad\nok\n"[..]);
         assert_eq!(pop_ndjson_line(&mut buf).as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn relay_outcome_maps_denial_statuses() {
+        assert_eq!(relay_outcome(StatusCode::FORBIDDEN), "denied");
+        assert_eq!(relay_outcome(StatusCode::TOO_MANY_REQUESTS), "rate_limited");
+        assert_eq!(relay_outcome(StatusCode::GATEWAY_TIMEOUT), "timeout");
+        assert_eq!(relay_outcome(StatusCode::BAD_GATEWAY), "failure");
+        assert_eq!(relay_outcome(StatusCode::INTERNAL_SERVER_ERROR), "failure");
     }
 }

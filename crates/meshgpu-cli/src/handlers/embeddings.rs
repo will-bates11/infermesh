@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::auth::{Caller, CallerId};
 use crate::handlers::common::{
-    OaiErrorResponse, extract_request_id, map_relay_read_to_end_error, oai_error,
+    OaiErrorResponse, extract_request_id, map_relay_read_to_end_error, oai_error, relay_outcome,
 };
 use crate::proxy::{AppState, OaiJson};
 
@@ -126,14 +126,29 @@ async fn mesh_embeddings(
     }
 
     let mut last_error: Option<OaiErrorResponse> = None;
-    for peer in &peers {
+    for (attempt, peer) in peers.iter().enumerate() {
+        // Every peer past the first is a fallback reached only because an
+        // earlier candidate failed.
+        if attempt > 0 {
+            meshgpu_net::prom::record_failover();
+        }
+
+        let node = peer.capabilities.node_name.as_str();
+        meshgpu_net::prom::set_peer_routing_score(node, peer.metrics.score() as i64);
+
         let guard = peer.metrics.start_request();
+        let started = std::time::Instant::now();
         let send_result =
             meshgpu_net::relay::send_relay_request(&peer.connection, &header, &body).await;
         let mut recv = match send_result {
             Ok(r) => r,
             Err(e) => {
                 peer.metrics.record_failure(guard);
+                meshgpu_net::prom::record_peer_relay(
+                    node,
+                    "failure",
+                    started.elapsed().as_secs_f64(),
+                );
                 last_error = Some(oai_error(
                     StatusCode::BAD_GATEWAY,
                     format!("Mesh relay error: {e}"),
@@ -148,7 +163,13 @@ async fn mesh_embeddings(
             Ok(d) => d,
             Err(e) => {
                 peer.metrics.record_failure(guard);
-                last_error = Some(map_relay_read_to_end_error(&e));
+                let err = map_relay_read_to_end_error(&e);
+                meshgpu_net::prom::record_peer_relay(
+                    node,
+                    relay_outcome(err.0),
+                    started.elapsed().as_secs_f64(),
+                );
+                last_error = Some(err);
                 continue;
             }
         };
@@ -156,10 +177,20 @@ async fn mesh_embeddings(
         match serde_json::from_slice::<OllamaEmbedResponse>(&data) {
             Ok(result) => {
                 peer.metrics.record_success(guard);
+                meshgpu_net::prom::record_peer_relay(
+                    node,
+                    "success",
+                    started.elapsed().as_secs_f64(),
+                );
                 return Ok(embed_response_from_ollama(result));
             }
             Err(e) => {
                 peer.metrics.record_failure(guard);
+                meshgpu_net::prom::record_peer_relay(
+                    node,
+                    "failure",
+                    started.elapsed().as_secs_f64(),
+                );
                 last_error = Some(oai_error(
                     StatusCode::BAD_GATEWAY,
                     format!("Invalid peer response: {e}"),
