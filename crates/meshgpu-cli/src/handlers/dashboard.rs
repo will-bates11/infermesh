@@ -64,6 +64,16 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     background: var(--accent); color: #fff; cursor: pointer; }
   #err { color: var(--bad); }
   code { background: var(--chip); padding: 1px 5px; border-radius: 4px; }
+  textarea, select { width: 100%; padding: 6px 8px; border: 1px solid var(--border);
+    border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; }
+  textarea { resize: vertical; }
+  .pg-row { display: flex; gap: 8px; margin-bottom: 8px; }
+  .pg-row select { flex: 1; }
+  .pg-row button { flex: 0 0 auto; }
+  .pg-out { margin-top: 10px; white-space: pre-wrap; word-break: break-word;
+    min-height: 1.4em; }
+  .pg-out.err { color: var(--bad); }
+  .pg-out.muted { color: var(--muted); }
 </style>
 </head>
 <body>
@@ -77,6 +87,17 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
 </header>
 <main>
   <div id="err"></div>
+  <section class="card" id="playground">
+    <h2>Chat playground</h2>
+    <div class="pg-row">
+      <select id="pg-model"></select>
+      <button id="pg-send">Send</button>
+      <button id="pg-stop" style="display:none">Stop</button>
+    </div>
+    <textarea id="pg-input" rows="3"
+      placeholder="Ask the mesh something, then Send (or Ctrl/Cmd+Enter)"></textarea>
+    <div id="pg-out" class="pg-out muted">Pick a model and send a prompt to smoke-test the mesh.</div>
+  </section>
   <section class="card">
     <h2>Peers</h2>
     <div id="peers"></div>
@@ -146,6 +167,7 @@ function render(s) {
     { label: 'Model', cell: m => esc(m.model) },
     { label: 'Served by', cell: m => '<span class="tags"><span>' + esc(m.where) + '</span></span>' },
   ], models);
+  pgUpdateModels(models);
 
   // Per-key usage, only when the proxy has API-key auth configured.
   const keys = s.auth_keys || [];
@@ -198,6 +220,95 @@ $('save').addEventListener('click', () => {
 });
 $('key').addEventListener('keydown', e => { if (e.key === 'Enter') $('save').click(); });
 
+// ── Chat playground ──
+// Populate the model picker from the same merged model list the Models table
+// renders, but only rebuild when the set actually changes so the operator's
+// current selection and focus survive the 3s refresh.
+function pgUpdateModels(models) {
+  const sel = $('pg-model');
+  const names = [...new Set(models.map(m => m.model))];
+  const existing = Array.from(sel.options).map(o => o.value);
+  const same = names.length === existing.length && names.every((n, i) => n === existing[i]);
+  if (same) return;
+  const current = sel.value;
+  sel.innerHTML = names.map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('');
+  if (names.includes(current)) sel.value = current;
+}
+
+let pgAbort = null;
+
+async function pgSend() {
+  const model = $('pg-model').value;
+  const content = $('pg-input').value.trim();
+  const out = $('pg-out');
+  if (!model) { out.className = 'pg-out err'; out.textContent = 'No model available on the mesh yet.'; return; }
+  if (!content) { $('pg-input').focus(); return; }
+
+  out.className = 'pg-out muted';
+  out.textContent = '…';
+  $('pg-send').style.display = 'none';
+  $('pg-stop').style.display = '';
+  pgAbort = new AbortController();
+
+  try {
+    const resp = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
+      body: JSON.stringify({ model, messages: [{ role: 'user', content }], stream: true }),
+      signal: pgAbort.signal,
+    });
+    if (resp.status === 401) { showAuth(true); out.className = 'pg-out err'; out.textContent = 'This proxy requires an API key.'; return; }
+    if (!resp.ok) {
+      let msg = 'Error ' + resp.status;
+      try { const j = await resp.json(); if (j.error && j.error.message) msg = j.error.message; } catch (e) {}
+      out.className = 'pg-out err'; out.textContent = msg; return;
+    }
+
+    out.className = 'pg-out'; out.textContent = '';
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    let got = false;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (data === '[DONE]') { buf = ''; break; }
+        try {
+          const j = JSON.parse(data);
+          const delta = j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
+          if (delta) { out.textContent += delta; got = true; }
+        } catch (e) {}
+      }
+    }
+    if (!got) { out.className = 'pg-out muted'; out.textContent = '(no content returned)'; }
+  } catch (e) {
+    if (e.name === 'AbortError') {
+      out.className = 'pg-out muted';
+      out.textContent = (out.textContent || '') + '\n(stopped)';
+    } else {
+      out.className = 'pg-out err';
+      out.textContent = 'Request failed: ' + e.message;
+    }
+  } finally {
+    pgAbort = null;
+    $('pg-send').style.display = '';
+    $('pg-stop').style.display = 'none';
+  }
+}
+
+$('pg-send').addEventListener('click', pgSend);
+$('pg-stop').addEventListener('click', () => { if (pgAbort) pgAbort.abort(); });
+$('pg-input').addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); pgSend(); }
+});
+
 refresh();
 setInterval(refresh, 3000);
 </script>
@@ -224,5 +335,18 @@ mod tests {
         ] {
             assert!(DASHBOARD_HTML.contains(field), "dashboard missing {field}");
         }
+    }
+
+    #[test]
+    fn dashboard_has_chat_playground() {
+        // The playground must post a streaming chat request to the OpenAI
+        // endpoint and offer a model picker and send/stop controls.
+        assert!(DASHBOARD_HTML.contains("Chat playground"));
+        assert!(DASHBOARD_HTML.contains(r#"id="pg-model""#));
+        assert!(DASHBOARD_HTML.contains(r#"id="pg-send""#));
+        assert!(DASHBOARD_HTML.contains("/v1/chat/completions"));
+        assert!(
+            DASHBOARD_HTML.contains(r#""stream": true"#) || DASHBOARD_HTML.contains("stream: true")
+        );
     }
 }
