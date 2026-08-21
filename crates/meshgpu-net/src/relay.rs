@@ -63,47 +63,75 @@ pub enum RelayError {
     /// 403/429 instead of a generic 502.
     #[error("Denied: {0}")]
     Denied(String),
+    /// The request itself was malformed or named a method we do not serve.
+    /// Reset with `RESET_BAD_REQUEST` so the originator can tell this apart
+    /// from a failure of our backend.
+    #[error("Bad relay request: {0}")]
+    BadRequest(String),
 }
 
-/// Stream reset codes carried over QUIC when the responder refuses
-/// a relay request. The originator inspects `ReadError::Reset(code)`
-/// and maps these to OpenAI-style HTTP error responses.
+/// Stream reset codes carried over QUIC when the responder cannot serve a
+/// relay request. The originator inspects `ReadError::Reset(code)` and maps
+/// these to OpenAI-style HTTP error responses.
+///
+/// Without a code the responder can only drop the stream, which the
+/// originator sees as a bare EOF and reports as a response-parsing failure.
+/// That points the operator at the wire when the real fault is one hop away,
+/// so every responder-side failure gets a code.
 pub const RESET_DENIED: u32 = 1;
 pub const RESET_RATE_LIMITED: u32 = 2;
+/// The responder's own backend failed (unreachable, 5xx, timed out).
+pub const RESET_UPSTREAM: u32 = 3;
+/// The responder could not parse or dispatch the request.
+pub const RESET_BAD_REQUEST: u32 = 4;
 
-/// Why a peer reset our stream. Decoded from the QUIC reset code so
-/// the proxy can return 403/429 instead of a generic 502.
+/// Why a peer reset our stream. Decoded from the QUIC reset code so the proxy
+/// can report the actual cause instead of a generic 502.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelayDenialKind {
+pub enum RelayResetKind {
     /// Responder's trust policy refused the request.
     Denied,
     /// Responder's per-peer rate limit was exhausted.
     RateLimited,
+    /// Responder reached us fine but its own backend failed.
+    UpstreamFailed,
+    /// Responder rejected the request as malformed or unsupported.
+    BadRequest,
+}
+
+/// Reset code to send for `e`, or `None` when the stream was already reset
+/// with a more specific code (the trust checks reset before returning).
+fn reset_code_for(e: &RelayError) -> Option<u32> {
+    match e {
+        RelayError::Denied(_) => None,
+        RelayError::Json(_) | RelayError::BadRequest(_) => Some(RESET_BAD_REQUEST),
+        _ => Some(RESET_UPSTREAM),
+    }
 }
 
 /// Re-exported so callers in other crates can classify quinn errors
 /// without depending on quinn directly.
 pub use quinn::{ReadError, ReadToEndError};
 
-/// If `e` is a stream reset with a recognized denial code, return
-/// the corresponding kind. All other read errors return None and
-/// the caller falls back to the generic 502 path.
-pub fn classify_read_error(e: &quinn::ReadError) -> Option<RelayDenialKind> {
+/// If `e` is a stream reset with a recognized code, return the corresponding
+/// kind. All other read errors return None and the caller falls back to the
+/// generic 502 path.
+pub fn classify_read_error(e: &quinn::ReadError) -> Option<RelayResetKind> {
     if let quinn::ReadError::Reset(code) = e {
-        let code = code.into_inner() as u32;
-        if code == RESET_DENIED {
-            return Some(RelayDenialKind::Denied);
-        }
-        if code == RESET_RATE_LIMITED {
-            return Some(RelayDenialKind::RateLimited);
-        }
+        return match code.into_inner() as u32 {
+            RESET_DENIED => Some(RelayResetKind::Denied),
+            RESET_RATE_LIMITED => Some(RelayResetKind::RateLimited),
+            RESET_UPSTREAM => Some(RelayResetKind::UpstreamFailed),
+            RESET_BAD_REQUEST => Some(RelayResetKind::BadRequest),
+            _ => None,
+        };
     }
     None
 }
 
 /// Same classification for `read_to_end` errors. Unwraps the inner
 /// `ReadError` when present.
-pub fn classify_read_to_end_error(e: &quinn::ReadToEndError) -> Option<RelayDenialKind> {
+pub fn classify_read_to_end_error(e: &quinn::ReadToEndError) -> Option<RelayResetKind> {
     if let quinn::ReadToEndError::Read(inner) = e {
         return classify_read_error(inner);
     }
@@ -227,7 +255,7 @@ pub async fn handle_relay_request_data(
     let newline_pos = data
         .iter()
         .position(|&b| b == b'\n')
-        .ok_or_else(|| RelayError::Upstream("No header found".into()))?;
+        .ok_or_else(|| RelayError::BadRequest("No header found".into()))?;
     let header: RelayHeader = serde_json::from_slice(&data[..newline_pos])?;
     let method_label = header.method.clone();
     let body = &data[newline_pos + 1..];
@@ -243,16 +271,26 @@ pub async fn handle_relay_request_data(
         backend = backend.kind(),
     );
 
-    let result = relay_through_backend(send, &header.method, body, backend, auth)
+    let mut send = send;
+    let result = relay_through_backend(&mut send, &header.method, body, backend, auth)
         .instrument(span)
         .await;
+
+    // Tell the originator *why* we could not serve it. Dropping the stream
+    // instead surfaces on their side as an EOF mid-parse, which reads as a
+    // protocol fault rather than a failure on this node.
+    if let Err(ref e) = result
+        && let Some(code) = reset_code_for(e)
+    {
+        let _ = send.reset(VarInt::from_u32(code));
+    }
 
     record_relay(&method_label, result.is_ok(), start.elapsed().as_secs_f64());
     result
 }
 
 async fn relay_through_backend(
-    mut send: quinn::SendStream,
+    send: &mut quinn::SendStream,
     method: &str,
     body: &[u8],
     backend: &Arc<dyn Backend>,
@@ -263,7 +301,7 @@ async fn relay_through_backend(
     match method {
         "chat" => {
             let req: OllamaChatRequest = serde_json::from_slice(body)?;
-            authorize(&mut send, auth, &req.model)?;
+            authorize(send, auth, &req.model)?;
             let mut stream = backend.chat(&req).await.map_err(map_backend_err)?;
             while let Some(chunk) = stream.next().await {
                 let bytes = chunk.map_err(RelayError::from)?;
@@ -272,7 +310,7 @@ async fn relay_through_backend(
         }
         "generate" => {
             let req: OllamaGenerateRequest = serde_json::from_slice(body)?;
-            authorize(&mut send, auth, &req.model)?;
+            authorize(send, auth, &req.model)?;
             let mut stream = backend.generate(&req).await.map_err(map_backend_err)?;
             while let Some(chunk) = stream.next().await {
                 let bytes = chunk.map_err(RelayError::from)?;
@@ -281,7 +319,7 @@ async fn relay_through_backend(
         }
         "embed" => {
             let req: OllamaEmbedRequest = serde_json::from_slice(body)?;
-            authorize(&mut send, auth, &req.model)?;
+            authorize(send, auth, &req.model)?;
             let resp = backend.embed(&req).await.map_err(map_backend_err)?;
             // Embeddings are non-streaming; emit the JSON as a single
             // payload. The originating peer reads it via
@@ -295,14 +333,14 @@ async fn relay_through_backend(
             // A pull provisions a model on the responder's disk, so it is
             // gated by the same (peer, model) trust check as invocation: a
             // peer allowed to use the model may ask us to make it available.
-            authorize(&mut send, auth, &req.model)?;
+            authorize(send, auth, &req.model)?;
             let mut stream = backend.pull(&req.model).await.map_err(map_backend_err)?;
             while let Some(chunk) = stream.next().await {
                 let bytes = chunk.map_err(RelayError::from)?;
                 send.write_all(&bytes).await?;
             }
         }
-        other => return Err(RelayError::Upstream(format!("Unknown method: {other}"))),
+        other => return Err(RelayError::BadRequest(format!("Unknown method: {other}"))),
     }
     send.finish()?;
 
@@ -408,6 +446,75 @@ mod tests {
         let json = r#"{"method":"chat","stream":false}"#;
         let decoded: RelayHeader = serde_json::from_str(json).unwrap();
         assert_eq!(decoded.kind, KIND_RELAY);
+    }
+
+    #[test]
+    fn reset_codes_are_distinct_and_stable() {
+        // These travel on the wire between versions, so the values matter.
+        let codes = [
+            RESET_DENIED,
+            RESET_RATE_LIMITED,
+            RESET_UPSTREAM,
+            RESET_BAD_REQUEST,
+        ];
+        assert_eq!(codes, [1, 2, 3, 4]);
+        let unique: std::collections::HashSet<_> = codes.iter().collect();
+        assert_eq!(unique.len(), codes.len(), "reset codes must be distinct");
+    }
+
+    #[test]
+    fn upstream_failure_resets_with_the_upstream_code() {
+        // The whole point of #103: a backend failure must carry a code rather
+        // than closing the stream, which read as an EOF parse error.
+        assert_eq!(
+            reset_code_for(&RelayError::Upstream("backend is down".into())),
+            Some(RESET_UPSTREAM),
+        );
+        assert_eq!(
+            reset_code_for(&RelayError::Io(std::io::Error::other("boom"))),
+            Some(RESET_UPSTREAM),
+        );
+    }
+
+    #[test]
+    fn malformed_requests_reset_with_the_bad_request_code() {
+        assert_eq!(
+            reset_code_for(&RelayError::BadRequest("Unknown method: nope".into())),
+            Some(RESET_BAD_REQUEST),
+        );
+        let json_err = serde_json::from_str::<RelayHeader>("not json").unwrap_err();
+        assert_eq!(
+            reset_code_for(&RelayError::Json(json_err)),
+            Some(RESET_BAD_REQUEST),
+        );
+    }
+
+    #[test]
+    fn denial_does_not_get_reset_twice() {
+        // authorize() already reset the stream with DENIED or RATE_LIMITED;
+        // overwriting it would lose which of the two it was.
+        assert_eq!(reset_code_for(&RelayError::Denied("nope".into())), None);
+    }
+
+    #[test]
+    fn every_reset_code_round_trips_through_classification() {
+        use quinn::VarInt;
+        for (code, want) in [
+            (RESET_DENIED, RelayResetKind::Denied),
+            (RESET_RATE_LIMITED, RelayResetKind::RateLimited),
+            (RESET_UPSTREAM, RelayResetKind::UpstreamFailed),
+            (RESET_BAD_REQUEST, RelayResetKind::BadRequest),
+        ] {
+            let e = quinn::ReadError::Reset(VarInt::from_u32(code));
+            assert_eq!(classify_read_error(&e), Some(want), "code {code}");
+            let wrapped =
+                quinn::ReadToEndError::Read(quinn::ReadError::Reset(VarInt::from_u32(code)));
+            assert_eq!(classify_read_to_end_error(&wrapped), Some(want));
+        }
+        // An unrecognized code (a newer peer, or an unrelated reset) must fall
+        // back to the generic path rather than being misreported.
+        let unknown = quinn::ReadError::Reset(VarInt::from_u32(9999));
+        assert_eq!(classify_read_error(&unknown), None);
     }
 
     #[test]

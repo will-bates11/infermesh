@@ -130,7 +130,7 @@ pub async fn pull_model(
                 None,
             ));
         }
-        Err(e) => return Err(map_relay_read_error(&e)),
+        Err(e) => return Err(map_relay_read_error(&target_name, &e)),
     };
 
     let stream = async_stream::stream! {
