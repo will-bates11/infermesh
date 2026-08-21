@@ -65,6 +65,11 @@ allowed_origins = [
 ]
 
 [timeouts]
+# How often a node re-reads its backend's model list and pushes any change to
+# connected peers. Bounds how long a model pulled onto this node stays
+# invisible to the rest of the mesh.
+# capability_refresh_secs = 30
+
 # Timeout in seconds for Ollama API inference requests (default: 300).
 ollama_request_secs = 300
 # Per-peer connection timeout during startup reconnect in seconds (default: 10).

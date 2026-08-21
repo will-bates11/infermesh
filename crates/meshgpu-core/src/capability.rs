@@ -5,7 +5,7 @@ use crate::ollama_types::OllamaModel;
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// A model available on a node.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelCapability {
     pub name: String,
     pub parameter_size: Option<String>,
