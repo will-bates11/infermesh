@@ -1,0 +1,222 @@
+//! The operator console: a chat client over the mesh, plus mesh health and
+//! the node's own configuration.
+//!
+//! The page is static and has no external dependencies; it talks only to this
+//! node's own API. It is served unauthenticated because it holds no secrets of
+//! its own, while the `/v1/*` data it fetches stays behind the optional
+//! API-key auth. The page prompts for the key and keeps it for the session
+//! when a request comes back 401.
+//!
+//! ## Why the assets are separate files
+//!
+//! The chat view renders model output, and that output came from a peer. A
+//! peer is only semi-trusted here, which is the whole reason `trust.toml`
+//! exists, so a rendering bug must not be able to reach the admin API that
+//! shares this origin. The stylesheet and script are therefore served from
+//! their own routes rather than inlined, which lets the page carry a
+//! `script-src 'self'` policy with no `unsafe-inline`. Script injected through
+//! model output then cannot execute even if the renderer's escaping fails.
+//!
+//! `include_str!` embeds them at compile time, so the binary stays a single
+//! self-contained artifact.
+
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+
+const INDEX_HTML: &str = include_str!("index.html");
+const APP_CSS: &str = include_str!("app.css");
+const APP_JS: &str = include_str!("app.js");
+
+/// Locks the page to its own origin and to the assets this node serves.
+///
+/// `script-src 'self'` without `unsafe-inline` is the load-bearing part: it is
+/// what stops an injected `<script>` or `onerror=` handler in rendered model
+/// output from running. `default-src 'none'` means anything not named here is
+/// refused rather than inheriting a permissive default.
+const CSP: &str = "default-src 'none'; \
+     script-src 'self'; \
+     style-src 'self'; \
+     connect-src 'self'; \
+     img-src 'self' data:; \
+     font-src 'self'; \
+     base-uri 'none'; \
+     form-action 'none'; \
+     frame-ancestors 'none'";
+
+fn asset(body: &'static str, content_type: &'static str) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(CSP),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+pub async fn dashboard() -> Response {
+    asset(INDEX_HTML, "text/html; charset=utf-8")
+}
+
+pub async fn dashboard_css() -> Response {
+    asset(APP_CSS, "text/css; charset=utf-8")
+}
+
+pub async fn dashboard_js() -> Response {
+    asset(APP_JS, "text/javascript; charset=utf-8")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{APP_CSS, APP_JS, CSP, INDEX_HTML};
+
+    /// The page contract spans markup and script, so most checks read them as
+    /// one document.
+    fn page() -> String {
+        format!("{INDEX_HTML}\n{APP_CSS}\n{APP_JS}")
+    }
+
+    /// The whole point of splitting the assets out is that the page can refuse
+    /// inline script. If inline markup creeps back the policy stops protecting
+    /// anything, because injected script would be indistinguishable from the
+    /// page's own.
+    #[test]
+    fn policy_forbids_inline_script_and_the_page_has_none() {
+        assert!(CSP.contains("script-src 'self'"));
+        assert!(
+            !CSP.contains("unsafe-inline") && !CSP.contains("unsafe-eval"),
+            "an inline-script escape hatch defeats the policy: {CSP}"
+        );
+        assert!(
+            !INDEX_HTML.contains("<script>"),
+            "the page must load script from its own route, never inline it"
+        );
+        assert!(
+            !INDEX_HTML.contains("<style>"),
+            "the page must load styles from its own route, never inline them"
+        );
+        assert!(INDEX_HTML.contains(r#"src="/dashboard/app.js""#));
+        assert!(INDEX_HTML.contains(r#"href="/dashboard/app.css""#));
+    }
+
+    /// Inline event-handler attributes are inline script by another name and
+    /// are equally blocked, so a control wired that way would silently stop
+    /// working.
+    #[test]
+    fn markup_carries_no_inline_event_handlers() {
+        for attr in ["onclick=", "onload=", "onerror=", "onsubmit=", "oninput="] {
+            assert!(
+                !INDEX_HTML.contains(attr),
+                "{attr} is inline script and the policy blocks it"
+            );
+        }
+    }
+
+    #[test]
+    fn assets_load() {
+        assert!(APP_CSS.contains(":root"), "stylesheet did not load");
+        assert!(APP_JS.contains("function"), "script did not load");
+    }
+
+    #[test]
+    fn escaper_covers_quotes_for_attribute_context() {
+        // Values are built inside double-quoted attributes, so the escaper has
+        // to cover quotes as well as angle brackets. Escaping only &<> let a
+        // quote-bearing value close the attribute and inject its own.
+        let js = APP_JS;
+        let charclass = js
+            .lines()
+            .find(|l| l.contains(".replace(/[") && l.contains("/g"))
+            .expect("script defines the escaper");
+        for needed in ['&', '<', '>', '"', '\''] {
+            assert!(
+                charclass.contains(needed),
+                "esc() character class must cover {needed:?}: {charclass}"
+            );
+        }
+        assert!(js.contains("&quot;"), "quote must map to &quot;");
+        assert!(js.contains("&#39;"), "apostrophe must map to &#39;");
+    }
+
+    #[test]
+    fn admin_endpoints_stay_wired() {
+        let p = page();
+        for hook in [
+            "/v1/chat/completions",
+            "/v1/status",
+            "/v1/peers",
+            "/v1/invite",
+            "/v1/trust",
+            "data-remove-peer",
+            "data-revoke-peer",
+            "set_default",
+        ] {
+            assert!(p.contains(hook), "console lost its {hook} wiring");
+        }
+    }
+
+    /// Every form control needs an accessible name. Placeholders do not count:
+    /// they are not reliably announced and they vanish once the field has
+    /// content.
+    #[test]
+    fn every_form_control_has_an_accessible_name() {
+        let ids: Vec<&str> = INDEX_HTML
+            .match_indices("<input ")
+            .chain(INDEX_HTML.match_indices("<select "))
+            .chain(INDEX_HTML.match_indices("<textarea "))
+            .filter_map(|(at, _)| {
+                let tag = &INDEX_HTML[at..INDEX_HTML[at..].find('>').map(|e| at + e)?];
+                let id_at = tag.find(r#"id=""#)? + 4;
+                let rest = &tag[id_at..];
+                Some(&rest[..rest.find('"')?])
+            })
+            .collect();
+
+        assert!(
+            ids.len() >= 3,
+            "expected to find the console\'s form controls, found {ids:?}"
+        );
+        for id in ids {
+            let labelled = INDEX_HTML.contains(&format!(r#"for="{id}""#));
+            let aria = INDEX_HTML.contains(&format!(r#"aria-label="{id}""#))
+                || INDEX_HTML.contains(&format!(r#"aria-labelledby="{id}""#));
+            assert!(
+                labelled || aria,
+                "control #{id} has no <label for> and no aria-label"
+            );
+        }
+    }
+
+    /// The error slot is where an unreachable proxy is reported. Without a
+    /// live region that message is shown but never announced.
+    #[test]
+    fn status_regions_are_announced() {
+        assert!(INDEX_HTML.contains(r#"role="alert""#));
+        assert!(INDEX_HTML.contains(r#"aria-live="polite""#));
+    }
+
+    /// Polling must stop while the tab is hidden and must not stack requests,
+    /// so the loop reschedules itself after each pass rather than firing on a
+    /// fixed interval regardless of what came back.
+    #[test]
+    fn poll_loop_is_self_scheduling_and_pauses_when_hidden() {
+        assert!(
+            !APP_JS.contains("setInterval("),
+            "a fixed interval stacks requests and polls a hidden tab"
+        );
+        assert!(APP_JS.contains("document.hidden"));
+        assert!(APP_JS.contains("visibilitychange"));
+    }
+}
