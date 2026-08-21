@@ -1,7 +1,5 @@
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -39,30 +37,17 @@ impl NodeIdentity {
 
     /// Save identity to a file (raw 32-byte secret key).
     ///
-    /// On Unix the secret is never world-readable, not even briefly: it is
-    /// staged in a sibling temp file created with mode `0o600` (via
-    /// `O_CREAT | O_EXCL`) and then atomically renamed into place, instead of
-    /// being written with the umask default and chmod-ed afterwards (which
-    /// left a race window where the key was readable by other users).
+    /// The secret is never readable by anyone but the owner, not even briefly.
+    /// It is staged in a sibling temp file that is restricted before a single
+    /// secret byte is written, then atomically renamed into place. On Unix the
+    /// restriction is mode `0o600` applied at creation via `O_CREAT | O_EXCL`;
+    /// on Windows it is an owner-only DACL applied to the still-empty file.
     pub async fn save(&self, path: &Path) -> Result<(), IdentityError> {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
         let bytes = self.signing_key.to_bytes();
-
-        #[cfg(unix)]
-        {
-            write_private_key_unix(path, &bytes).await?;
-        }
-        #[cfg(not(unix))]
-        {
-            // NOTE: Windows does not get an explicit owner-only ACL here yet;
-            // the file inherits the parent directory's ACLs (typically
-            // owner-restricted under the user profile, but not enforced).
-            // Tracked in https://github.com/will-bates11/meshgpu/issues/10.
-            tokio::fs::write(path, bytes).await?;
-        }
-        Ok(())
+        write_private_key(path, &bytes).await
     }
 
     /// Get the public verifying key.
@@ -87,26 +72,35 @@ impl NodeIdentity {
     }
 }
 
-/// Write `bytes` to `path` with mode `0o600` and no world-readable window.
+/// Write `bytes` to `path` so only the owner can ever read it.
 ///
-/// The file is created `O_CREAT | O_EXCL` with mode `0o600` in the target's
-/// directory, written, then atomically renamed over `path`. The temp name is
-/// per-process so a fresh attempt does not collide with a leftover from a
-/// crashed run.
-#[cfg(unix)]
-async fn write_private_key_unix(path: &Path, bytes: &[u8; 32]) -> Result<(), IdentityError> {
+/// The file is created `O_CREAT | O_EXCL` in the target's directory, locked
+/// down while it is still empty, written, then atomically renamed over `path`.
+/// The temp name is per-process so a fresh attempt does not collide with a
+/// leftover from a crashed run.
+async fn write_private_key(path: &Path, bytes: &[u8; 32]) -> Result<(), IdentityError> {
     use tokio::io::AsyncWriteExt;
 
     let tmp = temp_sibling(path);
     // Clear any stale temp from a previous crashed write so create_new succeeds.
     let _ = tokio::fs::remove_file(&tmp).await;
 
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .await?;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    // Unix can pin the mode at creation time, so the key is never even briefly
+    // world-readable. Windows has no equivalent creation flag, so its ACL is
+    // applied just below, while the file is still empty.
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&tmp).await?;
+
+    #[cfg(windows)]
+    if let Err(e) = restrict_to_owner(&tmp) {
+        drop(file);
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+
     // On any failure after the temp exists, try not to leave it behind.
     if let Err(e) = async {
         file.write_all(bytes).await?;
@@ -130,7 +124,6 @@ async fn write_private_key_unix(path: &Path, bytes: &[u8; 32]) -> Result<(), Ide
 
 /// Build a per-process sibling temp path next to `path` (same directory, so
 /// the rename stays on one filesystem and is atomic).
-#[cfg(unix)]
 fn temp_sibling(path: &Path) -> PathBuf {
     let mut name = path
         .file_name()
@@ -141,6 +134,117 @@ fn temp_sibling(path: &Path) -> PathBuf {
         Some(parent) => parent.join(name),
         None => PathBuf::from(name),
     }
+}
+
+/// Restrict `path` so only the current user can read or write it.
+///
+/// Unix sets mode `0o600`. Windows replaces the file's DACL with a single
+/// inheritance-protected entry granting the running token's user full control,
+/// so an inherited "Users: read" ACE from the parent directory cannot leave the
+/// secret readable.
+///
+/// `NodeIdentity::save` already writes keys this way. This is public for
+/// callers that end up with a second copy of the secret by other means, such as
+/// the `identity.key.bak` that `meshgpu init --rotate` renames into place: a
+/// rename carries the original file's permissions, which on an install that
+/// predates this hardening may still be world-readable.
+pub fn restrict_to_owner(path: &Path) -> Result<(), IdentityError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    {
+        restrict_to_owner_windows(path)?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Replace `path`'s DACL with one owner-only, non-inheritable ACE.
+///
+/// `PROTECTED_DACL_SECURITY_INFORMATION` detaches the file from the parent
+/// directory's inheritable ACEs, so the resulting DACL grants exactly one
+/// trustee (this token's user) and nobody else.
+#[cfg(windows)]
+fn restrict_to_owner_windows(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW,
+        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetTokenInformation, NO_INHERITANCE,
+        PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // SetNamedSecurityInfoW takes a mutable wide, NUL-terminated path.
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        // Size probe, then read the token's user SID.
+        let mut len: u32 = 0;
+        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut len);
+        if len == 0 {
+            let e = std::io::Error::last_os_error();
+            CloseHandle(token);
+            return Err(e);
+        }
+        let mut buf = vec![0u8; len as usize];
+        if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) == 0 {
+            let e = std::io::Error::last_os_error();
+            CloseHandle(token);
+            return Err(e);
+        }
+        let sid = (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+
+        let mut ea: EXPLICIT_ACCESS_W = std::mem::zeroed();
+        ea.grfAccessPermissions = FILE_ALL_ACCESS;
+        ea.grfAccessMode = SET_ACCESS;
+        ea.grfInheritance = NO_INHERITANCE;
+        ea.Trustee = TRUSTEE_W {
+            pMultipleTrustee: ptr::null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_USER,
+            ptstrName: sid.cast(),
+        };
+
+        let mut acl: *mut ACL = ptr::null_mut();
+        let rc = SetEntriesInAclW(1, &ea, ptr::null(), &mut acl);
+        CloseHandle(token);
+        if rc != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(rc as i32));
+        }
+
+        let rc = SetNamedSecurityInfoW(
+            wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            acl,
+            ptr::null_mut(),
+        );
+        LocalFree(acl.cast());
+        if rc != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(rc as i32));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -260,5 +364,34 @@ mod tests {
         );
         let loaded = NodeIdentity::load(&path).unwrap();
         assert_eq!(loaded.public_key_bytes(), id.public_key_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restrict_to_owner_tightens_a_loose_file_without_touching_contents() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        // Models the identity.key.bak that `init --rotate` renames into place
+        // from a key created before the owner-only write path existed.
+        let path = dir.path().join("identity.key.bak");
+        std::fs::write(&path, [7u8; 32]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        restrict_to_owner(&path).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "backup key must end up owner-only");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            vec![7u8; 32],
+            "restricting permissions must not alter the key bytes"
+        );
+    }
+
+    #[test]
+    fn restrict_to_owner_reports_a_missing_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("does-not-exist.key");
+        assert!(restrict_to_owner(&path).is_err());
     }
 }
