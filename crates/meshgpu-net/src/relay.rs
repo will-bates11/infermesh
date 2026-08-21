@@ -313,7 +313,13 @@ impl RelayHeader {
             &self.method,
             body,
         ));
-        self.origin = Some(meshgpu_crypto::provenance::hex_encode(&origin));
+        let origin_hex = meshgpu_crypto::provenance::hex_encode(&origin);
+        // Seed the path with ourselves. We have already established we cannot
+        // serve this request, so a forwarder sending it back here would burn a
+        // round trip to learn the same thing, and would spend hop budget that
+        // a node which can actually serve it needs.
+        self.path.push(origin_hex.clone());
+        self.origin = Some(origin_hex);
         self.origin_ts = Some(now_unix);
         self.hops_remaining = Some(max_hops);
         self
@@ -818,6 +824,27 @@ mod tests {
         assert!(
             once.forwarded(&me).is_none(),
             "a node already on the path must refuse to forward again",
+        );
+    }
+
+    #[test]
+    fn the_originator_is_on_the_path_from_the_start() {
+        // Without this the first forwarder sees an empty path and may hand the
+        // request straight back to the node that sent it, which has already
+        // established it cannot serve the model.
+        let b = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let b_hex = meshgpu_crypto::provenance::hex_encode(&b.verifying_key().to_bytes());
+        let header = RelayHeader::new(RelayMethod::Chat, false).signed_by(&b, 1000, b"body", 2);
+
+        assert_eq!(header.path, vec![b_hex.clone()]);
+
+        // A forwards; the originator is still excluded as a candidate, and the
+        // originator itself would refuse to forward a request that came back.
+        let hop = header.forwarded(&[3u8; 32]).unwrap();
+        assert!(hop.path.contains(&b_hex));
+        assert!(
+            hop.forwarded(&b.verifying_key().to_bytes()).is_none(),
+            "a request must not be forwarded on by the node that originated it",
         );
     }
 
