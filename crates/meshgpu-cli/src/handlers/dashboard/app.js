@@ -1,550 +1,946 @@
-const $ = (id) => document.getElementById(id);
-// Escapes quotes as well as angle brackets, because several call sites build
-// values inside double-quoted HTML attributes (the per-row Remove and Revoke
-// buttons). Escaping only &<> there let a value containing a quote close the
-// attribute early and inject its own, including event handlers.
-const esc = (s) => String(s).replace(/[&<>"']/g, c => (
-  {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// MeshGPU console: a chat client over the mesh, plus mesh health and node
+// configuration.
+//
+// Assistant text is rendered by md.js, which escapes before it formats. This
+// file must never put text that came off the mesh into innerHTML by any other
+// route; anything else goes through textContent or esc().
+'use strict';
 
-// Only touch the DOM when the markup actually changed. A blind rewrite every
-// poll destroys any text selection inside these panels, and the fingerprint in
-// the peers table is exactly the kind of thing an operator selects to copy.
-function paint(node, html) {
-  if (node.__html === html) return;
-  node.__html = html;
-  node.innerHTML = html;
-}
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
 
-function authHeaders() {
-  const k = sessionStorage.getItem('meshgpu_key');
-  return k ? { 'Authorization': 'Bearer ' + k } : {};
-}
-
-function pct(n, d) { return d > 0 ? (100 * n / d) : 0; }
-function num(n) { return (n || 0).toLocaleString(); }
-
-function ago(secs) {
-  if (!secs) return '';
-  const d = Math.max(0, Math.floor(Date.now() / 1000) - secs);
-  if (d < 60) return d + 's ago';
-  if (d < 3600) return Math.floor(d / 60) + 'm ago';
-  return Math.floor(d / 3600) + 'h ago';
-}
-
-const ICON = {
-  peers: '<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="12" cy="5" r="2.4"/><circle cx="5" cy="18" r="2.4"/><circle cx="19" cy="18" r="2.4"/><path d="M10.8 7 6.2 15.8M13.2 7l4.6 8.8M7.4 18h9.2"/></svg>',
-  models: '<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 21 7.6v8.8L12 21 3 16.4V7.6z"/><path d="M3 7.6 12 12l9-4.4M12 12v9"/></svg>',
-  routes: '<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17h4l3-9 4 12 3-7h4"/></svg>',
-};
-
-function empty(icon, title, hint) {
-  return '<div class="empty">' + ICON[icon] +
-    '<p class="empty-t">' + esc(title) + '</p>' +
-    '<p class="empty-h">' + esc(hint) + '</p></div>';
-}
-
-// `hide: true` marks a column as droppable on a narrow screen; the class is
-// what the stylesheet keys off, so the decision lives with the column.
-function table(cols, rows) {
-  const cls = (c, extra) => {
-    const parts = [];
-    if (extra) parts.push(extra);
-    if (c.hide) parts.push('h-sm');
-    return parts.length ? ' class="' + parts.join(' ') + '"' : '';
-  };
-  const head = cols.map(c => '<th' + cls(c) + '>' + esc(c.label) + '</th>').join('');
-  const body = rows.map(r =>
-    '<tr>' + cols.map(c => '<td' + cls(c, c.num ? 'num' : '') + '>' + c.cell(r) + '</td>').join('') + '</tr>').join('');
-  return '<table><thead><tr>' + head + '</tr></thead><tbody>' + body + '</tbody></table>';
-}
-
-// Health comes from consecutive_failures, which distinguishes a peer that is
-// broken right now from one that merely has old failures on its record.
-function health(m) {
-  if (!m) return { k: '', label: 'unknown' };
-  if (m.consecutive_failures >= 3) return { k: 'down', label: 'failing' };
-  if (m.consecutive_failures > 0) return { k: 'warn', label: 'degraded' };
-  return { k: 'up', label: 'healthy' };
-}
-
-function renderStats(s, peers) {
-  const wins = peers.reduce((a, p) => a + (p.metrics.successes || 0), 0);
-  const fails = peers.reduce((a, p) => a + (p.metrics.failures || 0), 0);
-  const healthy = peers.filter(p => health(p.metrics).k === 'up').length;
-  const unwell = peers.length - healthy;
-  const local = (s.local_models || []).length;
-  const viaMesh = (s.mesh_models || []).length;
-  const rate = wins + fails > 0 ? Math.round(pct(wins, wins + fails)) + '%' : 'n/a';
-
-  const tile = (k, v, unit, sub) =>
-    '<div class="stat"><div class="stat-k">' + esc(k) + '</div>' +
-    '<div class="stat-v">' + v + (unit ? '<span class="unit">' + esc(unit) + '</span>' : '') + '</div>' +
-    '<div class="stat-sub">' + sub + '</div></div>';
-
-  paint($('stats'),
-    tile('Mesh',
-         '<span style="color:var(--' + (s.mesh_active ? 'ok' : 'bad') + ')">' +
-           (s.mesh_active ? 'up' : 'off') + '</span>', '',
-         s.mesh_active ? 'listening for peers' : 'started without mesh networking') +
-    tile('Peers', num(s.peer_count), '',
-         peers.length
-           ? esc(healthy + ' healthy') + (unwell ? ' <span class="tag warn">' + esc(unwell + (unwell === 1 ? ' needs' : ' need') + ' attention') + '</span>' : '')
-           : 'none connected') +
-    tile('Models', num(local + viaMesh), '',
-         esc(local + ' local') + ' &middot; ' + esc(viaMesh + ' via mesh')) +
-    tile('Routed', num(s.total_mesh_requests), '',
-         wins + fails > 0 ? esc(rate + ' success, ' + num(fails) + ' failed') : 'no mesh traffic yet')
-  );
-}
-
-function renderPeers(peers) {
-  $('peers-count').textContent = peers.length;
-  if (!peers.length) {
-    paint($('peers'), empty('peers', 'No peers connected',
-      'Paste an invite above to link another node, or share yours with Show my invite.'));
-    return;
-  }
-  // Routing picks the lowest score, so show preference rather than the raw
-  // number alone: the peer a request would go to first reads as a full bar.
-  const scores = peers.map(p => p.routing_score || 0);
-  const best = Math.min.apply(null, scores), worst = Math.max.apply(null, scores);
-
-  paint($('peers'), table([
-    { label: 'Peer', cell: p => {
-        const h = health(p.metrics);
-        return '<div class="peer-id"><span class="pulse ' + h.k + '" title="' + esc(h.label) + '"></span>' +
-          '<span class="who"><span class="nm">' + esc(p.node_name) + '</span><br>' +
-          '<span class="fp">' + esc(p.fingerprint) + '</span></span></div>';
-      } },
-    { label: 'Address', hide: true, cell: p => '<span class="mono" style="color:var(--muted)">' + esc(p.addr) + '</span>' },
-    { label: 'Health', cell: p => {
-        const h = health(p.metrics);
-        const cls = h.k === 'up' ? 'ok' : (h.k === 'warn' ? 'warn' : 'bad');
-        return '<span class="tag ' + cls + '">' + esc(h.label) + '</span>';
-      } },
-    { label: 'Models', num: true, hide: true, cell: p => num(p.model_count) },
-    { label: 'Routing', hide: true, cell: p => {
-        const w = worst === best ? 100 : Math.max(8, 100 * (1 - (p.routing_score - best) / (worst - best)));
-        return '<div class="meter-wrap" title="Lower score routes first">' +
-          '<span class="meter-lab">' + num(p.routing_score) + '</span>' +
-          '<span class="meter"><i class="pref" style="width:' + w.toFixed(1) + '%"></i></span></div>';
-      } },
-    { label: 'Traffic', hide: true, cell: p => {
-        const m = p.metrics, tot = (m.successes || 0) + (m.failures || 0);
-        if (!tot) return '<span style="color:var(--muted)">no traffic</span>';
-        return '<div class="meter-wrap">' +
-          '<span class="meter-lab"><span style="color:var(--ok)">' + num(m.successes) + '</span>' +
-          ' / <span style="color:var(--bad)">' + num(m.failures) + '</span></span>' +
-          '<span class="meter"><i class="ok" style="width:' + pct(m.successes, tot).toFixed(1) + '%"></i>' +
-          '<i class="bad" style="width:' + pct(m.failures, tot).toFixed(1) + '%"></i></span></div>';
-      } },
-    { label: 'Latency', num: true, hide: true, cell: p => p.metrics.avg_latency_ms
-        ? num(Math.round(p.metrics.avg_latency_ms)) + '<span style="color:var(--muted)">ms</span>'
-        : '<span style="color:var(--muted)">&mdash;</span>' },
-    { label: 'Active', num: true, hide: true, cell: p => p.metrics.active_requests
-        ? '<span class="active-live"><span class="pulse up"></span>' + num(p.metrics.active_requests) + '</span>'
-        : '<span style="color:var(--muted)">0</span>' },
-    { label: '', cell: p => '<button class="ghost mini" data-remove-peer="' + esc(p.fingerprint) + '">Remove</button>' },
-  ], peers));
-}
-
-let allModels = [];
-
-function renderModels() {
-  const q = $('model-filter').value.trim().toLowerCase();
-  const shown = q ? allModels.filter(m => m.model.toLowerCase().includes(q)) : allModels;
-  $('models-count').textContent = allModels.length;
-
-  if (!allModels.length) {
-    paint($('models'), empty('models', 'No models available',
-      'The local backend reported nothing and no peer is advertising a model.'));
-    return;
-  }
-  if (!shown.length) {
-    paint($('models'), '<div class="empty"><p class="empty-t">No match</p>' +
-      '<p class="empty-h">Nothing matches that filter.</p></div>');
-    return;
-  }
-  const local = shown.filter(m => m.local), mesh = shown.filter(m => !m.local);
-  let html = '';
-  if (local.length) {
-    html += '<div class="mgroup"><div class="mgroup-h">Local &middot; ' + local.length + '</div>' +
-      local.map(m => '<div class="mrow"><span class="mname">' + esc(m.model) + '</span>' +
-        '<span class="via"><span class="tag ok">local</span></span></div>').join('') + '</div>';
-  }
-  if (mesh.length) {
-    html += '<div class="mgroup"><div class="mgroup-h">Via mesh &middot; ' + mesh.length + '</div>' +
-      mesh.map(m => '<div class="mrow"><span class="mname">' + esc(m.model) + '</span>' +
-        '<span class="via"><span class="tag accent">' + esc(m.peer) + '</span></span></div>').join('') + '</div>';
-  }
-  paint($('models'), html);
-}
-
-function renderRoutes(routes) {
-  $('routes-count').textContent = routes.length;
-  if (!routes.length) {
-    paint($('routes'), empty('routes', 'Nothing routed over the mesh yet',
-      'Requests answered by the local backend are not listed here.'));
-    return;
-  }
-  // Newest first in the payload; the strip reads left to right as oldest to
-  // newest so it matches the usual reading of a timeline.
-  const strip = routes.slice(0, 40).reverse()
-    .map(r => '<i class="' + (r.ok ? '' : 'bad') + '" style="height:' + (r.ok ? 100 : 60) + '%"></i>').join('');
-
-  paint($('routes'), '<div class="spark" aria-hidden="true">' + strip + '</div>' +
-    routes.slice(0, 8).map(r =>
-      '<div class="route"><span class="pulse ' + (r.ok ? 'up' : 'down') + '"></span>' +
-      '<span class="rmodel">' + esc(r.model) + '</span>' +
-      '<span class="arrow">&rarr;</span><span class="rpeer">' + esc(r.peer) + '</span>' +
-      '<span class="rwhen">' + esc(ago(r.unix_secs)) + '</span></div>').join(''));
-}
-
-function renderKeys(keys) {
-  $('keys-card').style.display = keys.length ? '' : 'none';
-  // Trust and keys share a row. When keys is hidden trust takes the full
-  // width rather than sitting beside an empty half.
-  $('trust-card').className = 'panel ' + (keys.length ? 'sp3' : 'sp6');
-  if (!keys.length) return;
-  paint($('keys'), table([
-    { label: 'Key', cell: k => '<span class="nm">' + esc(k.name) + '</span>' },
-    { label: 'Requests', num: true, cell: k => num(k.requests) },
-    { label: 'Prompt', num: true, hide: true, cell: k => num(k.prompt_tokens) },
-    { label: 'Completion', num: true, hide: true, cell: k => num(k.completion_tokens) },
-    { label: 'Limit', cell: k => k.rate_per_minute != null
-        ? '<span class="tag mono">' + esc(k.rate_per_minute) + '/min</span>'
-        : '<span style="color:var(--muted)">none</span>' },
-  ], keys));
-}
-
-function render(s) {
-  const peers = s.peers || [];
-  $('node').textContent = s.node_name || 'unnamed node';
-  $('mesh-state').textContent = s.mesh_active ? '' : '(mesh off)';
-  $('mesh-pulse').className = 'pulse ' + (s.mesh_active ? 'up' : 'down');
-
-  renderStats(s, peers);
-  renderPeers(peers);
-
-  allModels = (s.local_models || []).map(m => ({ model: m, peer: 'local', local: true }))
-    .concat((s.mesh_models || []).map(m => ({ model: m.model, peer: m.peer, local: false })));
-  renderModels();
-  pgUpdateModels(allModels);
-
-  renderRoutes(s.recent_routes || []);
-  renderKeys(s.auth_keys || []);
-
-  $('foot').textContent = 'Updated ' + new Date().toLocaleTimeString() + ' · refreshes every 3s';
-}
-
-$('model-filter').addEventListener('input', renderModels);
-
-function setLive(state, text) {
-  $('live-pulse').className = 'pulse ' + state;
-  $('live-text').textContent = text;
-}
-
-function banner(msg) {
-  const b = $('err');
-  b.textContent = msg || '';
-  b.classList.toggle('on', !!msg);
-}
-
-async function refresh() {
-  try {
-    const resp = await fetch('/v1/status', { headers: authHeaders() });
-    if (resp.status === 401) { showAuth(true); return; }
-    if (!resp.ok) { banner('Status ' + resp.status + ' from the proxy.'); setLive('warn', 'stale'); return; }
-    showAuth(false);
-    banner('');
-    setLive('up', 'live');
-    render(await resp.json());
-  } catch (e) {
-    banner('Cannot reach the proxy.');
-    setLive('down', 'offline');
-  }
-}
-
-function showAuth(on) {
-  $('auth').classList.toggle('on', on);
-  if (on) { banner('This proxy requires an API key.'); setLive('warn', 'locked'); }
-}
-
-$('save').addEventListener('click', () => {
-  const v = $('key').value.trim();
-  if (v) { sessionStorage.setItem('meshgpu_key', v); $('key').value = ''; refresh(); refreshTrust(); }
-});
-$('key').addEventListener('keydown', e => { if (e.key === 'Enter') $('save').click(); });
-
-// ── Chat playground ──
-// Rebuild the picker only when the model set actually changes, so the
-// operator's current selection and focus survive the refresh.
-function pgUpdateModels(models) {
-  const sel = $('pg-model');
-  const names = [...new Set(models.map(m => m.model))];
-  const existing = Array.from(sel.options).map(o => o.value);
-  const same = names.length === existing.length && names.every((n, i) => n === existing[i]);
-  if (same) return;
-  const current = sel.value;
-  sel.innerHTML = names.map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('');
-  if (names.includes(current)) sel.value = current;
-}
-
-let pgAbort = null;
-
-async function pgSend() {
-  const model = $('pg-model').value;
-  const content = $('pg-input').value.trim();
-  const out = $('pg-out');
-  if (!model) { out.className = 'pg-out err'; out.textContent = 'No model available on the mesh yet.'; return; }
-  if (!content) { $('pg-input').focus(); return; }
-
-  out.className = 'pg-out muted';
-  out.textContent = 'Waiting for the first token…';
-  $('pg-send').style.display = 'none';
-  $('pg-stop').style.display = '';
-  pgAbort = new AbortController();
-
-  try {
-    const resp = await fetch('/v1/chat/completions', {
-      method: 'POST',
-      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
-      body: JSON.stringify({ model, messages: [{ role: 'user', content }], stream: true }),
-      signal: pgAbort.signal,
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
-    if (resp.status === 401) { showAuth(true); out.className = 'pg-out err'; out.textContent = 'This proxy requires an API key.'; return; }
-    if (!resp.ok) {
-      let msg = 'Error ' + resp.status;
-      try { const j = await resp.json(); if (j.error && j.error.message) msg = j.error.message; } catch (e) {}
-      out.className = 'pg-out err'; out.textContent = msg; return;
-    }
+  }
 
-    out.className = 'pg-out'; out.textContent = '';
-    const reader = resp.body.getReader();
-    const dec = new TextDecoder();
-    let buf = '';
-    let got = false;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let nl;
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line.startsWith('data:')) continue;
-        const data = line.slice(5).trim();
-        if (data === '[DONE]') { buf = ''; break; }
-        try {
-          const j = JSON.parse(data);
-          const delta = j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
-          if (delta) { out.textContent += delta; got = true; }
-        } catch (e) {}
+  // Only touch the DOM when the markup actually changed. A blind rewrite on
+  // every poll destroys any text selection inside these panels, and the
+  // fingerprint in the peers table is exactly what an operator selects to copy.
+  function paint(node, html) {
+    if (!node || node.__html === html) return;
+    node.__html = html;
+    node.innerHTML = html;
+  }
+
+  function authHeaders() {
+    var k = null;
+    try { k = sessionStorage.getItem('meshgpu_key'); } catch (e) { /* private mode */ }
+    return k ? { Authorization: 'Bearer ' + k } : {};
+  }
+
+  function jsonHeaders() {
+    var h = authHeaders();
+    h['Content-Type'] = 'application/json';
+    return h;
+  }
+
+  function num(n) { return (n || 0).toLocaleString(); }
+  function pct(n, d) { return d > 0 ? (100 * n / d) : 0; }
+
+  function ago(secs) {
+    if (!secs) return '';
+    var d = Math.max(0, Math.floor(Date.now() / 1000) - secs);
+    if (d < 60) return d + 's ago';
+    if (d < 3600) return Math.floor(d / 60) + 'm ago';
+    return Math.floor(d / 3600) + 'h ago';
+  }
+
+  var toastTimer = null;
+  function toast(msg) {
+    var t = $('toast');
+    t.textContent = msg;
+    t.classList.add('on');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.classList.remove('on'); }, 2200);
+  }
+
+  function note(el, cls, text) {
+    el.className = 'note ' + cls;
+    el.textContent = text;
+  }
+
+  function banner(msg) {
+    var b = $('err');
+    b.textContent = msg || '';
+    b.classList.toggle('on', !!msg);
+  }
+
+  function setLive(state, text) {
+    $('live-pulse').className = 'pulse ' + state;
+    $('live-text').textContent = text;
+  }
+
+  function showAuth(on) {
+    $('auth').classList.toggle('on', on);
+    if (on) { banner('This proxy requires an API key.'); setLive('warn', 'locked'); }
+  }
+
+  // ── Conversation store ────────────────────────────────────────────────
+  // Browser storage only. It can be unavailable (private windows, blocked
+  // site data) and it can be full, so every access is guarded and a failure
+  // degrades to an in-memory session rather than breaking the page.
+
+  var STORE_KEY = 'meshgpu_chats_v1';
+  var storeBroken = false;
+
+  var Store = {
+    load: function () {
+      try {
+        var raw = localStorage.getItem(STORE_KEY);
+        var list = raw ? JSON.parse(raw) : [];
+        return Array.isArray(list) ? list : [];
+      } catch (e) { storeBroken = true; return []; }
+    },
+    save: function (list) {
+      try {
+        localStorage.setItem(STORE_KEY, JSON.stringify(list));
+      } catch (e) {
+        storeBroken = true;
+        $('store-note').textContent = 'History is not being saved (storage unavailable).';
       }
+    },
+  };
+
+  var convos = Store.load();
+  var currentId = convos.length ? convos[0].id : null;
+  var seq = 0;
+
+  function newId() {
+    seq++;
+    return 'c' + Date.now().toString(36) + seq.toString(36);
+  }
+
+  function current() {
+    for (var i = 0; i < convos.length; i++) if (convos[i].id === currentId) return convos[i];
+    return null;
+  }
+
+  function newConvo() {
+    var c = { id: newId(), title: 'New chat', model: '', system: '', messages: [], updated: Date.now() };
+    convos.unshift(c);
+    currentId = c.id;
+    Store.save(convos);
+    return c;
+  }
+
+  function touch(c) {
+    c.updated = Date.now();
+    convos.sort(function (a, b) { return b.updated - a.updated; });
+    Store.save(convos);
+  }
+
+  function titleFor(text) {
+    var t = String(text).replace(/\s+/g, ' ').trim();
+    return t.length > 42 ? t.slice(0, 42) + '…' : (t || 'New chat');
+  }
+
+  // ── Conversation rail ─────────────────────────────────────────────────
+
+  function renderRail() {
+    if (!convos.length) {
+      paint($('chat-list'), '<p class="hint" style="padding:8px 9px">No conversations yet.</p>');
+      return;
     }
-    if (!got) { out.className = 'pg-out muted'; out.textContent = '(no content returned)'; }
-  } catch (e) {
-    if (e.name === 'AbortError') {
-      out.className = 'pg-out muted';
-      out.textContent = (out.textContent || '') + '\n(stopped)';
+    paint($('chat-list'), convos.map(function (c) {
+      return '<div class="convo' + (c.id === currentId ? ' on' : '') + '" data-convo="' + esc(c.id) + '">' +
+        '<span class="t">' + esc(c.title) + '</span>' +
+        '<button type="button" class="x" data-del="' + esc(c.id) + '" aria-label="Delete conversation">&times;</button>' +
+        '</div>';
+    }).join(''));
+    $('store-note').textContent = storeBroken
+      ? 'History is not being saved (storage unavailable).'
+      : convos.length + (convos.length === 1 ? ' conversation' : ' conversations');
+  }
+
+  $('chat-list').addEventListener('click', function (e) {
+    var del = e.target.closest && e.target.closest('[data-del]');
+    if (del) {
+      e.stopPropagation();
+      var id = del.getAttribute('data-del');
+      convos = convos.filter(function (c) { return c.id !== id; });
+      if (currentId === id) currentId = convos.length ? convos[0].id : null;
+      Store.save(convos);
+      renderRail();
+      renderThread();
+      return;
+    }
+    var row = e.target.closest && e.target.closest('[data-convo]');
+    if (!row) return;
+    currentId = row.getAttribute('data-convo');
+    renderRail();
+    renderThread();
+    closeDrawer();
+  });
+
+  $('chat-new').addEventListener('click', function () {
+    newConvo();
+    renderRail();
+    renderThread();
+    closeDrawer();
+    $('pg-input').focus();
+  });
+
+  function openDrawer() { $('rail').classList.add('open'); $('scrim').classList.add('on'); }
+  function closeDrawer() { $('rail').classList.remove('open'); $('scrim').classList.remove('on'); }
+  $('drawer-open').addEventListener('click', openDrawer);
+  $('scrim').addEventListener('click', closeDrawer);
+
+  // ── Thread ────────────────────────────────────────────────────────────
+
+  var STARTERS = [
+    'What models can this mesh serve?',
+    'Write a Python function to parse a CSV file',
+    'Explain what a QUIC stream is',
+  ];
+
+  function welcome() {
+    return '<div class="welcome">' +
+      '<div class="welcome-mark"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" ' +
+      'stroke="currentColor" stroke-width="1.7" stroke-linecap="round">' +
+      '<circle cx="12" cy="5.2" r="2"/><circle cx="5.2" cy="17" r="2"/><circle cx="18.8" cy="17" r="2"/>' +
+      '<path d="M11 7.2 6.3 15M13 7.2l4.7 7.8M7.3 17.3h9.4"/></svg></div>' +
+      '<h2>Ask the mesh</h2>' +
+      '<p>Requests run on this node when it has the model, and route to a peer when it does not.</p>' +
+      '<div class="starters">' +
+      STARTERS.map(function (s) {
+        return '<button type="button" class="starter" data-starter="' + esc(s) + '">' + esc(s) + '</button>';
+      }).join('') +
+      '</div></div>';
+  }
+
+  function messageHtml(m, i) {
+    var who = m.role === 'user' ? 'You' : 'Assistant';
+    var body = m.role === 'user'
+      ? '<p>' + esc(m.content).replace(/\n/g, '<br>') + '</p>'
+      : (window.MD ? window.MD.render(m.content) : '<p>' + esc(m.content) + '</p>');
+    var meta = m.usage
+      ? '<div class="msg-meta">' + esc(m.model || '') + ' · ' + num(m.usage.total_tokens) + ' tokens</div>'
+      : (m.model ? '<div class="msg-meta">' + esc(m.model) + '</div>' : '');
+    var actions = m.role === 'assistant' && !m.streaming
+      ? '<div class="msg-actions">' +
+        '<button type="button" class="ghost mini" data-copy-msg="' + i + '">Copy</button>' +
+        '<button type="button" class="ghost mini" data-regen="' + i + '">Regenerate</button>' +
+        '</div>'
+      : '';
+    return '<div class="msg ' + m.role + '">' +
+      '<div class="avatar">' + (m.role === 'user' ? 'You' : 'AI') + '</div>' +
+      '<div class="msg-body"><div class="msg-who">' + who + '</div>' +
+      '<div class="msg-text">' + body + (m.streaming ? '<span class="caret"></span>' : '') + '</div>' +
+      meta + actions + '</div></div>';
+  }
+
+  function renderThread(keepScroll) {
+    var c = current();
+    var box = $('chat-scroll');
+    var atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
+
+    if (!c || !c.messages.length) {
+      paint($('thread'), welcome());
     } else {
-      out.className = 'pg-out err';
-      out.textContent = 'Request failed: ' + e.message;
+      paint($('thread'), c.messages.map(messageHtml).join(''));
     }
-  } finally {
-    pgAbort = null;
-    $('pg-send').style.display = '';
-    $('pg-stop').style.display = 'none';
+    $('sys-input').value = c ? (c.system || '') : '';
+    if (c && c.model) selectModel(c.model);
+    if (!keepScroll || atBottom) box.scrollTop = box.scrollHeight;
   }
-}
 
-$('pg-send').addEventListener('click', pgSend);
-$('pg-stop').addEventListener('click', () => { if (pgAbort) pgAbort.abort(); });
-$('pg-input').addEventListener('keydown', e => {
-  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); pgSend(); }
-});
+  $('thread').addEventListener('click', function (e) {
+    var t = e.target;
+    if (!t.closest) return;
 
-function note(el, cls, text) {
-  el.className = 'note ' + cls;
-  el.textContent = text;
-}
-
-// ── Add a peer at runtime (POST /v1/peers) ──
-async function addPeer() {
-  const invite = $('peer-invite').value.trim();
-  const out = $('peer-add-out');
-  if (!invite) { $('peer-invite').focus(); return; }
-  note(out, 'muted', 'Connecting…');
-  $('peer-add').disabled = true;
-  try {
-    const resp = await fetch('/v1/peers', {
-      method: 'POST',
-      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
-      body: JSON.stringify({ invite }),
-    });
-    if (resp.status === 401) { showAuth(true); note(out, 'err', 'This proxy requires an API key.'); return; }
-    const j = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      note(out, 'err', (j.error && j.error.message) ? j.error.message : ('Error ' + resp.status));
+    var starter = t.closest('[data-starter]');
+    if (starter) {
+      $('pg-input').value = starter.getAttribute('data-starter');
+      autoGrow();
+      send();
       return;
     }
-    note(out, 'ok', 'Connected to peer ' + (j.fingerprint || '') + '.');
-    $('peer-invite').value = '';
+
+    var copyCode = t.closest('[data-copy]');
+    if (copyCode) {
+      var fig = copyCode.closest('figure.code');
+      var code = fig && fig.querySelector('code');
+      if (code) copyText(code.textContent);
+      return;
+    }
+
+    var copyMsg = t.closest('[data-copy-msg]');
+    if (copyMsg) {
+      var c1 = current();
+      var m = c1 && c1.messages[+copyMsg.getAttribute('data-copy-msg')];
+      if (m) copyText(m.content);
+      return;
+    }
+
+    var regen = t.closest('[data-regen]');
+    if (regen) {
+      var c2 = current();
+      var idx = +regen.getAttribute('data-regen');
+      if (!c2 || busy) return;
+      c2.messages = c2.messages.slice(0, idx);
+      touch(c2);
+      renderThread();
+      run(c2);
+    }
+  });
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        function () { toast('Copied'); },
+        function () { toast('Could not copy'); }
+      );
+    } else {
+      toast('Copying is not available here');
+    }
+  }
+
+  // ── Sending ───────────────────────────────────────────────────────────
+
+  var busy = false;
+  var abort = null;
+
+  function selectModel(name) {
+    var sel = $('pg-model');
+    for (var i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value === name) { sel.value = name; return; }
+    }
+  }
+
+  function setBusy(on) {
+    busy = on;
+    $('pg-send').style.display = on ? 'none' : '';
+    $('pg-stop').style.display = on ? '' : 'none';
+  }
+
+  function send() {
+    if (busy) return;
+    var text = $('pg-input').value.trim();
+    if (!text) return;
+    var model = $('pg-model').value;
+    if (!model) { toast('No model available on the mesh yet'); return; }
+
+    var c = current() || newConvo();
+    if (!c.messages.length) c.title = titleFor(text);
+    c.model = model;
+    c.system = $('sys-input').value.trim();
+    c.messages.push({ role: 'user', content: text });
+    touch(c);
+
+    $('pg-input').value = '';
+    autoGrow();
+    renderRail();
+    renderThread();
+    run(c);
+  }
+
+  function run(c) {
+    var reply = { role: 'assistant', content: '', model: c.model, streaming: true };
+    c.messages.push(reply);
+    renderThread();
+    setBusy(true);
+    $('usage').textContent = '';
+
+    var wire = [];
+    if (c.system) wire.push({ role: 'system', content: c.system });
+    c.messages.forEach(function (m) {
+      if (!m.streaming) wire.push({ role: m.role, content: m.content });
+    });
+
+    abort = new AbortController();
+    var pending = false;
+
+    function flush() {
+      pending = false;
+      renderThread(true);
+    }
+
+    fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: jsonHeaders(),
+      body: JSON.stringify({
+        model: c.model,
+        messages: wire,
+        stream: true,
+        stream_options: { include_usage: true },
+      }),
+      signal: abort.signal,
+    }).then(function (resp) {
+      if (resp.status === 401) {
+        showAuth(true);
+        throw new Error('This proxy requires an API key.');
+      }
+      if (!resp.ok) {
+        return resp.json().then(
+          function (j) { throw new Error((j.error && j.error.message) || ('Error ' + resp.status)); },
+          function () { throw new Error('Error ' + resp.status); }
+        );
+      }
+      var reader = resp.body.getReader();
+      var dec = new TextDecoder();
+      var buf = '';
+
+      return (function pump() {
+        return reader.read().then(function (r) {
+          if (r.done) return;
+          buf += dec.decode(r.value, { stream: true });
+          var nl;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            var line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (line.indexOf('data:') !== 0) continue;
+            var data = line.slice(5).trim();
+            if (data === '[DONE]') { buf = ''; break; }
+            try {
+              var j = JSON.parse(data);
+              var ch = j.choices && j.choices[0];
+              var delta = ch && ch.delta && ch.delta.content;
+              if (delta) {
+                reply.content += delta;
+                // Re-parsing markdown per token would be wasteful, so repaint
+                // on the next frame instead of on every chunk.
+                if (!pending) { pending = true; requestAnimationFrame(flush); }
+              }
+              if (j.usage) reply.usage = j.usage;
+            } catch (e) { /* a partial or non-JSON line */ }
+          }
+          return pump();
+        });
+      })();
+    }).catch(function (e) {
+      if (e.name === 'AbortError') {
+        reply.content += reply.content ? '\n\n_(stopped)_' : '_(stopped)_';
+      } else {
+        reply.error = true;
+        reply.content = e.message || 'Request failed';
+      }
+    }).then(function () {
+      reply.streaming = false;
+      if (!reply.content) reply.content = '_(no content returned)_';
+      if (reply.usage) {
+        $('usage').textContent = num(reply.usage.prompt_tokens) + ' in / ' +
+          num(reply.usage.completion_tokens) + ' out';
+      }
+      abort = null;
+      setBusy(false);
+      touch(c);
+      renderThread(true);
+      refresh();
+    });
+  }
+
+  $('pg-send').addEventListener('click', send);
+  $('pg-stop').addEventListener('click', function () { if (abort) abort.abort(); });
+
+  function autoGrow() {
+    var t = $('pg-input');
+    t.style.height = 'auto';
+    t.style.height = Math.min(t.scrollHeight, 210) + 'px';
+  }
+
+  $('pg-input').addEventListener('input', autoGrow);
+  $('pg-input').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+  });
+  $('sys-input').addEventListener('change', function () {
+    var c = current();
+    if (c) { c.system = $('sys-input').value.trim(); touch(c); }
+  });
+  $('pg-model').addEventListener('change', function () {
+    var c = current();
+    if (c) { c.model = $('pg-model').value; touch(c); }
+  });
+
+  // ── Views ─────────────────────────────────────────────────────────────
+
+  function showView(name) {
+    ['chat', 'mesh', 'settings'].forEach(function (v) {
+      $('view-' + v).classList.toggle('on', v === name);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (t) {
+      t.classList.toggle('on', t.getAttribute('data-view') === name);
+    });
+    try { location.hash = name === 'chat' ? '' : name; } catch (e) { /* ignore */ }
+    if (name !== 'chat') closeDrawer();
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (t) {
+    t.addEventListener('click', function () { showView(t.getAttribute('data-view')); });
+  });
+
+  // ── Mesh view ─────────────────────────────────────────────────────────
+
+  var ICON = {
+    peers: '<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="12" cy="5" r="2.4"/><circle cx="5" cy="18" r="2.4"/><circle cx="19" cy="18" r="2.4"/><path d="M10.8 7 6.2 15.8M13.2 7l4.6 8.8M7.4 18h9.2"/></svg>',
+    models: '<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 21 7.6v8.8L12 21 3 16.4V7.6z"/><path d="M3 7.6 12 12l9-4.4M12 12v9"/></svg>',
+    routes: '<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17h4l3-9 4 12 3-7h4"/></svg>',
+  };
+
+  function empty(icon, title, hint) {
+    return '<div class="empty">' + ICON[icon] +
+      '<p class="empty-t">' + esc(title) + '</p>' +
+      '<p class="empty-h">' + esc(hint) + '</p></div>';
+  }
+
+  // `hide: true` marks a column as droppable on a narrow screen; the class is
+  // what the stylesheet keys off, so the decision lives with the column.
+  function table(cols, rows) {
+    var cls = function (c, extra) {
+      var parts = [];
+      if (extra) parts.push(extra);
+      if (c.hide) parts.push('h-sm');
+      return parts.length ? ' class="' + parts.join(' ') + '"' : '';
+    };
+    var head = cols.map(function (c) { return '<th' + cls(c) + '>' + esc(c.label) + '</th>'; }).join('');
+    var body = rows.map(function (r) {
+      return '<tr>' + cols.map(function (c) {
+        return '<td' + cls(c, c.num ? 'num' : '') + '>' + c.cell(r) + '</td>';
+      }).join('') + '</tr>';
+    }).join('');
+    return '<table><thead><tr>' + head + '</tr></thead><tbody>' + body + '</tbody></table>';
+  }
+
+  // Health comes from consecutive_failures, which distinguishes a peer that is
+  // broken right now from one that merely has old failures on its record.
+  function health(m) {
+    if (!m) return { k: '', label: 'unknown' };
+    if (m.consecutive_failures >= 3) return { k: 'down', label: 'failing' };
+    if (m.consecutive_failures > 0) return { k: 'warn', label: 'degraded' };
+    return { k: 'up', label: 'healthy' };
+  }
+
+  function renderStats(s, peers) {
+    var wins = peers.reduce(function (a, p) { return a + (p.metrics.successes || 0); }, 0);
+    var fails = peers.reduce(function (a, p) { return a + (p.metrics.failures || 0); }, 0);
+    var healthy = peers.filter(function (p) { return health(p.metrics).k === 'up'; }).length;
+    var unwell = peers.length - healthy;
+    var local = (s.local_models || []).length;
+    var viaMesh = (s.mesh_models || []).length;
+    var rate = wins + fails > 0 ? Math.round(pct(wins, wins + fails)) + '%' : 'n/a';
+
+    var tile = function (k, v, sub) {
+      return '<div class="stat"><div class="stat-k">' + esc(k) + '</div>' +
+        '<div class="stat-v">' + v + '</div><div class="stat-sub">' + sub + '</div></div>';
+    };
+
+    paint($('stats'),
+      tile('Mesh',
+        '<span style="color:var(--' + (s.mesh_active ? 'ok' : 'bad') + ')">' +
+        (s.mesh_active ? 'up' : 'off') + '</span>',
+        s.mesh_active ? 'listening for peers' : 'started without mesh networking') +
+      tile('Peers', num(s.peer_count),
+        peers.length
+          ? esc(healthy + ' healthy') + (unwell
+            ? ' <span class="tag warn">' + esc(unwell + (unwell === 1 ? ' needs' : ' need') + ' attention') + '</span>'
+            : '')
+          : 'none connected') +
+      tile('Models', num(local + viaMesh), esc(local + ' local') + ' &middot; ' + esc(viaMesh + ' via mesh')) +
+      tile('Routed', num(s.total_mesh_requests),
+        wins + fails > 0 ? esc(rate + ' success, ' + num(fails) + ' failed') : 'no mesh traffic yet')
+    );
+  }
+
+  // Two tables over the same peers with different jobs. The Mesh tab answers
+  // "how is this peer behaving", so it carries the metrics. Settings answers
+  // "is this the peer I mean, and do I want it gone", so it carries identity
+  // and the action and drops the rest: the full metric set does not fit the
+  // narrower settings column, and scrolling the action out of sight is worse
+  // than not showing latency here.
+  function peerRows(peers, mode) {
+    var manage = mode === 'manage';
+    // Routing picks the lowest score, so show preference rather than the raw
+    // number alone: the peer a request would go to first reads as a full bar.
+    var scores = peers.map(function (p) { return p.routing_score || 0; });
+    var best = Math.min.apply(null, scores), worst = Math.max.apply(null, scores);
+
+    var cols = [
+      { label: 'Peer', cell: function (p) {
+          var h = health(p.metrics);
+          return '<div class="peer-id"><span class="pulse ' + h.k + '" title="' + esc(h.label) + '"></span>' +
+            '<span><span class="nm">' + esc(p.node_name) + '</span><br>' +
+            '<span class="fp">' + esc(p.fingerprint) + '</span></span></div>';
+        } },
+      { label: 'Address', hide: true, cell: function (p) {
+          return '<span class="mono" style="color:var(--muted)">' + esc(p.addr) + '</span>';
+        } },
+      { label: 'Health', cell: function (p) {
+          var h = health(p.metrics);
+          var c = h.k === 'up' ? 'ok' : (h.k === 'warn' ? 'warn' : 'bad');
+          return '<span class="tag ' + c + '">' + esc(h.label) + '</span>';
+        } },
+      { label: 'Models', num: true, hide: true, skip: manage,
+        cell: function (p) { return num(p.model_count); } },
+      { label: 'Routing', hide: true, skip: manage, cell: function (p) {
+          var w = worst === best ? 100 : Math.max(8, 100 * (1 - (p.routing_score - best) / (worst - best)));
+          return '<div class="meter-wrap" title="Lower score routes first">' +
+            '<span class="meter-lab">' + num(p.routing_score) + '</span>' +
+            '<span class="meter"><i class="pref" style="width:' + w.toFixed(1) + '%"></i></span></div>';
+        } },
+      { label: 'Traffic', hide: true, skip: manage, cell: function (p) {
+          var m = p.metrics, tot = (m.successes || 0) + (m.failures || 0);
+          if (!tot) return '<span style="color:var(--muted)">no traffic</span>';
+          return '<div class="meter-wrap"><span class="meter-lab">' +
+            '<span style="color:var(--ok)">' + num(m.successes) + '</span> / ' +
+            '<span style="color:var(--bad)">' + num(m.failures) + '</span></span>' +
+            '<span class="meter"><i class="ok" style="width:' + pct(m.successes, tot).toFixed(1) + '%"></i>' +
+            '<i class="bad" style="width:' + pct(m.failures, tot).toFixed(1) + '%"></i></span></div>';
+        } },
+      { label: 'Latency', num: true, hide: true, skip: manage, cell: function (p) {
+          return p.metrics.avg_latency_ms
+            ? num(Math.round(p.metrics.avg_latency_ms)) + '<span style="color:var(--muted)">ms</span>'
+            : '<span style="color:var(--muted)">&mdash;</span>';
+        } },
+      { label: 'Active', num: true, hide: true, skip: manage, cell: function (p) {
+          return p.metrics.active_requests
+            ? '<span class="active-live"><span class="pulse up"></span>' + num(p.metrics.active_requests) + '</span>'
+            : '<span style="color:var(--muted)">0</span>';
+        } },
+    ];
+    cols = cols.filter(function (c) { return !c.skip; });
+    if (manage) {
+      cols.push({ label: '', cell: function (p) {
+        return '<button type="button" class="ghost mini" data-remove-peer="' + esc(p.fingerprint) + '">Remove</button>';
+      } });
+    }
+    return table(cols, peers);
+  }
+
+  function renderPeers(peers) {
+    $('peers-count').textContent = peers.length;
+    if (!peers.length) {
+      paint($('peers'), empty('peers', 'No peers connected',
+        'Add one under Settings, or share your invite so another node can dial in.'));
+      paint($('peer-admin'), empty('peers', 'No peers connected',
+        'Paste an invite above to link another node.'));
+      return;
+    }
+    paint($('peers'), peerRows(peers, 'monitor'));
+    paint($('peer-admin'), peerRows(peers, 'manage'));
+  }
+
+  var allModels = [];
+
+  function renderModels() {
+    var q = $('model-filter').value.trim().toLowerCase();
+    var shown = q ? allModels.filter(function (m) { return m.model.toLowerCase().indexOf(q) >= 0; }) : allModels;
+    $('models-count').textContent = allModels.length;
+
+    if (!allModels.length) {
+      paint($('models'), empty('models', 'No models available',
+        'The local backend reported nothing and no peer is advertising a model.'));
+      return;
+    }
+    if (!shown.length) {
+      paint($('models'), '<div class="empty"><p class="empty-t">No match</p>' +
+        '<p class="empty-h">Nothing matches that filter.</p></div>');
+      return;
+    }
+    var local = shown.filter(function (m) { return m.local; });
+    var mesh = shown.filter(function (m) { return !m.local; });
+    var html = '';
+    if (local.length) {
+      html += '<div class="mgroup"><div class="mgroup-h">Local &middot; ' + local.length + '</div>' +
+        local.map(function (m) {
+          return '<div class="mrow"><span class="mname">' + esc(m.model) + '</span>' +
+            '<span class="via"><span class="tag ok">local</span></span></div>';
+        }).join('') + '</div>';
+    }
+    if (mesh.length) {
+      html += '<div class="mgroup"><div class="mgroup-h">Via mesh &middot; ' + mesh.length + '</div>' +
+        mesh.map(function (m) {
+          return '<div class="mrow"><span class="mname">' + esc(m.model) + '</span>' +
+            '<span class="via"><span class="tag accent">' + esc(m.peer) + '</span></span></div>';
+        }).join('') + '</div>';
+    }
+    paint($('models'), html);
+  }
+
+  $('model-filter').addEventListener('input', renderModels);
+
+  function renderRoutes(routes) {
+    $('routes-count').textContent = routes.length;
+    if (!routes.length) {
+      paint($('routes'), empty('routes', 'Nothing routed over the mesh yet',
+        'Requests answered by the local backend are not listed here.'));
+      return;
+    }
+    // Newest first in the payload; the strip reads left to right as oldest to
+    // newest so it matches the usual reading of a timeline.
+    var strip = routes.slice(0, 40).reverse().map(function (r) {
+      return '<i class="' + (r.ok ? '' : 'bad') + '" style="height:' + (r.ok ? 100 : 60) + '%"></i>';
+    }).join('');
+
+    paint($('routes'), '<div class="spark" aria-hidden="true">' + strip + '</div>' +
+      routes.slice(0, 8).map(function (r) {
+        return '<div class="route"><span class="pulse ' + (r.ok ? 'up' : 'down') + '"></span>' +
+          '<span class="rmodel">' + esc(r.model) + '</span>' +
+          '<span class="arrow">&rarr;</span><span class="rpeer">' + esc(r.peer) + '</span>' +
+          '<span class="rwhen">' + esc(ago(r.unix_secs)) + '</span></div>';
+      }).join(''));
+  }
+
+  function renderKeys(keys) {
+    $('keys-card').style.display = keys.length ? '' : 'none';
+    if (!keys.length) return;
+    paint($('keys'), table([
+      { label: 'Key', cell: function (k) { return '<span class="nm">' + esc(k.name) + '</span>'; } },
+      { label: 'Requests', num: true, cell: function (k) { return num(k.requests); } },
+      { label: 'Prompt', num: true, hide: true, cell: function (k) { return num(k.prompt_tokens); } },
+      { label: 'Completion', num: true, hide: true, cell: function (k) { return num(k.completion_tokens); } },
+      { label: 'Limit', cell: function (k) {
+          return k.rate_per_minute != null
+            ? '<span class="tag mono">' + esc(k.rate_per_minute) + '/min</span>'
+            : '<span style="color:var(--muted)">none</span>';
+        } },
+    ], keys));
+  }
+
+  function renderNodeInfo(s) {
+    paint($('node-info'),
+      '<div class="kv"><span class="k">Node name</span><span class="v">' + esc(s.node_name || '') + '</span></div>' +
+      '<div class="kv"><span class="k">Mesh</span><span class="v">' + (s.mesh_active ? 'active' : 'disabled') + '</span></div>' +
+      '<div class="kv"><span class="k">Connected peers</span><span class="v">' + num(s.peer_count) + '</span></div>' +
+      '<div class="kv"><span class="k">Mesh requests</span><span class="v">' + num(s.total_mesh_requests) + '</span></div>' +
+      '<div class="kv"><span class="k">OpenAI endpoint</span><span class="v">' + esc(location.origin) + '/v1</span></div>');
+  }
+
+  function modelOptions(models) {
+    var sel = $('pg-model');
+    var names = [];
+    models.forEach(function (m) { if (names.indexOf(m.model) < 0) names.push(m.model); });
+    var existing = Array.prototype.map.call(sel.options, function (o) { return o.value; });
+    var same = names.length === existing.length && names.every(function (n, i) { return n === existing[i]; });
+    if (same) return;
+    var keep = sel.value;
+    sel.innerHTML = names.map(function (n) {
+      return '<option value="' + esc(n) + '">' + esc(n) + '</option>';
+    }).join('');
+    var c = current();
+    var want = (c && c.model) || keep;
+    if (want && names.indexOf(want) >= 0) sel.value = want;
+  }
+
+  function render(s) {
+    var peers = s.peers || [];
+    renderStats(s, peers);
+    renderPeers(peers);
+
+    allModels = (s.local_models || []).map(function (m) {
+      return { model: m, peer: 'local', local: true };
+    }).concat((s.mesh_models || []).map(function (m) {
+      return { model: m.model, peer: m.peer, local: false };
+    }));
+    renderModels();
+    modelOptions(allModels);
+
+    renderRoutes(s.recent_routes || []);
+    renderKeys(s.auth_keys || []);
+    renderNodeInfo(s);
+  }
+
+  function refresh() {
+    return fetch('/v1/status', { headers: authHeaders() }).then(function (resp) {
+      if (resp.status === 401) { showAuth(true); return; }
+      if (!resp.ok) { banner('Status ' + resp.status + ' from the proxy.'); setLive('warn', 'stale'); return; }
+      $('auth').classList.remove('on');
+      banner('');
+      setLive('up', 'live');
+      return resp.json().then(render);
+    }).catch(function () {
+      banner('Cannot reach the proxy.');
+      setLive('down', 'offline');
+    });
+  }
+
+  $('save').addEventListener('click', function () {
+    var v = $('key').value.trim();
+    if (!v) return;
+    try { sessionStorage.setItem('meshgpu_key', v); } catch (e) { /* private mode */ }
+    $('key').value = '';
     refresh();
-  } catch (e) {
-    note(out, 'err', 'Request failed: ' + e.message);
-  } finally {
-    $('peer-add').disabled = false;
-  }
-}
-
-$('peer-add').addEventListener('click', addPeer);
-$('peer-invite').addEventListener('keydown', e => { if (e.key === 'Enter') addPeer(); });
-
-// ── Show this node's invite (POST /v1/invite) ──
-async function showInvite() {
-  const out = $('invite-out');
-  note(out, 'muted', 'Generating…');
-  try {
-    const resp = await fetch('/v1/invite', {
-      method: 'POST',
-      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
-      body: '{}',
-    });
-    if (resp.status === 401) { showAuth(true); note(out, 'err', 'This proxy requires an API key.'); return; }
-    const j = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      note(out, 'err', (j.error && j.error.message) ? j.error.message : ('Error ' + resp.status));
-      return;
-    }
-    out.className = 'note';
-    out.innerHTML = 'Share this with the node you want to connect (advertises ' +
-      esc(j.addr) + '):<span class="invite-code">' + esc(j.invite) + '</span>';
-  } catch (e) {
-    note(out, 'err', 'Request failed: ' + e.message);
-  }
-}
-$('invite-show').addEventListener('click', showInvite);
-
-// ── Remove a peer (DELETE /v1/peers/{fingerprint}) via table delegation ──
-$('peers').addEventListener('click', async (e) => {
-  const fp = e.target && e.target.getAttribute && e.target.getAttribute('data-remove-peer');
-  if (!fp) return;
-  if (!confirm('Disconnect and forget peer ' + fp + '?')) return;
-  const out = $('peer-add-out');
-  e.target.disabled = true;
-  try {
-    const resp = await fetch('/v1/peers/' + encodeURIComponent(fp), {
-      method: 'DELETE',
-      headers: authHeaders(),
-    });
-    if (resp.status === 401) { showAuth(true); return; }
-    // A rejected removal used to look exactly like a successful one: the row
-    // came back on the next refresh with nothing to explain why.
-    if (!resp.ok) {
-      const j = await resp.json().catch(() => ({}));
-      note(out, 'err', (j.error && j.error.message) ? j.error.message : ('Could not remove peer (status ' + resp.status + ')'));
-      e.target.disabled = false;
-      return;
-    }
-    note(out, 'ok', 'Removed peer ' + fp + '.');
-    refresh();
-  } catch (err) {
-    note(out, 'err', 'Could not remove peer: ' + err.message);
-    e.target.disabled = false;
-  }
-});
-
-// ── Trust policy: view + edit (GET/POST /v1/trust) ──
-let trustDefaultAllow = true;
-
-async function refreshTrust() {
-  try {
-    const resp = await fetch('/v1/trust', { headers: authHeaders() });
-    if (!resp.ok) { $('trust-card').style.display = 'none'; return; }
-    const p = await resp.json();
-    $('trust-card').style.display = '';
-    trustDefaultAllow = !!p.default_allow;
-    const d = $('trust-default');
-    d.className = 'tag ' + (trustDefaultAllow ? 'warn' : 'ok');
-    d.textContent = trustDefaultAllow
-      ? 'ungranted peers allowed'
-      : 'ungranted peers denied';
-    const grants = p.grants || [];
-    if (!grants.length) {
-      paint($('trust-grants'), '<div class="empty"><p class="empty-t">No per-peer grants</p>' +
-        '<p class="empty-h">Every peer is judged by the default above.</p></div>');
-      return;
-    }
-    paint($('trust-grants'), table([
-      { label: 'Peer', cell: g => '<span class="mono" style="color:var(--muted)">' + esc((g.peer || '').slice(0, 16)) + '…</span>' },
-      { label: 'Models', cell: g => (g.models && g.models.length)
-          ? '<span class="mono">' + esc(g.models.join(', ')) + '</span>'
-          : '<span class="tag bad">deny-all</span>' },
-      { label: 'Rate', cell: g => g.rate_per_minute != null
-          ? '<span class="tag mono">' + esc(g.rate_per_minute) + '/min</span>'
-          : '<span style="color:var(--muted)">none</span>' },
-      { label: 'Note', cell: g => g.note ? esc(g.note) : '<span style="color:var(--muted)">&mdash;</span>' },
-      { label: '', cell: g => '<button class="ghost mini" data-revoke-peer="' + esc(g.peer) + '">Revoke</button>' },
-    ], grants));
-  } catch (e) {
-    $('trust-card').style.display = 'none';
-  }
-}
-
-async function trustEdit(payload) {
-  const out = $('trust-out');
-  note(out, 'muted', 'Applying…');
-  try {
-    const resp = await fetch('/v1/trust', {
-      method: 'POST',
-      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
-      body: JSON.stringify(payload),
-    });
-    if (resp.status === 401) { showAuth(true); note(out, 'err', 'This proxy requires an API key.'); return; }
-    const j = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      note(out, 'err', (j.error && j.error.message) ? j.error.message : ('Error ' + resp.status));
-      return;
-    }
-    note(out, 'ok', 'Trust policy updated.');
     refreshTrust();
-  } catch (e) {
-    note(out, 'err', 'Request failed: ' + e.message);
+  });
+  $('key').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('save').click(); });
+
+  // ── Settings: peers ───────────────────────────────────────────────────
+
+  function addPeer() {
+    var invite = $('peer-invite').value.trim();
+    var out = $('peer-add-out');
+    if (!invite) { $('peer-invite').focus(); return; }
+    out.classList.remove('hide');
+    note(out, 'muted', 'Connecting…');
+    $('peer-add').disabled = true;
+    fetch('/v1/peers', { method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ invite: invite }) })
+      .then(function (resp) {
+        if (resp.status === 401) { showAuth(true); note(out, 'err', 'This proxy requires an API key.'); return; }
+        return resp.json().catch(function () { return {}; }).then(function (j) {
+          if (!resp.ok) {
+            note(out, 'err', (j.error && j.error.message) || ('Error ' + resp.status));
+            return;
+          }
+          note(out, 'ok', 'Connected to peer ' + (j.fingerprint || '') + '.');
+          $('peer-invite').value = '';
+          refresh();
+        });
+      })
+      .catch(function (e) { note(out, 'err', 'Request failed: ' + e.message); })
+      .then(function () { $('peer-add').disabled = false; });
   }
-}
 
-$('trust-toggle').addEventListener('click', () => {
-  trustEdit({ action: 'set_default', allow: !trustDefaultAllow });
-});
-$('trust-grants').addEventListener('click', (e) => {
-  const peer = e.target && e.target.getAttribute && e.target.getAttribute('data-revoke-peer');
-  if (!peer) return;
-  if (!confirm('Revoke all access for this peer?')) return;
-  trustEdit({ action: 'revoke', peer });
-});
+  $('peer-add').addEventListener('click', addPeer);
+  $('peer-invite').addEventListener('keydown', function (e) { if (e.key === 'Enter') addPeer(); });
 
-// ── Poll loop ──
-// Self-scheduling rather than setInterval so a slow response delays the next
-// poll instead of stacking requests behind it, and a hidden tab stops polling
-// altogether instead of talking to the proxy forever in the background.
-let timer = null;
+  $('invite-show').addEventListener('click', function () {
+    var out = $('invite-out');
+    out.classList.remove('hide');
+    note(out, 'muted', 'Generating…');
+    fetch('/v1/invite', { method: 'POST', headers: jsonHeaders(), body: '{}' })
+      .then(function (resp) {
+        if (resp.status === 401) { showAuth(true); note(out, 'err', 'This proxy requires an API key.'); return; }
+        return resp.json().catch(function () { return {}; }).then(function (j) {
+          if (!resp.ok) {
+            note(out, 'err', (j.error && j.error.message) || ('Error ' + resp.status));
+            return;
+          }
+          out.className = 'note';
+          out.innerHTML = 'Share this with the node you want to connect (advertises ' +
+            esc(j.addr) + '):<span class="invite-code">' + esc(j.invite) + '</span>';
+        });
+      })
+      .catch(function (e) { note(out, 'err', 'Request failed: ' + e.message); });
+  });
 
-function schedule(fn, ms) { return setTimeout(fn, ms); }
+  $('peer-admin').addEventListener('click', function (e) {
+    var btn = e.target.closest && e.target.closest('[data-remove-peer]');
+    if (!btn) return;
+    var fp = btn.getAttribute('data-remove-peer');
+    if (!confirm('Disconnect and forget peer ' + fp + '?')) return;
+    var out = $('peer-add-out');
+    out.classList.remove('hide');
+    btn.disabled = true;
+    fetch('/v1/peers/' + encodeURIComponent(fp), { method: 'DELETE', headers: authHeaders() })
+      .then(function (resp) {
+        if (resp.status === 401) { showAuth(true); return; }
+        // A rejected removal used to look exactly like a successful one: the
+        // row came back on the next refresh with nothing to explain why.
+        if (!resp.ok) {
+          return resp.json().catch(function () { return {}; }).then(function (j) {
+            note(out, 'err', (j.error && j.error.message) || ('Could not remove peer (status ' + resp.status + ')'));
+            btn.disabled = false;
+          });
+        }
+        note(out, 'ok', 'Removed peer ' + fp + '.');
+        refresh();
+      })
+      .catch(function (err) {
+        note(out, 'err', 'Could not remove peer: ' + err.message);
+        btn.disabled = false;
+      });
+  });
 
-async function tick() {
-  if (!document.hidden) { await refresh(); }
-  timer = schedule(tick, 3000);
-}
+  // ── Settings: trust ───────────────────────────────────────────────────
 
-async function tickTrust() {
-  if (!document.hidden) { await refreshTrust(); }
-  schedule(tickTrust, 5000);
-}
+  var trustDefaultAllow = true;
 
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) { refresh(); refreshTrust(); }
-});
+  function refreshTrust() {
+    return fetch('/v1/trust', { headers: authHeaders() }).then(function (resp) {
+      if (!resp.ok) { $('trust-card').style.display = 'none'; return; }
+      return resp.json().then(function (p) {
+        $('trust-card').style.display = '';
+        trustDefaultAllow = !!p.default_allow;
+        var d = $('trust-default');
+        d.className = 'tag ' + (trustDefaultAllow ? 'warn' : 'ok');
+        d.textContent = trustDefaultAllow ? 'ungranted peers allowed' : 'ungranted peers denied';
+        var grants = p.grants || [];
+        if (!grants.length) {
+          paint($('trust-grants'), '<div class="empty"><p class="empty-t">No per-peer grants</p>' +
+            '<p class="empty-h">Every peer is judged by the default above.</p></div>');
+          return;
+        }
+        paint($('trust-grants'), table([
+          { label: 'Peer', cell: function (g) {
+              return '<span class="mono" style="color:var(--muted)">' + esc((g.peer || '').slice(0, 16)) + '…</span>';
+            } },
+          { label: 'Models', cell: function (g) {
+              return (g.models && g.models.length)
+                ? '<span class="mono">' + esc(g.models.join(', ')) + '</span>'
+                : '<span class="tag bad">deny-all</span>';
+            } },
+          { label: 'Rate', hide: true, cell: function (g) {
+              return g.rate_per_minute != null
+                ? '<span class="tag mono">' + esc(g.rate_per_minute) + '/min</span>'
+                : '<span style="color:var(--muted)">none</span>';
+            } },
+          { label: 'Note', hide: true, cell: function (g) {
+              return g.note ? esc(g.note) : '<span style="color:var(--muted)">&mdash;</span>';
+            } },
+          { label: '', cell: function (g) {
+              return '<button type="button" class="ghost mini" data-revoke-peer="' + esc(g.peer) + '">Revoke</button>';
+            } },
+        ], grants));
+      });
+    }).catch(function () { $('trust-card').style.display = 'none'; });
+  }
 
-tick();
-tickTrust();
+  function trustEdit(payload) {
+    var out = $('trust-out');
+    out.classList.remove('hide');
+    note(out, 'muted', 'Applying…');
+    fetch('/v1/trust', { method: 'POST', headers: jsonHeaders(), body: JSON.stringify(payload) })
+      .then(function (resp) {
+        if (resp.status === 401) { showAuth(true); note(out, 'err', 'This proxy requires an API key.'); return; }
+        return resp.json().catch(function () { return {}; }).then(function (j) {
+          if (!resp.ok) {
+            note(out, 'err', (j.error && j.error.message) || ('Error ' + resp.status));
+            return;
+          }
+          note(out, 'ok', 'Trust policy updated.');
+          refreshTrust();
+        });
+      })
+      .catch(function (e) { note(out, 'err', 'Request failed: ' + e.message); });
+  }
+
+  $('trust-toggle').addEventListener('click', function () {
+    trustEdit({ action: 'set_default', allow: !trustDefaultAllow });
+  });
+  $('trust-grants').addEventListener('click', function (e) {
+    var btn = e.target.closest && e.target.closest('[data-revoke-peer]');
+    if (!btn) return;
+    if (!confirm('Revoke all access for this peer?')) return;
+    trustEdit({ action: 'revoke', peer: btn.getAttribute('data-revoke-peer') });
+  });
+
+  // ── Poll loop ─────────────────────────────────────────────────────────
+  // Self-scheduling rather than a fixed interval, so a slow response delays
+  // the next poll instead of stacking requests behind it, and a hidden tab
+  // stops polling altogether instead of talking to the proxy in the
+  // background forever.
+
+  function tick() {
+    var wait = document.hidden ? Promise.resolve() : refresh();
+    wait.then(function () { setTimeout(tick, 3000); });
+  }
+
+  function tickTrust() {
+    var wait = document.hidden ? Promise.resolve() : refreshTrust();
+    wait.then(function () { setTimeout(tickTrust, 6000); });
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) { refresh(); refreshTrust(); }
+  });
+
+  // ── Start ─────────────────────────────────────────────────────────────
+
+  var hash = (location.hash || '').replace('#', '');
+  showView(hash === 'mesh' || hash === 'settings' ? hash : 'chat');
+  renderRail();
+  renderThread();
+  autoGrow();
+  tick();
+  tickTrust();
+})();
