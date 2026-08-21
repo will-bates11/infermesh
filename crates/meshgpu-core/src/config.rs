@@ -164,6 +164,11 @@ pub struct TimeoutsConfig {
     /// Timeout for the `meshgpu status` CLI request in seconds.
     #[serde(default = "default_status_cli_secs")]
     pub status_cli_secs: u64,
+    /// How often a node re-reads its backend's model list and, if it changed,
+    /// pushes the new list to connected peers. Bounds how long a model pulled
+    /// onto this node stays invisible to the rest of the mesh.
+    #[serde(default = "default_capability_refresh_secs")]
+    pub capability_refresh_secs: u64,
 }
 
 /// Optional API key authentication for the HTTP proxy.
@@ -299,12 +304,17 @@ fn default_status_cli_secs() -> u64 {
     5
 }
 
+fn default_capability_refresh_secs() -> u64 {
+    30
+}
+
 impl Default for TimeoutsConfig {
     fn default() -> Self {
         Self {
             ollama_request_secs: default_ollama_request_secs(),
             peer_connect_secs: default_peer_connect_secs(),
             status_cli_secs: default_status_cli_secs(),
+            capability_refresh_secs: default_capability_refresh_secs(),
         }
     }
 }

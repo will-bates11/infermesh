@@ -659,9 +659,67 @@ impl Mesh {
     }
 
     /// Update our capabilities (e.g., after querying Ollama for models).
-    pub async fn update_capabilities(&self, models: Vec<ModelCapability>) {
+    /// Returns true when the list actually changed, so a caller holding an
+    /// `Arc` can decide whether a push to peers is warranted.
+    pub async fn update_capabilities(&self, models: Vec<ModelCapability>) -> bool {
         let mut caps = self.our_capabilities.write().await;
+        let changed = caps.models != models;
         caps.models = models;
+        changed
+    }
+
+    /// Replace the stored capabilities of an already-connected peer.
+    ///
+    /// Deliberately preserves the existing `ConnectedPeer` rather than
+    /// rebuilding it: `metrics` is an `Arc<PeerMetrics>` carrying the peer's
+    /// latency, failure, and score history, and inserting a fresh peer on
+    /// every refresh would silently reset the scorer.
+    ///
+    /// Returns false if the peer is not connected.
+    pub async fn update_peer_capabilities(
+        &self,
+        key: &[u8; 32],
+        capabilities: CapabilityMessage,
+    ) -> bool {
+        let mut guard = self.peers.write().await;
+        let Some(existing) = guard.get(key) else {
+            return false;
+        };
+        let mut refreshed = existing.clone();
+        refreshed.capabilities = capabilities;
+        let mut map = (**guard).clone();
+        map.insert(*key, refreshed);
+        *guard = Arc::new(map);
+        true
+    }
+
+    /// Re-exchange capabilities with every connected peer.
+    ///
+    /// The exchange is symmetric, so one round trip refreshes both directions:
+    /// the peer learns our current models and we learn theirs. Each peer is
+    /// handled on its own task so one slow or dead peer cannot stall the rest.
+    pub async fn broadcast_capabilities(self: &Arc<Self>) {
+        let our_caps = self.our_capabilities.read().await.clone();
+        for (key, peer) in self.peers_snapshot().await.iter() {
+            let (key, conn, caps) = (*key, peer.connection.clone(), our_caps.clone());
+            let name = peer.capabilities.node_name.clone();
+            let mesh = Arc::clone(self);
+            tokio::spawn(async move {
+                match peer::exchange_capabilities(&conn, &caps).await {
+                    Ok(peer_caps) => {
+                        let models = peer_caps.models.len();
+                        if mesh.update_peer_capabilities(&key, peer_caps).await {
+                            tracing::debug!(peer = %name, models, "refreshed peer capabilities");
+                        }
+                    }
+                    // A peer that is going away will fail here; the health
+                    // monitor owns eviction, so this only logs.
+                    Err(e) => {
+                        tracing::debug!(peer = %name, error = %e, "capability refresh failed")
+                    }
+                }
+            });
+        }
     }
 
     /// Get the local endpoint's address.
@@ -823,6 +881,40 @@ impl Mesh {
         }
     }
 
+    /// Answer a capability push on an established connection and store the
+    /// peer's refreshed list.
+    ///
+    /// Distinct from the connect-time path, which *registers* a new peer. Here
+    /// the peer is already known, so only its capabilities are replaced and its
+    /// metrics survive. A push from a connection whose identity cannot be read
+    /// is answered but not stored, matching how the relay path treats an
+    /// unverifiable peer.
+    async fn handle_capability_refresh(
+        self: &Arc<Self>,
+        connection: &Connection,
+        send: quinn::SendStream,
+        data: &[u8],
+    ) {
+        let our_caps = self.our_capabilities.read().await.clone();
+        let peer_caps = match peer::handle_capability_exchange_data(send, data, &our_caps).await {
+            Ok(caps) => caps,
+            Err(e) => {
+                crate::prom::CAPABILITY_EXCHANGE_FAILURES.inc();
+                tracing::debug!(error = %e, "capability refresh exchange failed");
+                return;
+            }
+        };
+        let Some(key) = connection_peer_key(connection) else {
+            tracing::debug!("ignoring capability refresh from an unverifiable peer");
+            return;
+        };
+        let name = peer_caps.node_name.clone();
+        let models = peer_caps.models.len();
+        if self.update_peer_capabilities(&key, peer_caps).await {
+            tracing::debug!(peer = %name, models, "applied capability refresh from peer");
+        }
+    }
+
     /// Run `accept_bi` on a connection we opened outbound, dispatching pushed
     /// streams (relay / directory / punch hint) exactly like the inbound path
     /// via [`dispatch_control_or_relay`]. This is what lets a node serve relay
@@ -846,14 +938,15 @@ impl Mesh {
                                     return;
                                 }
                             };
-                            // A capability push on a connection we dialed is
-                            // redundant (the peer was registered when we
-                            // connected), so ignore it. Relay / directory /
-                            // punch-hint streams are served exactly as on the
-                            // inbound path so relay works in both directions.
+                            // A capability push on a connection we dialed is a
+                            // refresh: the peer's model list changed since the
+                            // exchange at connect time. Answer with ours and
+                            // store theirs, otherwise our view of that peer
+                            // stays frozen for the life of the connection.
                             if matches!(kind, StreamKind::Capability) {
-                                drop(send);
-                                tracing::debug!("ignoring capability push on outbound connection",);
+                                mesh_clone
+                                    .handle_capability_refresh(&conn_clone, send, &data)
+                                    .await;
                                 return;
                             }
                             mesh_clone
@@ -1031,6 +1124,21 @@ impl Mesh {
                             if !matches!(kind, StreamKind::Capability) {
                                 mesh_clone
                                     .dispatch_control_or_relay(&conn_clone, send, kind, &data)
+                                    .await;
+                                return;
+                            }
+
+                            // A capability stream from a peer we already track
+                            // is a refresh, not a new registration. Routing it
+                            // through the registration path below would build a
+                            // fresh ConnectedPeer and reset that peer's metrics,
+                            // wiping its latency and failure history from the
+                            // scorer on every refresh.
+                            if let Some(key) = connection_peer_key(&conn_clone)
+                                && mesh_clone.peers_snapshot().await.contains_key(&key)
+                            {
+                                mesh_clone
+                                    .handle_capability_refresh(&conn_clone, send, &data)
                                     .await;
                                 return;
                             }
