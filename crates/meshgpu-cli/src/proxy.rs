@@ -272,6 +272,10 @@ pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Route
             get(handlers::dashboard::dashboard_css),
         )
         .route("/dashboard/app.js", get(handlers::dashboard::dashboard_js))
+        .route(
+            "/dashboard/md.js",
+            get(handlers::dashboard::dashboard_md_js),
+        )
         .merge(api_routes)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn(metrics_middleware))
