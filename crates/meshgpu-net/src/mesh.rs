@@ -3,7 +3,7 @@ use crate::peer;
 use crate::peers_file::{PeersFile, SavedPeer};
 use crate::relay;
 use crate::transport;
-use meshgpu_core::capability::{CapabilityMessage, ModelCapability};
+use meshgpu_core::capability::{CapabilityMessage, ModelCapability, ReachableModel};
 use meshgpu_core::translate::models_match;
 use meshgpu_crypto::certs::NodeCert;
 use meshgpu_crypto::identity::NodeIdentity;
@@ -68,6 +68,15 @@ pub struct Mesh {
     /// answers from this registry. When None, directory streams are
     /// refused with a log line.
     directory_registry: Option<Arc<crate::directory::DirectoryRegistry>>,
+    /// How many forward hops a relay request may take beyond the first.
+    /// Bounds both the advertised reachable set and the forward budget, so a
+    /// wide mesh cannot turn into unbounded advertisement or an endless chain
+    /// of forwards.
+    max_relay_hops: u8,
+    /// The advertisement we last pushed. Our reachable set changes whenever a
+    /// peer connects or leaves, not only when our own models change, so
+    /// comparing the whole advertisement is what catches those.
+    last_advertised: Mutex<Option<CapabilityMessage>>,
     /// Authorization policy applied to incoming relay requests. Defaults
     /// to allow-all so upgrading nodes do not silently lock out their
     /// existing LAN peers; operators harden by editing `trust.toml`,
@@ -182,6 +191,11 @@ fn connection_peer_key(conn: &Connection) -> Option<[u8; 32]> {
             certs.first().and_then(NodeCert::extract_public_key)
         })
 }
+
+/// Default forward budget. Two hops is what a hub-and-spoke mesh needs for
+/// one spoke to reach another through the hub, and stopping there keeps the
+/// blast radius of a misbehaving forwarder small.
+pub const DEFAULT_MAX_RELAY_HOPS: u8 = 2;
 
 /// Whether an address is one a remote rendezvous must never steer us
 /// toward dialing: loopback, unspecified, or link-local. Private LAN
@@ -520,6 +534,9 @@ impl Mesh {
             accepting_requests: true,
             version: meshgpu_core::capability::PROTOCOL_VERSION,
             listen_port,
+            // Filled in per send by `outbound_capabilities`, since what we can
+            // reach depends on who is connected at that moment.
+            reachable: Vec::new(),
         };
 
         let peers: Arc<RwLock<PeerTable>> = Arc::new(RwLock::new(Arc::new(HashMap::new())));
@@ -552,6 +569,8 @@ impl Mesh {
             score_weights,
             saver,
             directory_registry: None,
+            max_relay_hops: DEFAULT_MAX_RELAY_HOPS,
+            last_advertised: Mutex::new(None),
             trust_policy: PlRwLock::new(
                 trust_policy
                     .unwrap_or_else(|| Arc::new(meshgpu_core::trust::TrustPolicy::allow_all())),
@@ -693,13 +712,95 @@ impl Mesh {
         true
     }
 
+    /// Our advertisement as it should go out right now: the stored
+    /// capabilities plus a freshly computed reachable set.
+    ///
+    /// Computed per send rather than stored, because what we can reach is a
+    /// function of who is currently connected and changes without our own
+    /// model list changing at all.
+    pub async fn outbound_capabilities(&self) -> CapabilityMessage {
+        let mut caps = self.our_capabilities.read().await.clone();
+        caps.reachable = self.compute_reachable(&caps).await;
+        caps
+    }
+
+    /// Models we cannot serve ourselves but can reach through a peer.
+    ///
+    /// A peer's own models are one hop away; anything that peer can reach is
+    /// one further. Entries at or beyond `max_relay_hops` are dropped, so the
+    /// advertisement stays bounded and cannot grow without limit as the mesh
+    /// widens. Locally served models are excluded: advertising a detour to
+    /// something we serve directly would only invite a pointless extra hop.
+    async fn compute_reachable(&self, ours: &CapabilityMessage) -> Vec<ReachableModel> {
+        let local: HashSet<&str> = ours.models.iter().map(|m| m.name.as_str()).collect();
+        // Keep the shortest known route per model name.
+        let mut best: HashMap<String, ReachableModel> = HashMap::new();
+
+        for peer in self.peers_snapshot().await.values() {
+            let via = peer.capabilities.node_name.clone();
+            let direct = peer
+                .capabilities
+                .models
+                .iter()
+                .map(|m| (m.name.clone(), 1u8));
+            let indirect = peer
+                .capabilities
+                .reachable
+                .iter()
+                .map(|r| (r.name.clone(), r.hops.saturating_add(1)));
+
+            for (name, hops) in direct.chain(indirect) {
+                if hops > self.max_relay_hops || local.contains(name.as_str()) {
+                    continue;
+                }
+                let entry = best.entry(name.clone()).or_insert(ReachableModel {
+                    name,
+                    via: via.clone(),
+                    hops,
+                });
+                if hops < entry.hops {
+                    entry.hops = hops;
+                    entry.via = via.clone();
+                }
+            }
+        }
+
+        let mut out: Vec<ReachableModel> = best.into_values().collect();
+        // Deterministic order so an unchanged mesh produces an unchanged
+        // advertisement, which the change detection in update_capabilities and
+        // the refresh push both rely on.
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Re-advertise to peers if what we would advertise has changed.
+    ///
+    /// Covers both halves of staleness: our own model list changing, and our
+    /// reachable set changing because a peer joined or left. Returns whether a
+    /// push happened, which is mostly useful for logging.
+    pub async fn broadcast_capabilities_if_changed(self: &Arc<Self>) -> bool {
+        let caps = self.outbound_capabilities().await;
+        {
+            let mut last = self.last_advertised.lock().await;
+            let unchanged = last
+                .as_ref()
+                .is_some_and(|l| l.models == caps.models && l.reachable == caps.reachable);
+            if unchanged {
+                return false;
+            }
+            *last = Some(caps);
+        }
+        self.broadcast_capabilities().await;
+        true
+    }
+
     /// Re-exchange capabilities with every connected peer.
     ///
     /// The exchange is symmetric, so one round trip refreshes both directions:
     /// the peer learns our current models and we learn theirs. Each peer is
     /// handled on its own task so one slow or dead peer cannot stall the rest.
     pub async fn broadcast_capabilities(self: &Arc<Self>) {
-        let our_caps = self.our_capabilities.read().await.clone();
+        let our_caps = self.outbound_capabilities().await;
         for (key, peer) in self.peers_snapshot().await.iter() {
             let (key, conn, caps) = (*key, peer.connection.clone(), our_caps.clone());
             let name = peer.capabilities.node_name.clone();
@@ -745,7 +846,7 @@ impl Mesh {
             .await?;
         tracing::info!(addr = %invite.addr, "QUIC connection established");
 
-        let our_caps = self.our_capabilities.read().await.clone();
+        let our_caps = self.outbound_capabilities().await;
         let peer_caps = peer::exchange_capabilities(&connection, &our_caps)
             .await
             .map_err(|e| transport::TransportError::Tls(e.to_string()))?;
@@ -868,8 +969,20 @@ impl Mesh {
                     policy: Arc::clone(&self.trust_policy.read()),
                     rate_limiter: Arc::clone(&self.rate_limiter),
                 };
-                if let Err(e) =
-                    relay::handle_relay_request_data(send, data, &self.backend, Some(&auth)).await
+                // Give the relay a way to forward on: this node may be the hub
+                // between two peers that cannot see each other.
+                let forward = relay::ForwardContext {
+                    self_key: self.identity.public_key_bytes(),
+                    forwarder: self.as_ref(),
+                };
+                if let Err(e) = relay::handle_relay_request_data(
+                    send,
+                    data,
+                    &self.backend,
+                    Some(&auth),
+                    Some(&forward),
+                )
+                .await
                 {
                     tracing::error!(error = %e, "error handling relay request");
                 }
@@ -895,7 +1008,7 @@ impl Mesh {
         send: quinn::SendStream,
         data: &[u8],
     ) {
-        let our_caps = self.our_capabilities.read().await.clone();
+        let our_caps = self.outbound_capabilities().await;
         let peer_caps = match peer::handle_capability_exchange_data(send, data, &our_caps).await {
             Ok(caps) => caps,
             Err(e) => {
@@ -983,6 +1096,9 @@ impl Mesh {
             self.connect_to_peer_inner(invite).await?;
         }
         self.save_peers().await;
+        // Dialing out widens what we can reach, which our existing peers need
+        // to know before they can route through us to the new one.
+        self.broadcast_capabilities_if_changed().await;
         Ok(())
     }
 
@@ -1144,7 +1260,7 @@ impl Mesh {
                             }
 
                             {
-                                let our_caps = mesh_clone.our_capabilities.read().await.clone();
+                                let our_caps = mesh_clone.outbound_capabilities().await;
                                 match peer::handle_capability_exchange_data(send, &data, &our_caps)
                                     .await
                                 {
@@ -1204,6 +1320,15 @@ impl Mesh {
                                         // Hot path: every new inbound peer would otherwise
                                         // serialize the whole peers file. Debounce instead.
                                         mesh_clone.request_save();
+
+                                        // A new peer changes what we can reach,
+                                        // so our existing peers' view of the
+                                        // mesh is now stale. Spawned so a slow
+                                        // push cannot hold up this accept loop.
+                                        let advertiser = Arc::clone(&mesh_clone);
+                                        tokio::spawn(async move {
+                                            advertiser.broadcast_capabilities_if_changed().await;
+                                        });
                                     }
                                     Err(e) => {
                                         crate::prom::CAPABILITY_EXCHANGE_FAILURES.inc();
@@ -1286,6 +1411,39 @@ impl Mesh {
         candidates.shuffle(&mut rand::rng());
         let weights = &self.score_weights;
         candidates.sort_by_key(|p| p.metrics.score_with_weights(weights));
+
+        // Fall back to peers that cannot serve the model themselves but can
+        // reach it, appended after every direct candidate. Ordering matters:
+        // a direct peer is always preferable to the same model an extra hop
+        // away, so an indirect route is only tried once the direct ones are
+        // exhausted, and only ever as a fallback rather than a preference.
+        let mut indirect: Vec<ConnectedPeer> = snapshot
+            .values()
+            .filter(|p| {
+                p.capabilities.accepting_requests
+                    && !candidates.iter().any(|c| c.public_key == p.public_key)
+                    && p.capabilities
+                        .reachable
+                        .iter()
+                        .any(|r| models_match(&r.name, model))
+            })
+            .cloned()
+            .collect();
+        indirect.shuffle(&mut rand::rng());
+        indirect.sort_by_key(|p| {
+            // Nearest first, then by score, so a two-hop route is not chosen
+            // over a one-hop one just because the far peer looks faster.
+            let hops = p
+                .capabilities
+                .reachable
+                .iter()
+                .filter(|r| models_match(&r.name, model))
+                .map(|r| r.hops)
+                .min()
+                .unwrap_or(u8::MAX);
+            (hops, p.metrics.score_with_weights(weights))
+        });
+        candidates.extend(indirect);
         candidates
     }
 
@@ -1307,9 +1465,24 @@ impl Mesh {
     pub async fn all_mesh_models(&self) -> Vec<(String, String)> {
         let snapshot = self.peers_snapshot().await;
         let mut models = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for peer in snapshot.values() {
             for model in &peer.capabilities.models {
-                models.push((model.name.clone(), peer.capabilities.node_name.clone()));
+                if seen.insert(model.name.clone()) {
+                    models.push((model.name.clone(), peer.capabilities.node_name.clone()));
+                }
+            }
+        }
+        // Models no peer serves directly but one can reach. Listed after the
+        // direct ones and only when nothing closer offers them, so the entry
+        // names the peer a request would actually be sent to. Without this a
+        // model that routing can reach is invisible on /v1/status, which reads
+        // as the request being impossible rather than indirect.
+        for peer in snapshot.values() {
+            for reachable in &peer.capabilities.reachable {
+                if seen.insert(reachable.name.clone()) {
+                    models.push((reachable.name.clone(), peer.capabilities.node_name.clone()));
+                }
             }
         }
         models
@@ -1371,6 +1544,28 @@ impl Mesh {
     /// Get the identity for invite code generation.
     pub fn identity(&self) -> &NodeIdentity {
         &self.identity
+    }
+
+    /// Build a relay header for a request this node originates, carrying
+    /// signed provenance and a forward budget.
+    ///
+    /// The signature is what lets a responder several hops away authorize this
+    /// node rather than whichever peer happened to carry the request, so every
+    /// originated request signs, not only ones expected to be forwarded. The
+    /// body must be the exact bytes that will be sent, because the signature
+    /// binds them.
+    pub fn signed_relay_header(
+        &self,
+        method: relay::RelayMethod,
+        stream: bool,
+        body: &[u8],
+    ) -> relay::RelayHeader {
+        relay::RelayHeader::new(method, stream).signed_by(
+            self.identity.signing_key(),
+            relay::now_unix(),
+            body,
+            self.max_relay_hops,
+        )
     }
 
     /// Snapshot the live trust policy for display or editing.
@@ -1856,5 +2051,43 @@ mod punch_guard_tests {
         assert!(!is_punch_target_forbidden_from_remote(&IpAddr::V4(
             Ipv4Addr::new(10, 0, 0, 9)
         )));
+    }
+}
+
+#[async_trait::async_trait]
+impl relay::RelayForwarder for Mesh {
+    /// Relay a request onward to a peer that can serve `model`.
+    ///
+    /// Candidates come from the same scorer the originator uses, so a
+    /// forwarded request lands on the peer this node would have picked for
+    /// itself. Each candidate already on the request's path is skipped: the
+    /// hop budget alone would stop a loop eventually, but only after burning a
+    /// round trip at every node in the cycle.
+    async fn forward(
+        &self,
+        header: &relay::RelayHeader,
+        body: &[u8],
+        model: &str,
+    ) -> Result<quinn::RecvStream, relay::RelayError> {
+        let mut last: Option<relay::RelayError> = None;
+        for peer in self.find_peers_for_model(model).await {
+            let hex = meshgpu_crypto::provenance::hex_encode(&peer.public_key);
+            if header.path.iter().any(|p| p == &hex) {
+                continue;
+            }
+            match relay::send_relay_request(&peer.connection, header, body).await {
+                Ok(recv) => return Ok(recv),
+                Err(e) => {
+                    tracing::debug!(
+                        peer = %peer.capabilities.node_name,
+                        error = %e,
+                        "forward candidate failed, trying the next",
+                    );
+                    last = Some(e);
+                }
+            }
+        }
+        Err(last
+            .unwrap_or_else(|| relay::RelayError::Upstream(format!("no peer can serve '{model}'"))))
     }
 }

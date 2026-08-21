@@ -87,6 +87,21 @@ pub fn infer_capabilities(name: &str, family: Option<&str>) -> Vec<String> {
     caps
 }
 
+/// A model a node can reach through a peer rather than serve itself.
+///
+/// This is what lets two spokes of a hub-and-spoke mesh use each other: the
+/// hub advertises each spoke's models as reachable, so the other spoke can see
+/// them and route through the hub instead of being cut off.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReachableModel {
+    pub name: String,
+    /// Display name of the next hop toward the model. Diagnostic only; routing
+    /// forwards to whichever connected peer advertised it.
+    pub via: String,
+    /// Distance from the advertising node. 1 means "a peer of mine serves it".
+    pub hops: u8,
+}
+
 /// A node's capability advertisement sent to peers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilityMessage {
@@ -107,6 +122,11 @@ pub struct CapabilityMessage {
     /// instead of the ephemeral remote socket port. None for legacy peers.
     #[serde(default)]
     pub listen_port: Option<u16>,
+    /// Models this node cannot serve itself but can reach through its own
+    /// peers. Empty for a peer that predates multi-hop routing, which simply
+    /// means nothing extra is reachable through it.
+    #[serde(default)]
+    pub reachable: Vec<ReachableModel>,
 }
 
 fn default_capability_kind() -> String {
@@ -135,6 +155,7 @@ mod tests {
             accepting_requests: true,
             version: PROTOCOL_VERSION,
             listen_port: Some(9990),
+            reachable: Vec::new(),
         };
         let json = serde_json::to_string(&msg).unwrap();
         let decoded: CapabilityMessage = serde_json::from_str(&json).unwrap();
@@ -156,6 +177,7 @@ mod tests {
             accepting_requests: false,
             version: PROTOCOL_VERSION,
             listen_port: None,
+            reachable: Vec::new(),
         };
         let json = serde_json::to_string(&msg).unwrap();
         let decoded: CapabilityMessage = serde_json::from_str(&json).unwrap();
@@ -204,6 +226,7 @@ mod tests {
             accepting_requests: true,
             version: PROTOCOL_VERSION,
             listen_port: None,
+            reachable: Vec::new(),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.len() > 64 * 1024, "expected oversized message");

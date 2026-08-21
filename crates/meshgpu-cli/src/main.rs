@@ -992,9 +992,11 @@ async fn run() -> Result<()> {
                             continue;
                         }
                     };
-                    if mesh_caps.update_capabilities(models).await {
-                        tracing::info!("local model list changed; pushing to peers");
-                        mesh_caps.broadcast_capabilities().await;
+                    mesh_caps.update_capabilities(models).await;
+                    // Covers both our own models changing and our reachable
+                    // set changing because the peer set moved underneath us.
+                    if mesh_caps.broadcast_capabilities_if_changed().await {
+                        tracing::info!("advertisement changed; pushed to peers");
                     }
                 }
             });

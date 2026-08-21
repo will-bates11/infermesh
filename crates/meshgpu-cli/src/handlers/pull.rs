@@ -3,7 +3,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use meshgpu_net::mesh::ConnectedPeer;
-use meshgpu_net::relay::{PullRequestBody, RelayHeader, RelayMethod, send_relay_request};
+use meshgpu_net::relay::{PullRequestBody, RelayMethod, send_relay_request};
 use serde::Deserialize;
 
 use crate::handlers::common::{
@@ -100,7 +100,7 @@ pub async fn pull_model(
         )
     })?;
 
-    let mut header = RelayHeader::new(RelayMethod::Pull, true);
+    let mut header = mesh.signed_relay_header(RelayMethod::Pull, true, &body);
     if let Some(id) = extract_request_id(&headers) {
         header = header.with_request_id(id);
     }
