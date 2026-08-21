@@ -113,18 +113,36 @@ pub static RELAY_FAILOVER_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     .expect("register meshgpu_mesh_relay_failover_total")
 });
 
-/// Most recent routing score per peer (lower is better), sampled as requests
-/// are routed. Lets the scorer be watched over time, not only at `/v1/status`.
+/// Current routing score per peer (lower is better), refreshed at scrape time
+/// from the live peer table. Lets the scorer be watched over time, not only at
+/// `/v1/status`.
+///
+/// This is deliberately *not* written at routing time. A score includes the
+/// peer's in-flight request penalty, so sampling it when a request is routed
+/// froze one decision's transient value into a gauge and left it there: after
+/// a burst of load the gauge could rank a healthy peer worse than a failing
+/// one, which is the opposite of what an operator needs to see. Refreshing on
+/// scrape keeps the gauge meaning "the peer's standing right now", which is
+/// what a gauge reads as.
 pub static PEER_ROUTING_SCORE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     prometheus::register_int_gauge_vec!(
         Opts::new(
             "meshgpu_mesh_peer_routing_score",
-            "Most recent routing score for a mesh peer (lower is better)",
+            "Current routing score for a mesh peer (lower is better)",
         ),
         &["peer"]
     )
     .expect("register meshgpu_mesh_peer_routing_score")
 });
+
+/// Replace the routing-score gauge with `scores`, dropping any peer no longer
+/// present so a disconnected peer's last score does not linger forever.
+pub fn publish_routing_scores<'a>(scores: impl IntoIterator<Item = (&'a str, i64)>) {
+    PEER_ROUTING_SCORE.reset();
+    for (peer, score) in scores {
+        PEER_ROUTING_SCORE.with_label_values(&[peer]).set(score);
+    }
+}
 
 /// Record one caller-side relay attempt against `peer`: bump its outcome
 /// counter and observe its round-trip duration. `outcome` is one of
@@ -139,11 +157,6 @@ pub fn record_peer_relay(peer: &str, outcome: &str, elapsed_secs: f64) {
 /// Count one relay attempt that was made only because an earlier peer failed.
 pub fn record_failover() {
     RELAY_FAILOVER_TOTAL.inc();
-}
-
-/// Publish the current routing score for `peer`.
-pub fn set_peer_routing_score(peer: &str, score: i64) {
-    PEER_ROUTING_SCORE.with_label_values(&[peer]).set(score);
 }
 
 #[cfg(test)]
@@ -212,17 +225,42 @@ mod tests {
         assert_eq!(RELAY_FAILOVER_TOTAL.get(), before + 1);
     }
 
+    /// Peer labels currently exported by the routing-score gauge.
+    #[cfg(test)]
+    fn exported_score_peers() -> Vec<String> {
+        use prometheus::core::Collector;
+        Collector::collect(&*PEER_ROUTING_SCORE)
+            .iter()
+            .flat_map(|mf| mf.get_metric().to_vec())
+            .flat_map(|m| m.get_label().to_vec())
+            .map(|l| l.value().to_string())
+            .collect()
+    }
+
+    /// One test rather than several, because the gauge is process-global and
+    /// `publish_routing_scores` resets the whole vec, so parallel tests
+    /// touching it would clobber each other.
     #[test]
-    fn routing_score_gauge_tracks_last_value() {
-        set_peer_routing_score("node-score", 42);
+    fn publish_routing_scores_replaces_the_exported_set() {
+        publish_routing_scores([("gone-peer", 123), ("kept-peer", 900)]);
         assert_eq!(
-            PEER_ROUTING_SCORE.with_label_values(&["node-score"]).get(),
-            42
+            PEER_ROUTING_SCORE.with_label_values(&["gone-peer"]).get(),
+            123
         );
-        set_peer_routing_score("node-score", 7);
+        assert!(exported_score_peers().iter().any(|l| l == "gone-peer"));
+
+        // Republishing reflects new values rather than accumulating, and drops
+        // a peer that went away so its last score does not linger forever.
+        publish_routing_scores([("kept-peer", 5)]);
         assert_eq!(
-            PEER_ROUTING_SCORE.with_label_values(&["node-score"]).get(),
-            7
+            PEER_ROUTING_SCORE.with_label_values(&["kept-peer"]).get(),
+            5
         );
+        let labels = exported_score_peers();
+        assert!(
+            !labels.iter().any(|l| l == "gone-peer"),
+            "stale peer label survived a republish: {labels:?}"
+        );
+        assert!(labels.iter().any(|l| l == "kept-peer"));
     }
 }

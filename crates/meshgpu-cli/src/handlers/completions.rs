@@ -342,7 +342,6 @@ async fn handle_mesh_completion(
 
         let node = peer.capabilities.node_name.as_str();
         let score = peer.metrics.score();
-        meshgpu_net::prom::set_peer_routing_score(node, score as i64);
         tracing::info!(
             model = %req.model,
             peer = %node,
@@ -434,6 +433,7 @@ async fn try_mesh_completion_peer(
         // so a peer that opens the relay stream but yields nothing becomes a
         // failover-able Err instead of a broken SSE stream. See the chat
         // handler for the full rationale.
+        let peer_name = peer.capabilities.node_name.clone();
         let mut seed_buf = vec![0u8; 8192];
         let seed = match recv.read(&mut seed_buf).await {
             Ok(Some(n)) if n > 0 => seed_buf[..n].to_vec(),
@@ -552,16 +552,34 @@ async fn try_mesh_completion_peer(
                     Ok(Some(n)) => buffer.extend_from_slice(&raw_buf[..n]),
                     Ok(None) => break,
                     Err(e) => {
+                        use meshgpu_net::relay::RelayResetKind;
                         let (msg, ty) = match meshgpu_net::relay::classify_read_error(&e) {
-                            Some(meshgpu_net::relay::RelayDenialKind::Denied) => (
-                                "Peer denied this request (trust policy)".to_string(),
+                            Some(RelayResetKind::Denied) => (
+                                format!("Peer '{peer_name}' denied this request (trust policy)"),
                                 "permission_denied",
                             ),
-                            Some(meshgpu_net::relay::RelayDenialKind::RateLimited) => (
-                                "Peer rate-limited this request".to_string(),
+                            Some(RelayResetKind::RateLimited) => (
+                                format!("Peer '{peer_name}' rate-limited this request"),
                                 "rate_limit_exceeded",
                             ),
-                            None => (format!("Stream error: {e}"), "stream_error"),
+                            Some(RelayResetKind::UpstreamFailed) => (
+                                format!(
+                                    "Peer '{peer_name}' could not serve this request: \
+                                     its backend failed"
+                                ),
+                                "mesh_error",
+                            ),
+                            Some(RelayResetKind::BadRequest) => (
+                                format!(
+                                    "Peer '{peer_name}' rejected this request as malformed \
+                                     or unsupported"
+                                ),
+                                "mesh_error",
+                            ),
+                            None => (
+                                format!("Stream error from peer '{peer_name}': {e}"),
+                                "stream_error",
+                            ),
                         };
                         let err_payload = serde_json::json!({
                             "error": {"message": msg, "type": ty}
@@ -584,7 +602,7 @@ async fn try_mesh_completion_peer(
         let data = recv
             .read_to_end(MAX_RELAY_RESPONSE_BYTES)
             .await
-            .map_err(|e| map_relay_read_to_end_error(&e))?;
+            .map_err(|e| map_relay_read_to_end_error(&peer.capabilities.node_name, &e))?;
 
         let ollama_resp: OllamaGenerateResponse = serde_json::from_slice(&data).map_err(|e| {
             oai_error(
