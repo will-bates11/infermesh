@@ -73,7 +73,15 @@ pub async fn create_invite(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let expires_at = now + expires_hours * 3600;
+    let expires_at =
+        meshgpu_crypto::invite::expiry_from_hours(now, expires_hours).map_err(|e| {
+            oai_error(
+                StatusCode::BAD_REQUEST,
+                e.to_string(),
+                "invalid_request_error",
+                None,
+            )
+        })?;
 
     let invite = InviteData {
         addr: advertise,

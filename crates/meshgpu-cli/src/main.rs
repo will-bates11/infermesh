@@ -1058,10 +1058,12 @@ async fn run() -> Result<()> {
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
+                let expires_at = meshgpu_crypto::invite::expiry_from_hours(now, expires_hours)
+                    .context("invalid --expires-hours")?;
                 let invite = InviteData {
                     addr: advertise_addr,
                     public_key: identity.public_key_bytes(),
-                    expires_at: Some(now + expires_hours * 3600),
+                    expires_at: Some(expires_at),
                     via_rendezvous,
                 };
 
