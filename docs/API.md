@@ -112,7 +112,7 @@ meshgpu_mesh_peer_relay_duration_seconds_bucket{peer="node-b",le="1"} 11
 # TYPE meshgpu_mesh_relay_failover_total counter
 meshgpu_mesh_relay_failover_total 3
 
-# HELP meshgpu_mesh_peer_routing_score Most recent routing score for a peer (lower is better)
+# HELP meshgpu_mesh_peer_routing_score Current routing score for a peer (lower is better)
 # TYPE meshgpu_mesh_peer_routing_score gauge
 meshgpu_mesh_peer_routing_score{peer="node-b"} 120
 meshgpu_mesh_peer_routing_score{peer="node-c"} 640
@@ -121,6 +121,14 @@ meshgpu_mesh_peer_routing_score{peer="node-c"} 640
 Outcome labels on `meshgpu_mesh_peer_relay_total` are `success`, `failure`,
 `timeout`, `denied` (peer trust policy rejected the request), and
 `rate_limited` (peer quota exhausted).
+
+`meshgpu_mesh_peer_routing_score` is read from the live peer table when
+`/metrics` is scraped, so it reflects each peer's standing at that moment and
+a peer that has disconnected drops out rather than leaving a stale score
+behind. It is deliberately not sampled per request: a score includes the
+peer's in-flight penalty, so recording it at routing time froze one decision's
+transient value into the gauge and could rank a healthy peer worse than a
+failing one.
 
 ---
 
@@ -154,6 +162,24 @@ List all available models - both local (from Ollama) and remote (from mesh peers
 - `owned_by: "mesh:<node_name>"` - Model is available on a mesh peer.
 
 **Error:** `503 Service Unavailable` if Ollama is unreachable and no mesh models are available.
+
+---
+
+## Mesh relay errors
+
+When a request is served by a mesh peer rather than locally, a failure on the
+peer's side is reported with the cause rather than as a generic read error.
+The peer resets the relay stream with a code that the caller decodes:
+
+| Cause | Status | Message shape |
+|---|---|---|
+| Peer's trust policy refused the request | `403` | `Peer '<node>' denied this request (trust policy)` |
+| Peer's per-peer quota exhausted | `429` | `Peer '<node>' rate-limited this request` |
+| Peer reachable but its own backend failed | `502` | `Peer '<node>' could not serve this request: its backend failed` |
+| Peer rejected the request as malformed | `502` | `Peer '<node>' rejected this request as malformed or unsupported` |
+
+A peer running a build that predates these codes closes the stream without
+one, which still falls back to a generic `502` naming the peer.
 
 ---
 
