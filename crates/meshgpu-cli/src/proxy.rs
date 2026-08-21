@@ -264,7 +264,14 @@ pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Route
         // The dashboard page itself is static and unauthenticated (it holds no
         // secrets); the `/v1/status` data it fetches stays behind the API-key
         // auth layer, and the page prompts for the key when it gets a 401.
+        // Its script and stylesheet are separate routes so the page can carry
+        // a `script-src 'self'` policy with no inline-script exemption.
         .route("/dashboard", get(handlers::dashboard::dashboard))
+        .route(
+            "/dashboard/app.css",
+            get(handlers::dashboard::dashboard_css),
+        )
+        .route("/dashboard/app.js", get(handlers::dashboard::dashboard_js))
         .merge(api_routes)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn(metrics_middleware))
