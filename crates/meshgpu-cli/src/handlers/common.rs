@@ -26,59 +26,68 @@ pub fn oai_error(
     )
 }
 
-/// Translate a quinn `ReadToEndError` (the variant used by non-streaming
-/// embed / chat / completions handlers) into an OpenAI-format error,
-/// surfacing the relay denial reset codes as 403/429 instead of 502.
-pub fn map_relay_read_to_end_error(e: &meshgpu_net::relay::ReadToEndError) -> OaiErrorResponse {
-    use meshgpu_net::relay::RelayDenialKind;
-    match meshgpu_net::relay::classify_read_to_end_error(e) {
-        Some(RelayDenialKind::Denied) => oai_error(
+/// Build the OpenAI-format error for a relay stream reset by `peer`.
+///
+/// `kind` is `None` when the stream failed without a recognized reset code,
+/// which is the pre-#103 shape and now means either a genuinely unexpected
+/// read error or a peer too old to send a code.
+pub fn relay_reset_error(
+    peer: &str,
+    kind: Option<meshgpu_net::relay::RelayResetKind>,
+    detail: impl std::fmt::Display,
+) -> OaiErrorResponse {
+    use meshgpu_net::relay::RelayResetKind;
+    match kind {
+        Some(RelayResetKind::Denied) => oai_error(
             StatusCode::FORBIDDEN,
-            "Peer denied this request (trust policy)",
+            format!("Peer '{peer}' denied this request (trust policy)"),
             "permission_denied",
             None,
         ),
-        Some(RelayDenialKind::RateLimited) => oai_error(
+        Some(RelayResetKind::RateLimited) => oai_error(
             StatusCode::TOO_MANY_REQUESTS,
-            "Peer rate-limited this request",
+            format!("Peer '{peer}' rate-limited this request"),
             "rate_limit_exceeded",
+            None,
+        ),
+        // The peer was reachable; its own inference backend is what failed.
+        // Saying so points the operator at the right machine instead of at
+        // the wire, which a bare read error used to do.
+        Some(RelayResetKind::UpstreamFailed) => oai_error(
+            StatusCode::BAD_GATEWAY,
+            format!("Peer '{peer}' could not serve this request: its backend failed"),
+            "mesh_error",
+            None,
+        ),
+        Some(RelayResetKind::BadRequest) => oai_error(
+            StatusCode::BAD_GATEWAY,
+            format!("Peer '{peer}' rejected this request as malformed or unsupported"),
+            "mesh_error",
             None,
         ),
         None => oai_error(
             StatusCode::BAD_GATEWAY,
-            format!("Error reading peer response: {e}"),
+            format!("Error reading response from peer '{peer}': {detail}"),
             "mesh_error",
             None,
         ),
     }
 }
 
+/// Translate a quinn `ReadToEndError` (the variant used by non-streaming
+/// embed / chat / completions handlers) into an OpenAI-format error.
+pub fn map_relay_read_to_end_error(
+    peer: &str,
+    e: &meshgpu_net::relay::ReadToEndError,
+) -> OaiErrorResponse {
+    relay_reset_error(peer, meshgpu_net::relay::classify_read_to_end_error(e), e)
+}
+
 /// Translate a quinn `ReadError` (the variant used when reading a streamed
-/// relay response chunk-by-chunk) into an OpenAI-format error, surfacing the
-/// relay denial reset codes as 403/429 instead of 502. The streaming twin of
+/// relay response chunk-by-chunk). The streaming twin of
 /// [`map_relay_read_to_end_error`].
-pub fn map_relay_read_error(e: &meshgpu_net::relay::ReadError) -> OaiErrorResponse {
-    use meshgpu_net::relay::RelayDenialKind;
-    match meshgpu_net::relay::classify_read_error(e) {
-        Some(RelayDenialKind::Denied) => oai_error(
-            StatusCode::FORBIDDEN,
-            "Peer denied this request (trust policy)",
-            "permission_denied",
-            None,
-        ),
-        Some(RelayDenialKind::RateLimited) => oai_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Peer rate-limited this request",
-            "rate_limit_exceeded",
-            None,
-        ),
-        None => oai_error(
-            StatusCode::BAD_GATEWAY,
-            format!("Error reading peer response: {e}"),
-            "mesh_error",
-            None,
-        ),
-    }
+pub fn map_relay_read_error(peer: &str, e: &meshgpu_net::relay::ReadError) -> OaiErrorResponse {
+    relay_reset_error(peer, meshgpu_net::relay::classify_read_error(e), e)
 }
 
 /// Classify a caller-side relay error's HTTP status into a metrics outcome

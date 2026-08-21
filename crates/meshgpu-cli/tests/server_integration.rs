@@ -2133,6 +2133,60 @@ async fn test_create_invite_rejects_overflowing_expiry() {
     meshgpu_crypto::invite::InviteData::decode(code).expect("invite must be redeemable");
 }
 
+/// #103: when the only peer that serves a model has a broken backend, the
+/// caller must be told the peer's backend failed, not handed a JSON parse
+/// error. Before the reset codes, the responder dropped the stream and this
+/// surfaced as "Invalid peer response: EOF while parsing a value at line 1
+/// column 0", which points at the wire rather than at the failing machine.
+#[tokio::test]
+async fn test_peer_backend_failure_is_reported_as_such() {
+    init_crypto();
+
+    // A has no local backend; B advertises "only-on-b" but 500s on every chat.
+    let broken_b = broken_ollama(vec!["only-on-b"]).await;
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{broken_b}")).await;
+
+    mesh_b
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            ..Default::default()
+        }])
+        .await;
+
+    let invite =
+        meshgpu_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    let proxy = serve_node_proxy(Arc::clone(&mesh_a), "node-a").await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "only-on-b",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 502);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let msg = body["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("backend failed"),
+        "error must say the peer's backend failed, got: {msg}"
+    );
+    assert!(
+        msg.contains("node-b"),
+        "error must name the failing peer, got: {msg}"
+    );
+    assert!(
+        !msg.contains("EOF while parsing"),
+        "the misleading parse error must be gone, got: {msg}"
+    );
+}
+
 /// #93: `DELETE /v1/peers/{fingerprint}` disconnects a peer at runtime.
 #[tokio::test]
 async fn test_remove_peer_disconnects_at_runtime() {
