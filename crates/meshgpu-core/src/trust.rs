@@ -103,6 +103,11 @@ pub enum TrustError {
         path: String,
         source: toml::de::Error,
     },
+    /// A grant's `peer` is not a 64-character hex key. The offending value is
+    /// deliberately not echoed: it is attacker-influenced text that would be
+    /// written straight to a terminal, and the index is enough to find it.
+    #[error("trust policy {path}: grant #{index} has an invalid peer key (expected 64 hex chars)")]
+    InvalidPeerKey { path: String, index: usize },
 }
 
 impl TrustPolicy {
@@ -146,10 +151,24 @@ impl TrustPolicy {
                 });
             }
         };
-        toml::from_str(&content).map_err(|source| TrustError::Parse {
+        let policy: Self = toml::from_str(&content).map_err(|source| TrustError::Parse {
             path: path.display().to_string(),
             source,
-        })
+        })?;
+        // `upsert_grant` validates keys on the API path, but a hand-edited or
+        // restored file bypasses that, and the value flows on to `/v1/trust`
+        // and into the dashboard. Reject the file rather than dropping the bad
+        // grant: an empty-models grant is a *revocation*, so silently skipping
+        // one would widen access instead of narrowing it.
+        for (index, grant) in policy.grants.iter().enumerate() {
+            if hex_decode_32(&grant.peer).is_none() {
+                return Err(TrustError::InvalidPeerKey {
+                    path: path.display().to_string(),
+                    index,
+                });
+            }
+        }
+        Ok(policy)
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -664,6 +683,60 @@ mod tests {
             TrustPolicy::load(dir.path()),
             Err(TrustError::Parse { .. })
         ));
+    }
+
+    #[test]
+    fn load_rejects_a_grant_whose_peer_is_not_hex() {
+        // The API path validates keys, but a hand-edited or restored file did
+        // not, and the value flows on to /v1/trust and into the dashboard.
+        // This exact payload broke out of an HTML attribute there.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            TrustPolicy::default_path(dir.path()),
+            "default_allow = true\n\n[[grants]]\npeer = \"aa\\\" onmouseover=\\\"alert(1)\"\nmodels = [\"*\"]\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            TrustPolicy::load(dir.path()),
+            Err(TrustError::InvalidPeerKey { index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn load_rejects_rather_than_skips_so_revocations_cannot_be_dropped() {
+        // Grant 0 is a valid revocation (empty models). Grant 1 is malformed.
+        // Skipping the bad one would keep the file loadable but must never be
+        // the behaviour, because skipping a *revocation* would widen access.
+        let dir = tempfile::tempdir().unwrap();
+        let good = "11".repeat(32);
+        std::fs::write(
+            TrustPolicy::default_path(dir.path()),
+            format!(
+                "default_allow = true\n\n[[grants]]\npeer = \"{good}\"\nmodels = []\n\n\
+                 [[grants]]\npeer = \"nothex\"\nmodels = [\"*\"]\n"
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            TrustPolicy::load(dir.path()),
+            Err(TrustError::InvalidPeerKey { index: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn load_accepts_valid_hex_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "ab".repeat(32);
+        std::fs::write(
+            TrustPolicy::default_path(dir.path()),
+            format!(
+                "default_allow = false\n\n[[grants]]\npeer = \"{key}\"\nmodels = [\"llama*\"]\n"
+            ),
+        )
+        .unwrap();
+        let p = TrustPolicy::load(dir.path()).unwrap();
+        assert_eq!(p.grants.len(), 1);
+        assert_eq!(p.grants[0].peer, key);
     }
 
     #[test]

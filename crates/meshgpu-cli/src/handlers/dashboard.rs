@@ -143,7 +143,12 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
-const esc = (s) => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+// Escapes quotes as well as angle brackets, because several call sites build
+// values inside double-quoted HTML attributes (the per-row Remove and Revoke
+// buttons). Escaping only &<> there let a value containing a quote close the
+// attribute early and inject its own, including event handlers.
+const esc = (s) => String(s).replace(/[&<>"']/g, c => (
+  {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let keyNeeded = false;
 
 function authHeaders() {
@@ -535,6 +540,35 @@ mod tests {
         assert!(DASHBOARD_HTML.contains(r#"id="peer-invite""#));
         assert!(DASHBOARD_HTML.contains(r#"id="peer-add""#));
         assert!(DASHBOARD_HTML.contains("/v1/peers"));
+    }
+
+    #[test]
+    fn escaper_covers_quotes_for_attribute_context() {
+        // Several rows build values inside double-quoted attributes, so the
+        // escaper has to cover quotes as well as angle brackets. Escaping only
+        // &<> let a quote-bearing value close the attribute and inject its own.
+        let esc_line = DASHBOARD_HTML
+            .lines()
+            .find(|l| l.contains("const esc ="))
+            .expect("dashboard defines esc()");
+        let charclass = DASHBOARD_HTML
+            .lines()
+            .find(|l| l.contains(".replace(/[") && l.contains("/g"))
+            .unwrap_or(esc_line);
+        for needed in ['&', '<', '>', '"', '\''] {
+            assert!(
+                charclass.contains(needed),
+                "esc() character class must cover {needed:?}: {charclass}"
+            );
+        }
+        assert!(
+            DASHBOARD_HTML.contains("&quot;"),
+            "quote must map to &quot;"
+        );
+        assert!(
+            DASHBOARD_HTML.contains("&#39;"),
+            "apostrophe must map to &#39;"
+        );
     }
 
     #[test]
