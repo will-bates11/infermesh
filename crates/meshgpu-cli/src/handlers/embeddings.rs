@@ -134,7 +134,6 @@ async fn mesh_embeddings(
         }
 
         let node = peer.capabilities.node_name.as_str();
-        meshgpu_net::prom::set_peer_routing_score(node, peer.metrics.score() as i64);
 
         let guard = peer.metrics.start_request();
         let started = std::time::Instant::now();
@@ -163,7 +162,7 @@ async fn mesh_embeddings(
             Ok(d) => d,
             Err(e) => {
                 peer.metrics.record_failure(guard);
-                let err = map_relay_read_to_end_error(&e);
+                let err = map_relay_read_to_end_error(node, &e);
                 meshgpu_net::prom::record_peer_relay(
                     node,
                     relay_outcome(err.0),
