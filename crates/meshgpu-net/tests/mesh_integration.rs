@@ -821,3 +821,86 @@ async fn test_capability_refresh_preserves_peer_metrics() {
         "and it must still have applied the new model list"
     );
 }
+
+/// `meshgpu trust` edits the file out-of-process, so a running daemon has to
+/// notice. Before this it kept whatever policy it read at startup, which meant
+/// a revoked peer went on being served while the CLI reported success.
+#[tokio::test]
+async fn trust_policy_is_reloaded_when_the_file_changes() {
+    init_crypto();
+    let dir = tempfile::TempDir::new().unwrap();
+    let mesh = make_mesh_in("reloader", dir.path(), true).await;
+    let peer = [7u8; 32];
+    let peer_hex: String = peer.iter().map(|b| format!("{b:02x}")).collect();
+
+    // Nothing on disk yet, so the open default applies.
+    let mut last_seen = None;
+    assert!(
+        mesh.reload_trust_policy_if_changed(&mut last_seen)
+            .is_none()
+    );
+    assert!(mesh.trust_policy().default_allow);
+
+    // Revoke the peer the way the CLI does: write the file, nothing else.
+    let mut policy = meshgpu_core::trust::TrustPolicy::default();
+    policy.revoke_peer(&peer_hex).unwrap();
+    policy
+        .save(&meshgpu_core::trust::TrustPolicy::default_path(dir.path()))
+        .unwrap();
+
+    let adopted = mesh
+        .reload_trust_policy_if_changed(&mut last_seen)
+        .expect("a changed file must be adopted");
+    assert_eq!(adopted.grants.len(), 1);
+    assert!(
+        matches!(
+            mesh.trust_policy().evaluate(&peer, "anything"),
+            meshgpu_core::trust::TrustDecision::Deny(_)
+        ),
+        "the live policy must be the one just written"
+    );
+
+    // An unchanged file must not be re-read on every tick.
+    assert!(
+        mesh.reload_trust_policy_if_changed(&mut last_seen)
+            .is_none()
+    );
+}
+
+/// A policy that cannot be parsed must leave the running one alone. Reverting
+/// to the allow-all default because someone saved a syntax error mid-edit is
+/// exactly the silent widening the startup loader already refuses to do.
+#[tokio::test]
+async fn a_damaged_trust_file_does_not_widen_the_live_policy() {
+    init_crypto();
+    let dir = tempfile::TempDir::new().unwrap();
+    let mesh = make_mesh_in("keeper", dir.path(), true).await;
+    let peer = [9u8; 32];
+    let peer_hex: String = peer.iter().map(|b| format!("{b:02x}")).collect();
+    let path = meshgpu_core::trust::TrustPolicy::default_path(dir.path());
+
+    let mut policy = meshgpu_core::trust::TrustPolicy::default();
+    policy.revoke_peer(&peer_hex).unwrap();
+    policy.save(&path).unwrap();
+    let mut last_seen = None;
+    mesh.reload_trust_policy_if_changed(&mut last_seen)
+        .expect("the good policy is adopted");
+
+    // Now damage it, the way a half-finished hand edit would. Clearing
+    // `last_seen` forces the reload attempt without depending on filesystem
+    // timestamp resolution.
+    std::fs::write(&path, "this is not { valid toml").unwrap();
+    last_seen = None;
+    assert!(
+        mesh.reload_trust_policy_if_changed(&mut last_seen)
+            .is_none(),
+        "a damaged file must not be adopted"
+    );
+    assert!(
+        matches!(
+            mesh.trust_policy().evaluate(&peer, "anything"),
+            meshgpu_core::trust::TrustDecision::Deny(_)
+        ),
+        "the revocation already in effect must survive a damaged file"
+    );
+}

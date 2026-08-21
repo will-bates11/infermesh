@@ -561,7 +561,7 @@ Mint a fresh invite code for this node so an operator can hand it to a peer (the
 
 ## GET / POST /v1/trust
 
-View and edit the node's per-peer authorization policy, the same policy the relay enforces on inbound relay requests. Edits are persisted to `trust.toml` and take effect on the next relay without a restart. Behind the same optional API-key auth as the rest of `/v1/*`.
+View and edit the node's per-peer authorization policy, the same policy the relay enforces on inbound relay requests. Edits are persisted to `trust.toml` and take effect on the next relay without a restart. Edits made outside this endpoint, with `meshgpu trust` or by editing `trust.toml` directly, are picked up by a running node within a few seconds. Behind the same optional API-key auth as the rest of `/v1/*`.
 
 **`GET`** returns the current policy: `{ "default_allow": true, "grants": [ ... ] }`.
 

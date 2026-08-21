@@ -107,6 +107,34 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use tempfile::TempDir;
 
+    /// An absent file and a damaged one must not look the same to the caller.
+    /// Startup relies on this to fail closed: a missing allowlist is a fresh
+    /// node, while an unreadable one means the set of trusted peers is
+    /// unknown and the node must not proceed as though it were empty.
+    #[tokio::test]
+    async fn absent_reads_as_empty_but_damaged_is_an_error() {
+        let dir = TempDir::new().unwrap();
+
+        let absent = dir.path().join("absent.json");
+        let loaded = PeersFile::load(&absent)
+            .await
+            .expect("absent is not an error");
+        assert!(loaded.peers.is_empty());
+
+        for (label, bad) in [
+            ("truncated", r#"{"peers": [{"addr": "127.0"#),
+            ("not json", "garbage"),
+            ("peers not an array", r#"{"peers": "nope"}"#),
+        ] {
+            let path = dir.path().join(format!("{label}.json"));
+            std::fs::write(&path, bad).unwrap();
+            assert!(
+                PeersFile::load(&path).await.is_err(),
+                "{label} must be reported as an error, not read as an empty allowlist"
+            );
+        }
+    }
+
     fn peer(key_byte: u8, port: u16) -> SavedPeer {
         SavedPeer {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),

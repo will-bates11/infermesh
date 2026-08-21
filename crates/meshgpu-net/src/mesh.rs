@@ -154,6 +154,13 @@ const SAVE_PEERS_DEBOUNCE: Duration = Duration::from_millis(500);
 /// enough that idle peers don't churn the disk.
 const RATE_LIMITER_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 
+/// How often a running node re-reads `trust.toml` to pick up edits made
+/// outside the daemon. Short, because the window between revoking a peer and
+/// that revocation taking effect is exactly the window in which the operator
+/// believes they are protected and are not. The check is a `stat`, so a tight
+/// interval costs almost nothing; the file is only parsed when it changes.
+pub const TRUST_POLICY_RELOAD_INTERVAL: Duration = Duration::from_secs(3);
+
 /// Spawn the background task that snapshots the rate limiter to disk
 /// when its dirty flag is set. No-op for in-memory limiters (those have
 /// no path), but the task still spins so the limiter Arc is owned by
@@ -1603,6 +1610,69 @@ impl Mesh {
         }
         *self.trust_policy.write() = Arc::new(policy);
         Ok(())
+    }
+
+    /// Adopt `trust.toml` from disk if it has changed since `last_seen`.
+    ///
+    /// The daemon is not the only writer of this file. `meshgpu trust` edits
+    /// it out-of-process, and an operator or a config-management tool may
+    /// rewrite it directly. Without this the daemon keeps whatever policy it
+    /// read at startup, so a revoked peer stays served and the CLI's report of
+    /// success is a lie about a security control.
+    ///
+    /// Returns the policy that is now live when it changed, so the caller can
+    /// log the transition, and `None` when nothing was adopted.
+    ///
+    /// Failures here deliberately leave the running policy alone:
+    ///
+    /// - A parse error means an operator is mid-edit or has written something
+    ///   invalid. Reverting to allow-all on a syntax error would be the exact
+    ///   silent widening `TrustPolicy::load` already refuses to do at startup.
+    /// - A deleted file is treated the same way. Absent means "default policy"
+    ///   to a *starting* node, but for a running one it is far more likely to
+    ///   be an accident mid-rewrite, and adopting the open default because a
+    ///   file vanished is not a failure mode worth having.
+    pub fn reload_trust_policy_if_changed(
+        &self,
+        last_seen: &mut Option<std::time::SystemTime>,
+    ) -> Option<Arc<meshgpu_core::trust::TrustPolicy>> {
+        let data_dir = self.data_dir.as_ref()?;
+        let path = meshgpu_core::trust::TrustPolicy::default_path(data_dir);
+
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let Some(mtime) = mtime else {
+            if last_seen.is_some() {
+                tracing::warn!(
+                    path = %path.display(),
+                    "trust.toml is gone; keeping the policy already in effect"
+                );
+                *last_seen = None;
+            }
+            return None;
+        };
+        if *last_seen == Some(mtime) {
+            return None;
+        }
+
+        match meshgpu_core::trust::TrustPolicy::load(data_dir) {
+            Ok(policy) => {
+                *last_seen = Some(mtime);
+                let policy = Arc::new(policy);
+                *self.trust_policy.write() = Arc::clone(&policy);
+                Some(policy)
+            }
+            Err(e) => {
+                // Do not advance `last_seen`: the next tick retries, so a file
+                // saved mid-edit is picked up once it parses.
+                tracing::error!(
+                    error = %e,
+                    path = %path.display(),
+                    "trust.toml changed but could not be loaded; \
+                     keeping the policy already in effect"
+                );
+                None
+            }
+        }
     }
 
     /// True when a peer with this public key currently has an active
