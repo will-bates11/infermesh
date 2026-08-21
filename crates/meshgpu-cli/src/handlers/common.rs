@@ -103,6 +103,55 @@ pub fn relay_outcome(status: StatusCode) -> &'static str {
     }
 }
 
+/// Reject a model name that is missing or blank.
+///
+/// Without this the request falls through to routing and comes back as
+/// `404 model_not_found`, which sends the caller looking at the model catalog
+/// when the real problem is that their request never named a model.
+pub fn validate_model(model: &str) -> Result<(), OaiErrorResponse> {
+    if model.trim().is_empty() {
+        return Err(oai_error(
+            StatusCode::BAD_REQUEST,
+            "model must not be empty",
+            "invalid_request_error",
+            Some("missing_required_parameter"),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject sampling parameters outside the ranges the OpenAI API documents.
+///
+/// These are forwarded to the backend, so an out-of-range value is not just a
+/// status-code difference from OpenAI: a negative temperature reaches real
+/// inference. NaN fails the range check too, which is what we want.
+pub fn validate_sampling(
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+) -> Result<(), OaiErrorResponse> {
+    if let Some(t) = temperature
+        && !(0.0..=2.0).contains(&t)
+    {
+        return Err(oai_error(
+            StatusCode::BAD_REQUEST,
+            format!("temperature must be between 0 and 2, got {t}"),
+            "invalid_request_error",
+            Some("invalid_value"),
+        ));
+    }
+    if let Some(p) = top_p
+        && !(0.0..=1.0).contains(&p)
+    {
+        return Err(oai_error(
+            StatusCode::BAD_REQUEST,
+            format!("top_p must be between 0 and 1, got {p}"),
+            "invalid_request_error",
+            Some("invalid_value"),
+        ));
+    }
+    Ok(())
+}
+
 /// Generate a unique chat completion id matching OpenAI's `chatcmpl-...`
 /// shape.
 pub fn chat_completion_id() -> String {
@@ -188,6 +237,40 @@ mod tests {
         // \xFF is not valid UTF-8 anywhere.
         let mut buf = BytesMut::from(&b"\xFFbad\nok\n"[..]);
         assert_eq!(pop_ndjson_line(&mut buf).as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn validate_model_rejects_missing_and_blank() {
+        assert!(validate_model("llama3.2").is_ok());
+        assert!(
+            validate_model(" spaced-name ").is_ok(),
+            "trim is only a test"
+        );
+        for bad in ["", " ", "   ", "\t", "\n"] {
+            let err = validate_model(bad).expect_err("blank model must be refused");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "input {bad:?}");
+        }
+    }
+
+    #[test]
+    fn validate_sampling_accepts_documented_ranges() {
+        assert!(validate_sampling(None, None).is_ok());
+        assert!(validate_sampling(Some(0.0), Some(0.0)).is_ok());
+        assert!(validate_sampling(Some(2.0), Some(1.0)).is_ok());
+        assert!(validate_sampling(Some(0.7), Some(0.9)).is_ok());
+    }
+
+    #[test]
+    fn validate_sampling_rejects_out_of_range() {
+        // A negative temperature previously reached the backend untouched.
+        for t in [-100.0, -0.001, 2.001, f64::INFINITY, f64::NAN] {
+            let err = validate_sampling(Some(t), None).expect_err("temperature {t} must fail");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "temperature {t}");
+        }
+        for p in [-0.1, 1.5, f64::NEG_INFINITY, f64::NAN] {
+            let err = validate_sampling(None, Some(p)).expect_err("top_p must fail");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "top_p {p}");
+        }
     }
 
     #[test]

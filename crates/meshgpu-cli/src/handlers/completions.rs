@@ -28,6 +28,8 @@ pub async fn completions(
     OaiJson(req): OaiJson<CompletionRequest>,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let caller = Caller::new(state.auth.clone(), caller_id);
+    crate::handlers::common::validate_model(&req.model)?;
+    crate::handlers::common::validate_sampling(req.temperature, req.top_p)?;
     if let Some(n) = req.n
         && n > 1
     {
@@ -51,7 +53,10 @@ pub async fn completions(
             Some("unsupported_parameter"),
         ));
     };
-    if prompt.is_empty() {
+    // Blank counts as empty. A whitespace-only prompt is the same client bug
+    // as an empty one (an unfilled template) and would otherwise reach real
+    // inference, so the guard trims rather than testing for zero length.
+    if prompt.trim().is_empty() {
         return Err(oai_error(
             StatusCode::BAD_REQUEST,
             "prompt must not be empty",

@@ -28,6 +28,7 @@ pub async fn chat_completions(
     OaiJson(req): OaiJson<ChatCompletionRequest>,
 ) -> Result<axum::response::Response, OaiErrorResponse> {
     let caller = Caller::new(state.auth.clone(), caller_id);
+    crate::handlers::common::validate_model(&req.model)?;
     if req.messages.is_empty() {
         return Err(oai_error(
             StatusCode::BAD_REQUEST,
@@ -36,6 +37,26 @@ pub async fn chat_completions(
             Some("missing_required_parameter"),
         ));
     }
+    // A conversation carrying no text, no images, and no tool calls has
+    // nothing to infer from. `messages: []` is refused just above; this is the
+    // same mistake one level in, typically an unfilled prompt template, and it
+    // would otherwise burn a real inference on whitespace. An image-only or
+    // tool-call-only message is legitimate, so both count as content.
+    let has_content = req.messages.iter().any(|m| {
+        m.tool_calls.is_some()
+            || m.content
+                .as_ref()
+                .is_some_and(|c| !c.to_text().trim().is_empty() || !c.extract_images().is_empty())
+    });
+    if !has_content {
+        return Err(oai_error(
+            StatusCode::BAD_REQUEST,
+            "messages must contain some content",
+            "invalid_request_error",
+            Some("missing_required_parameter"),
+        ));
+    }
+    crate::handlers::common::validate_sampling(req.temperature, req.top_p)?;
     if let Some(n) = req.n
         && n > 1
     {
