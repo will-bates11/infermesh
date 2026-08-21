@@ -21,6 +21,22 @@ fn no_mesh_state(ollama_url: &str) -> AppState {
     }
 }
 
+/// Bind `state`'s router on an ephemeral port and return its address.
+async fn serve(state: AppState) -> SocketAddr {
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
 #[tokio::test]
 async fn test_health_endpoint_returns_200_ok() {
     init_crypto();
@@ -544,6 +560,185 @@ async fn test_completion_empty_prompt_rejected_with_400() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["error"]["type"], "invalid_request_error");
     assert_eq!(body["error"]["code"], "missing_required_parameter");
+}
+
+/// #107: a request that names no model is a malformed request, not a missing
+/// model. It used to fall through to routing and return 404 model_not_found,
+/// which sends the caller looking at the catalog instead of at their request.
+#[tokio::test]
+async fn test_blank_model_is_400_not_404() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let addr = serve(state).await;
+    let client = reqwest::Client::new();
+    let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+
+    for model in ["", "   ", "\t"] {
+        let resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&serde_json::json!({"model": model, "messages": msgs}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "chat model={model:?}");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+
+        let resp = client
+            .post(format!("http://{addr}/v1/completions"))
+            .json(&serde_json::json!({"model": model, "prompt": "hi"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "completions model={model:?}");
+
+        let resp = client
+            .post(format!("http://{addr}/v1/embeddings"))
+            .json(&serde_json::json!({"model": model, "input": "hi"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "embeddings model={model:?}");
+    }
+}
+
+/// #107: out-of-range sampling parameters were forwarded to the backend, so a
+/// negative temperature reached real inference rather than being refused.
+#[tokio::test]
+async fn test_out_of_range_sampling_is_rejected() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let addr = serve(state).await;
+    let client = reqwest::Client::new();
+    let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+
+    for (field, value) in [
+        ("temperature", -100.0),
+        ("temperature", 2.5),
+        ("top_p", -0.1),
+        ("top_p", 1.5),
+    ] {
+        let mut body = serde_json::json!({"model": "m", "messages": msgs});
+        body[field] = serde_json::json!(value);
+        let resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{field}={value}");
+        let got: serde_json::Value = resp.json().await.unwrap();
+        assert!(
+            got["error"]["message"].as_str().unwrap().contains(field),
+            "message should name the offending field: {got}"
+        );
+    }
+
+    // In-range values are untouched: these reach routing and fail on the
+    // unreachable backend rather than being refused as invalid.
+    let resp = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "m", "messages": msgs, "temperature": 0.7, "top_p": 0.9
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), 400, "valid sampling must not be refused");
+}
+
+/// #107: whitespace-only input is the same client bug as empty input and
+/// should not reach inference. An image-only or tool-call-only message is
+/// legitimate content and must still be accepted.
+#[tokio::test]
+async fn test_blank_content_rejected_but_image_and_tool_calls_accepted() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let addr = serve(state).await;
+    let client = reqwest::Client::new();
+
+    for content in ["   ", "\t\n"] {
+        let resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "m", "messages": [{"role": "user", "content": content}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "blank chat content {content:?}");
+    }
+
+    let resp = client
+        .post(format!("http://{addr}/v1/completions"))
+        .json(&serde_json::json!({"model": "m", "prompt": "   "}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "blank prompt");
+
+    // An image with no text is a normal vision request.
+    let resp = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+            ]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), 400, "image-only message must be accepted");
+
+    // An assistant message carrying only tool_calls has null content by
+    // design; refusing it would break tool calling.
+    let resp = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "m",
+            "messages": [{
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "f", "arguments": "{}"}
+                }]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        resp.status(),
+        400,
+        "tool_calls-only message must be accepted"
+    );
+}
+
+/// #107: roles are deliberately passed through rather than checked against a
+/// fixed list. The set of valid roles has grown over time and backends accept
+/// custom ones, so a hardcoded allowlist here would reject requests the
+/// backend would have served.
+#[tokio::test]
+async fn test_unknown_roles_are_passed_through() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let addr = serve(state).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "m", "messages": [{"role": "developer", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        resp.status(),
+        400,
+        "an unrecognized role must not be refused by the proxy"
+    );
 }
 
 #[tokio::test]
