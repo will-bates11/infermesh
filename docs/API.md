@@ -165,6 +165,33 @@ List all available models - both local (from Ollama) and remote (from mesh peers
 
 ---
 
+## Request validation
+
+These are checked before the request reaches a backend, so an invalid request
+never costs an inference. All return `400` with
+`"type": "invalid_request_error"`.
+
+| Condition | Applies to |
+|---|---|
+| `model` missing, empty, or whitespace only | chat, completions, embeddings |
+| `messages` empty, or carrying no text, images, or tool calls | chat |
+| `prompt` empty or whitespace only | completions |
+| `temperature` outside 0 to 2, or `top_p` outside 0 to 1 | chat, completions |
+| `n` greater than 1 | chat, completions |
+| A hosted `http(s)` image URL rather than an inline `data:` URI | chat |
+
+Two things are deliberately *not* validated:
+
+- **`role` is passed through, not checked against a list.** The set of valid
+  roles has grown over time and backends accept custom ones, so an allowlist
+  here would refuse requests the backend would have served.
+- **`content: null` is accepted.** An assistant message carrying only
+  `tool_calls` has null content by design, so refusing it would break tool
+  calling. The "no content" check above looks at the conversation as a whole
+  rather than at any single message.
+
+---
+
 ## Mesh relay errors
 
 When a request is served by a mesh peer rather than locally, a failure on the
@@ -212,8 +239,8 @@ Create a chat completion. Supports both streaming and non-streaming modes. Reque
 | `messages` | array | Yes | - | Conversation messages |
 | `messages[].role` | string | Yes | - | `"system"`, `"user"`, or `"assistant"` |
 | `messages[].content` | string | Yes | - | Message content |
-| `temperature` | float | No | *(model default)* | Sampling temperature (0.0-2.0) |
-| `top_p` | float | No | *(model default)* | Nucleus sampling threshold |
+| `temperature` | float | No | *(model default)* | Sampling temperature. Must be between 0 and 2; outside that returns `400`. |
+| `top_p` | float | No | *(model default)* | Nucleus sampling threshold. Must be between 0 and 1; outside that returns `400`. |
 | `max_tokens` | int | No | *(model default)* | Maximum tokens to generate |
 | `stream` | bool | No | `false` | Enable SSE streaming |
 | `stop` | string or array | No | *(none)* | Stop sequences |
@@ -329,7 +356,7 @@ Create a text completion (legacy endpoint). Supports streaming and non-streaming
 | `model` | string | Yes | - | Model name |
 | `prompt` | string | Yes | - | Text prompt |
 | `temperature` | float | No | *(model default)* | Sampling temperature |
-| `top_p` | float | No | *(model default)* | Nucleus sampling threshold |
+| `top_p` | float | No | *(model default)* | Nucleus sampling threshold. Must be between 0 and 1; outside that returns `400`. |
 | `max_tokens` | int | No | *(model default)* | Maximum tokens to generate |
 | `stream` | bool | No | `false` | Enable SSE streaming |
 | `stop` | string or array | No | *(none)* | Stop sequences |
