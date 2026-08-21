@@ -684,6 +684,16 @@ async fn run() -> Result<()> {
                         backup_path.display()
                     )
                 })?;
+                // A rename carries the original file's permissions, so a key
+                // created before the owner-only write path stays loose in the
+                // backup. The backup holds a live private key, so tighten it.
+                if let Err(e) = meshgpu_crypto::identity::restrict_to_owner(&backup_path) {
+                    eprintln!(
+                        "Warning: could not restrict permissions on {}: {e}",
+                        backup_path.display()
+                    );
+                    eprintln!("  That file holds your previous private key. Restrict it by hand.");
+                }
                 eprintln!("Previous identity moved to {}", backup_path.display());
             }
 
