@@ -2501,3 +2501,104 @@ async fn test_trust_view_and_edit_hot_reloads() {
         .unwrap();
     assert_eq!(resp.status(), 400);
 }
+
+/// #106: two spokes of a hub-and-spoke mesh must be able to use each other's
+/// models. Routing used to consider only directly connected peers, so B and C
+/// were cut off from each other even though the hub reached both.
+#[tokio::test]
+async fn test_spoke_can_reach_another_spokes_model_through_the_hub() {
+    init_crypto();
+
+    let ollama_hub = mock_ollama(vec!["on-hub"], "from-hub").await;
+    let ollama_b = mock_ollama(vec!["on-b"], "from-b").await;
+    let ollama_c = mock_ollama(vec!["on-c"], "from-c").await;
+
+    let (hub, hub_addr) = make_mesh_node("hub", format!("http://{ollama_hub}")).await;
+    let (spoke_b, _) = make_mesh_node("spoke-b", format!("http://{ollama_b}")).await;
+    let (spoke_c, _) = make_mesh_node("spoke-c", format!("http://{ollama_c}")).await;
+
+    for (mesh, model) in [(&hub, "on-hub"), (&spoke_b, "on-b"), (&spoke_c, "on-c")] {
+        mesh.update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: model.to_string(),
+            ..Default::default()
+        }])
+        .await;
+    }
+
+    // Both spokes dial the hub. Neither ever learns of the other directly.
+    let invite =
+        meshgpu_crypto::invite::InviteData::new(hub_addr, hub.identity().public_key_bytes());
+    spoke_b.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    spoke_c.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    // The hub re-advertises as the peer set grows, so B should now see C's
+    // model as reachable even though it has no connection to C.
+    hub.broadcast_capabilities_if_changed().await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    assert_eq!(
+        spoke_b.peer_count().await,
+        1,
+        "B is only connected to the hub"
+    );
+
+    let proxy_b = serve_node_proxy(Arc::clone(&spoke_b), "spoke-b").await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_b}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "on-c",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        resp.status(),
+        200,
+        "a spoke must reach the other spoke's model through the hub"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"].as_str().unwrap(),
+        "from-c",
+        "and the answer must come from the node that actually serves it"
+    );
+}
+
+/// #106: a model nothing in the mesh serves must still fail, rather than being
+/// forwarded around until the hop budget runs out.
+#[tokio::test]
+async fn test_unknown_model_still_fails_with_forwarding_enabled() {
+    init_crypto();
+
+    let ollama_hub = mock_ollama(vec!["on-hub"], "from-hub").await;
+    let ollama_b = mock_ollama(vec!["on-b"], "from-b").await;
+    let (hub, hub_addr) = make_mesh_node("hub", format!("http://{ollama_hub}")).await;
+    let (spoke_b, _) = make_mesh_node("spoke-b", format!("http://{ollama_b}")).await;
+
+    hub.update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+        name: "on-hub".to_string(),
+        ..Default::default()
+    }])
+    .await;
+
+    let invite =
+        meshgpu_crypto::invite::InviteData::new(hub_addr, hub.identity().public_key_bytes());
+    spoke_b.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let proxy_b = serve_node_proxy(Arc::clone(&spoke_b), "spoke-b").await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_b}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "nobody-has-this",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "an unroutable model must still 404");
+}

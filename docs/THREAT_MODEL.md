@@ -59,6 +59,49 @@ MeshGPU enforces an **explicit peer allowlist**:
 
 ---
 
+## Relay Provenance
+
+mTLS authenticates the peer on the connection. While every relay was a single
+hop that was also the request's author, so evaluating the trust policy against
+the connection was correct.
+
+Multi-hop forwarding separates the two. If B forwards C's request to A, the
+connection A sees belongs to B. Judging the request as B's would let a peer A
+has explicitly revoked launder work through any node A still trusts, inverting
+A's policy without A ever seeing it.
+
+So the originator signs, and the responder evaluates the signature:
+
+- The originator signs a domain-separated payload binding its own public key,
+  a Unix timestamp, the relay method, and the SHA-256 of the request body. The
+  body hash is what stops a forwarder from detaching a captured signature and
+  attaching it to a different request.
+- The responder verifies that signature and applies its trust policy and rate
+  limit to the **verified originator**, not to the peer on the connection.
+- A forwarder cannot forge the signature. If it substitutes its own identity
+  instead, the request is judged as its own, which is the correct outcome.
+- A malformed or non-matching signature is a hard `400`-equivalent refusal.
+  It is never silently downgraded to "judge this as the carrier", because that
+  downgrade would be exactly the laundering path.
+- Timestamps must be within `MAX_CLOCK_SKEW_SECS` (300 s) of the responder's
+  clock, in either direction. A captured signature stays replayable for that
+  window; replaying an inference request costs the responder compute rather
+  than granting new authority, so a window measured in minutes is the right
+  trade against clock skew between nodes.
+
+**Limits.** Provenance authenticates *who asked*, not *who is allowed to carry*.
+An intermediate node still sees the plaintext request and response of anything
+it forwards, so forwarding is only appropriate among nodes you already trust
+with the content. A node that does not want to carry traffic for others can
+refuse at its own trust policy, which is evaluated on every forwarded request
+just as it is on a direct one.
+
+**Requests without provenance** (a peer running a build that predates it) are
+accepted and judged against the connection, exactly as before, but are never
+forwarded onward, so the unsigned path cannot be used to reach a third node.
+
+---
+
 ## Invite Codes
 
 Invite codes are short-lived, self-describing codes (replayable until they expire, not single-use, see Limitations below) that encode:
@@ -123,12 +166,13 @@ Each key identifies a distinct caller, so one person can be revoked without rota
 - **Peer impersonation:** A node without the correct private key cannot impersonate a trusted peer.
 - **Man-in-the-middle on mesh traffic:** All mesh traffic is encrypted with QUIC/TLS. A passive observer cannot read request or response content.
 - **Unauthorized peer joining:** Without an invite code, an external node cannot join the mesh.
-- **Prompt content privacy:** Inference requests relayed over the mesh are encrypted in transit. The relay node sees the plaintext (it needs to run inference), but the network path does not.
+- **Prompt content privacy:** Inference requests relayed over the mesh are encrypted in transit. The node that runs the inference sees the plaintext, as does any node that forwards the request, but the network path does not.
+- **Trust laundering across a forward:** A peer you have revoked or restricted cannot regain access by routing its request through a node you still trust. Trust decisions are made against the request's signed originator, not against whoever delivered it.
 
 ## What Is Out of Scope
 
-- **Compromised peer node:** If a peer node is compromised, it can observe all inference requests it handles. MeshGPU does not provide end-to-end encryption at the application layer beyond the transport.
-- **Denial of service:** A malicious peer with a valid invite can exhaust your GPU or send junk data. MeshGPU does not currently implement rate limiting per peer.
+- **Compromised peer node:** If a peer node is compromised, it can observe all inference requests it handles, including ones it merely forwards. MeshGPU does not provide end-to-end encryption at the application layer beyond the transport.
+- **Denial of service:** Per-peer trust policy and token-bucket rate limiting (`trust.toml`, `meshgpu trust`) bound what a peer may ask for and how often, on forwarded requests as well as direct ones. They do not bound the cost of an individual permitted request, so a peer within its quota can still occupy your GPU with expensive work.
 - **Invite code confidentiality:** Treat invite codes like passwords. Anyone who has the code can connect to your node during its validity window. Do not share invite codes in public channels.
 - **Key storage security:** The private key at `~/.meshgpu/identity.key` is protected by filesystem permissions (0o600 on Unix). If an attacker has read access to your filesystem, they can steal the key. Full-disk encryption is recommended for production deployments.
 - **API key strength:** MeshGPU does not enforce a minimum API key length or complexity. Use a strong random key (e.g., `openssl rand -hex 32`).
