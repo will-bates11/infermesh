@@ -59,6 +59,42 @@ MeshGPU enforces an **explicit peer allowlist**:
 
 ---
 
+## Rendering Peer Content
+
+The web console's chat view formats model output as HTML. That output came
+from whichever node served the request, so it is peer-controlled input being
+turned into markup, and a mistake there would be the most valuable bug in the
+project: `/dashboard` and `/v1/*` share an origin, and the console keeps the
+API key in `sessionStorage`. Script running on that page could read the key
+and drive the admin API, which is the one thing the trust policy is meant to
+deny a peer. Multi-hop forwarding widens the set of authors further, since a
+response can come from a node two hops out that was never invited here.
+
+Two independent layers, either of which is sufficient:
+
+**The renderer refuses to produce markup from input.** Control characters are
+stripped first, which is what makes its internal placeholders unforgeable.
+Fenced and inline code are lifted out before anything else, so their contents
+are never reinterpreted. Everything remaining is HTML-escaped *before* any
+markdown rule runs, so every rule operates on inert text and only ever adds
+tags of its own. Link targets are checked against an allowlist of schemes and
+anything else renders as plain text. The syntax highlighter tokenizes raw
+source but escapes each token as it emits it.
+
+**The page cannot execute injected script even if the renderer fails.** The
+console's stylesheet and script are served from their own routes rather than
+inlined, so the response carries `script-src 'self'` with no `unsafe-inline`.
+An injected `<script>` or `onerror=` handler is refused by the browser.
+`connect-src 'self'` means script that did somehow run could not send anything
+to another origin, and `default-src 'none'` refuses anything not named.
+
+`scripts/test-dashboard-md.js` covers the renderer against a set of hostile
+payloads, asserting that every tag and attribute in the output comes from the
+renderer's own allowlist. Both layers are verified in a real browser against a
+backend that answers with those payloads.
+
+---
+
 ## Relay Provenance
 
 mTLS authenticates the peer on the connection. While every relay was a single

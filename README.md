@@ -38,7 +38,7 @@ If your goal is "share the models my machines can each already run, across all o
 - **Persistent mesh** - Peers are saved to disk and automatically reconnected on restart.
 - **Local-first** - Always tries local Ollama first. Routes to the mesh only when local can't serve the request: the model is not pulled locally, or the local backend is unreachable.
 - **Prometheus metrics** - Request counters, latency histograms, and peer count at `/metrics`.
-- **Web dashboard / operator console** - A self-contained page at `/dashboard` shows connected peers, their models and routing scores, and a live log of recent routing decisions. It is also a control surface: a chat playground to smoke-test the mesh, add/remove peers at runtime, show this node's invite, and view/edit the trust policy. Open `http://localhost:8080/dashboard`.
+- **Web console** - A self-contained page at `/dashboard`, in three parts. **Chat** is a full client over the mesh: multi-turn conversations kept in the browser, streaming replies with markdown and syntax highlighting, a per-conversation system prompt, regenerate, and token usage. **Mesh** shows connected peers with their health, routing scores and traffic, what models are reachable and through which peer, and a live log of recent routing decisions. **Settings** adds and removes peers at runtime, shows this node's invite, and views and edits the trust policy. Open `http://localhost:8080/dashboard`, or just `http://localhost:8080`.
 
 ## Quick Start
 
@@ -357,7 +357,7 @@ MeshGPU exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for the
 |--------|------|-------------|
 | `GET` | `/health` | Health check (returns `"ok"`) |
 | `GET` | `/metrics` | Prometheus metrics |
-| `GET` | `/dashboard` | Self-contained web dashboard (peers, models, live routing decisions) |
+| `GET` | `/dashboard` | Self-contained web console (chat, mesh health, settings) |
 | `GET` | `/v1/models` | List available models (local + mesh), each with a `meshgpu` catalog extension |
 | `POST` | `/v1/chat/completions` | Chat completion (streaming and non-streaming) |
 | `POST` | `/v1/completions` | Text completion (streaming and non-streaming) |
