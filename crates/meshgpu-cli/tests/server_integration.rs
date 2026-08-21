@@ -2088,6 +2088,51 @@ async fn test_create_invite_returns_this_nodes_key() {
     );
 }
 
+/// #101: an `expires_hours` that would overflow the expiry computation must be
+/// refused, not wrapped into a timestamp in the past. The wrapped value used to
+/// come back as a 200 carrying an invite dated 2023 that no peer would redeem.
+#[tokio::test]
+async fn test_create_invite_rejects_overflowing_expiry() {
+    init_crypto();
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let proxy = serve_node_proxy(Arc::clone(&mesh_a), "node-a").await;
+    let client = reqwest::Client::new();
+
+    for hours in [5_124_095_576_000_000_u64, u64::MAX] {
+        let resp = client
+            .post(format!("http://{proxy}/v1/invite"))
+            .json(&serde_json::json!({ "expires_hours": hours }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "expires_hours={hours} must be refused");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+    }
+
+    // A sane lifetime still works, and lands in the future.
+    let resp = client
+        .post(format!("http://{proxy}/v1/invite"))
+        .json(&serde_json::json!({ "expires_hours": 24 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expires_at = body["expires_at"].as_u64().unwrap();
+    assert!(
+        expires_at > now,
+        "a 24h invite must expire in the future, got {expires_at} vs now {now}"
+    );
+    // And it must actually decode, which is what the wrapped value failed.
+    let code = body["invite"].as_str().unwrap();
+    meshgpu_crypto::invite::InviteData::decode(code).expect("invite must be redeemable");
+}
+
 /// #93: `DELETE /v1/peers/{fingerprint}` disconnects a peer at runtime.
 #[tokio::test]
 async fn test_remove_peer_disconnects_at_runtime() {

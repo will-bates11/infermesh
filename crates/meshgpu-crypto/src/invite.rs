@@ -12,6 +12,34 @@ pub enum InviteError {
     BadChecksum,
     #[error("Unknown invite address family: {0}")]
     UnknownFamily(u8),
+    #[error("Invite expiry out of range (maximum {max} hours)")]
+    ExpiryOutOfRange { max: u64 },
+}
+
+/// Largest accepted invite lifetime, in hours. The wire format stores the
+/// expiry as a `u64` unix second, so the real ceiling is arithmetic rather
+/// than semantic; a century is far past any meaningful invite lifetime and
+/// keeps `hours * 3600 + now` comfortably inside `u64`.
+pub const MAX_EXPIRY_HOURS: u64 = 24 * 365 * 100;
+
+/// Expiry timestamp `hours` after `now_unix`.
+///
+/// Both the multiply and the add are checked, so an out-of-range lifetime is
+/// refused instead of wrapping. Without this, a large `hours` wrapped `u64`
+/// and produced a timestamp in the past, which meant the caller was handed a
+/// perfectly well-formed invite that every peer immediately rejected as
+/// expired (and the same expression panicked in debug builds).
+pub fn expiry_from_hours(now_unix: u64, hours: u64) -> Result<u64, InviteError> {
+    let out_of_range = || InviteError::ExpiryOutOfRange {
+        max: MAX_EXPIRY_HOURS,
+    };
+    if hours > MAX_EXPIRY_HOURS {
+        return Err(out_of_range());
+    }
+    hours
+        .checked_mul(3600)
+        .and_then(|secs| now_unix.checked_add(secs))
+        .ok_or_else(out_of_range)
 }
 
 /// Data encoded in an invite code.
@@ -628,5 +656,50 @@ mod tests {
         let code = near_future.encode().unwrap();
         let decoded = InviteData::decode(&code).unwrap();
         assert_eq!(decoded.expires_at, Some(now + 5));
+    }
+
+    #[test]
+    fn expiry_from_hours_computes_normal_lifetimes() {
+        assert_eq!(expiry_from_hours(1_000, 1).unwrap(), 1_000 + 3_600);
+        assert_eq!(expiry_from_hours(1_000, 24).unwrap(), 1_000 + 86_400);
+        assert_eq!(expiry_from_hours(0, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn expiry_from_hours_accepts_the_maximum() {
+        let now = 1_787_273_000;
+        let got = expiry_from_hours(now, MAX_EXPIRY_HOURS).unwrap();
+        assert_eq!(got, now + MAX_EXPIRY_HOURS * 3_600);
+        assert!(got > now, "a century out must still be in the future");
+    }
+
+    #[test]
+    fn expiry_from_hours_rejects_over_maximum() {
+        assert!(matches!(
+            expiry_from_hours(1_787_273_000, MAX_EXPIRY_HOURS + 1),
+            Err(InviteError::ExpiryOutOfRange { .. })
+        ));
+    }
+
+    #[test]
+    fn expiry_from_hours_rejects_values_that_would_wrap() {
+        // Regression for the silent u64 wrap: this input previously produced
+        // a timestamp in 2023, so the caller got a well-formed invite that
+        // every peer rejected as already expired.
+        let now: u64 = 1_787_273_258;
+        let wrapping = 5_124_095_576_000_000_u64;
+        assert_eq!(
+            now.wrapping_add(wrapping.wrapping_mul(3_600)),
+            1_677_721_642,
+            "this input is the one that used to wrap into the past",
+        );
+        assert!(matches!(
+            expiry_from_hours(now, wrapping),
+            Err(InviteError::ExpiryOutOfRange { .. })
+        ));
+        assert!(matches!(
+            expiry_from_hours(now, u64::MAX),
+            Err(InviteError::ExpiryOutOfRange { .. })
+        ));
     }
 }
