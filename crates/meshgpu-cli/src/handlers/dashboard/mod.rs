@@ -26,6 +26,7 @@ use axum::response::{IntoResponse, Response};
 const INDEX_HTML: &str = include_str!("index.html");
 const APP_CSS: &str = include_str!("app.css");
 const APP_JS: &str = include_str!("app.js");
+const MD_JS: &str = include_str!("md.js");
 
 /// Locks the page to its own origin and to the assets this node serves.
 ///
@@ -78,9 +79,16 @@ pub async fn dashboard_js() -> Response {
     asset(APP_JS, "text/javascript; charset=utf-8")
 }
 
+/// Markdown rendering for assistant messages. Kept separate from the app so it
+/// has no DOM dependency and can be exercised directly under node; see
+/// `scripts/test-dashboard-md.js`, which is where its injection cases live.
+pub async fn dashboard_md_js() -> Response {
+    asset(MD_JS, "text/javascript; charset=utf-8")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{APP_CSS, APP_JS, CSP, INDEX_HTML};
+    use super::{APP_CSS, APP_JS, CSP, INDEX_HTML, MD_JS};
 
     /// The page contract spans markup and script, so most checks read them as
     /// one document.
@@ -128,6 +136,27 @@ mod tests {
     fn assets_load() {
         assert!(APP_CSS.contains(":root"), "stylesheet did not load");
         assert!(APP_JS.contains("function"), "script did not load");
+        assert!(MD_JS.contains("function render"), "renderer did not load");
+    }
+
+    /// The renderer escapes before it formats, and strips the control
+    /// characters its own placeholders are built from. Both are load-bearing,
+    /// and `scripts/test-dashboard-md.js` is where the behaviour is actually
+    /// exercised; this only catches the module being gutted or swapped out.
+    #[test]
+    fn renderer_keeps_its_safety_steps() {
+        assert!(
+            MD_JS.contains("blocks(esc(src), parts)"),
+            "input must be escaped before any markdown rule runs"
+        );
+        assert!(
+            MD_JS.contains(r"\u0000-\u0008"),
+            "control characters must be stripped so placeholders cannot be forged"
+        );
+        assert!(
+            MD_JS.contains("SAFE_HREF"),
+            "link targets must be checked against an allowlist of schemes"
+        );
     }
 
     #[test]
