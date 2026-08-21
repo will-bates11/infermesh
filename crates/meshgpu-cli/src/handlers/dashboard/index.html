@@ -3,135 +3,194 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MeshGPU Dashboard</title>
+<title>MeshGPU</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%235450d8'/%3E%3Cg fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round'%3E%3Ccircle cx='12' cy='5.8' r='1.9'/%3E%3Ccircle cx='5.8' cy='17' r='1.9'/%3E%3Ccircle cx='18.2' cy='17' r='1.9'/%3E%3Cpath d='M11 7.6 6.9 15.2M13 7.6l4.1 7.6M7.7 17.2h8.6'/%3E%3C/g%3E%3C/svg%3E">
 <link rel="stylesheet" href="/dashboard/app.css">
+<script src="/dashboard/md.js" defer></script>
+<script src="/dashboard/app.js" defer></script>
 </head>
 <body>
-<div class="app">
 
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor"
-             stroke-width="1.7" stroke-linecap="round">
-          <circle cx="12" cy="4.6" r="2.1"/><circle cx="4.8" cy="17" r="2.1"/>
-          <circle cx="19.2" cy="17" r="2.1"/>
-          <path d="M11 6.4 5.9 15.1M13 6.4l5.1 8.7M7 17.3h10"/>
-        </svg>
-      </span>
-      <div>
-        <h1>MeshGPU</h1>
-        <p class="node-line">
-          <span class="pulse" id="mesh-pulse"></span>
-          <span class="node-name" id="node">connecting</span>
-          <span id="mesh-state"></span>
-        </p>
-      </div>
+<header class="topbar">
+  <button class="icon-btn only-narrow" id="drawer-open" type="button" aria-label="Show conversations">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+         stroke-width="1.9" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
+
+  <span class="brand-mark" aria-hidden="true">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor"
+         stroke-width="1.8" stroke-linecap="round">
+      <circle cx="12" cy="5.2" r="2"/><circle cx="5.2" cy="17" r="2"/><circle cx="18.8" cy="17" r="2"/>
+      <path d="M11 7.2 6.3 15M13 7.2l4.7 7.8M7.3 17.3h9.4"/>
+    </svg>
+  </span>
+  <span class="brand-name">MeshGPU</span>
+
+  <nav class="tabs" aria-label="Sections">
+    <button type="button" class="tab on" data-view="chat">Chat</button>
+    <button type="button" class="tab" data-view="mesh">Mesh</button>
+    <button type="button" class="tab" data-view="settings">Settings</button>
+  </nav>
+
+  <div class="topbar-right">
+    <span class="livetag" id="livetag">
+      <span class="pulse up" id="live-pulse"></span><span id="live-text">live</span>
+    </span>
+    <div id="auth" class="auth">
+      <label class="sr-only" for="key">API key</label>
+      <input id="key" type="password" placeholder="API key" autocomplete="off">
+      <button id="save" type="button">Connect</button>
     </div>
-    <div class="topbar-right">
-      <span class="livetag"><span class="pulse up" id="live-pulse"></span><span id="live-text">live</span></span>
-      <div id="auth" class="auth">
-        <label class="sr-only" for="key">API key</label>
-        <input id="key" type="password" placeholder="API key" autocomplete="off">
-        <button id="save">Connect</button>
-      </div>
-    </div>
-  </header>
-
-  <div id="err" class="banner" role="alert"></div>
-
-  <section class="stats" id="stats" aria-label="Mesh summary"></section>
-
-  <div class="grid">
-
-    <section class="panel sp6">
-      <div class="panel-head">
-        <h2>Peers</h2>
-        <span class="count" id="peers-count">0</span>
-        <span class="spacer"></span>
-        <button class="ghost mini" id="invite-show">Show my invite</button>
-      </div>
-      <div class="panel-body">
-        <div class="row">
-          <div class="field grow">
-            <label for="peer-invite">Connect a node</label>
-            <input id="peer-invite" type="text" autocomplete="off"
-              placeholder="Paste a peer invite (mesh3-...)">
-          </div>
-          <button id="peer-add" style="align-self:flex-end">Add peer</button>
-        </div>
-        <p id="peer-add-out" class="note muted hide"></p>
-        <p id="invite-out" class="note muted hide"></p>
-      </div>
-      <div class="panel-body flush scroll-x" id="peers"></div>
-    </section>
-
-    <section class="panel sp2" id="playground">
-      <div class="panel-head"><h2>Chat playground</h2></div>
-      <div class="panel-body">
-        <div class="field" style="margin-bottom:9px">
-          <label for="pg-model">Model</label>
-          <select id="pg-model"></select>
-        </div>
-        <div class="field">
-          <label for="pg-input">Prompt</label>
-          <textarea id="pg-input" rows="3"
-            placeholder="Ask the mesh something, then Send (Ctrl/Cmd+Enter)"></textarea>
-        </div>
-        <div class="row" style="margin-top:9px">
-          <button id="pg-send">Send</button>
-          <button id="pg-stop" class="ghost" style="display:none">Stop</button>
-        </div>
-        <div id="pg-out" class="pg-out muted" aria-live="polite">Pick a model and send a prompt to smoke-test the mesh.</div>
-      </div>
-    </section>
-
-    <section class="panel sp2">
-      <div class="panel-head">
-        <h2>Models</h2>
-        <span class="count" id="models-count">0</span>
-      </div>
-      <div class="panel-body">
-        <div class="field" style="margin-bottom:11px">
-          <label class="sr-only" for="model-filter">Filter models</label>
-          <input id="model-filter" type="search" autocomplete="off" placeholder="Filter models">
-        </div>
-        <div id="models"></div>
-      </div>
-    </section>
-
-    <section class="panel sp2">
-      <div class="panel-head">
-        <h2>Routing activity</h2>
-        <span class="count" id="routes-count">0</span>
-      </div>
-      <div class="panel-body" id="routes"></div>
-    </section>
-
-    <section class="panel sp3" id="trust-card" style="display:none">
-      <div class="panel-head">
-        <h2>Trust policy</h2>
-        <span class="spacer"></span>
-        <span id="trust-default" class="tag"></span>
-        <button class="ghost mini" id="trust-toggle">Toggle default</button>
-      </div>
-      <div class="panel-note">
-        <p id="trust-out" class="note muted hide"></p>
-      </div>
-      <div class="panel-body flush scroll-x" id="trust-grants"></div>
-    </section>
-
-    <section class="panel sp3" id="keys-card" style="display:none">
-      <div class="panel-head"><h2>API keys</h2></div>
-      <div class="panel-body flush scroll-x" id="keys"></div>
-    </section>
-
   </div>
+</header>
 
-  <footer id="foot"></footer>
-</div>
+<div id="err" class="banner" role="alert"></div>
 
-<script src="/dashboard/app.js" defer></script>
+<main class="views">
+
+  <!-- ── Chat ─────────────────────────────────────────────────────────── -->
+  <section class="view view-chat on" id="view-chat">
+    <div class="scrim" id="scrim"></div>
+
+    <aside class="rail" id="rail" aria-label="Conversations">
+      <div class="rail-head">
+        <button id="chat-new" type="button" class="wide">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+               stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          New chat
+        </button>
+      </div>
+      <div class="rail-list" id="chat-list"></div>
+      <div class="rail-foot">
+        <span id="store-note" class="hint"></span>
+      </div>
+    </aside>
+
+    <div class="chat">
+      <div class="chat-scroll" id="chat-scroll">
+        <div class="thread" id="thread"></div>
+      </div>
+
+      <div class="composer">
+        <div class="composer-inner">
+          <details class="sys" id="sys-wrap">
+            <summary>System prompt</summary>
+            <label class="sr-only" for="sys-input">System prompt</label>
+            <textarea id="sys-input" rows="2"
+              placeholder="Optional instructions that apply to this whole conversation"></textarea>
+          </details>
+
+          <div class="composer-row">
+            <label class="sr-only" for="pg-input">Message</label>
+            <textarea id="pg-input" rows="1"
+              placeholder="Message the mesh, then Enter to send (Shift+Enter for a new line)"></textarea>
+            <button id="pg-send" type="button" class="send" aria-label="Send message">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+                   stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 12h15M13 6l6 6-6 6"/></svg>
+            </button>
+            <button id="pg-stop" type="button" class="send stop" style="display:none" aria-label="Stop generating">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor">
+                <rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+            </button>
+          </div>
+
+          <div class="composer-meta">
+            <label class="sr-only" for="pg-model">Model</label>
+            <select id="pg-model"></select>
+            <span class="grow"></span>
+            <span id="usage" class="hint"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ── Mesh ─────────────────────────────────────────────────────────── -->
+  <section class="view view-scroll" id="view-mesh">
+    <div class="page">
+      <section class="stats" id="stats" aria-label="Mesh summary"></section>
+
+      <div class="grid">
+        <section class="panel sp6">
+          <div class="panel-head">
+            <h2>Peers</h2><span class="count" id="peers-count">0</span>
+          </div>
+          <div class="panel-body flush scroll-x" id="peers"></div>
+        </section>
+
+        <section class="panel sp3">
+          <div class="panel-head">
+            <h2>Models</h2><span class="count" id="models-count">0</span>
+          </div>
+          <div class="panel-body">
+            <label class="sr-only" for="model-filter">Filter models</label>
+            <input id="model-filter" type="search" autocomplete="off" placeholder="Filter models">
+            <div id="models" style="margin-top:11px"></div>
+          </div>
+        </section>
+
+        <section class="panel sp3">
+          <div class="panel-head">
+            <h2>Routing activity</h2><span class="count" id="routes-count">0</span>
+          </div>
+          <div class="panel-body" id="routes"></div>
+        </section>
+      </div>
+    </div>
+  </section>
+
+  <!-- ── Settings ─────────────────────────────────────────────────────── -->
+  <section class="view view-scroll" id="view-settings">
+    <div class="page page-narrow">
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Connect a node</h2>
+          <span class="spacer"></span>
+          <button class="ghost mini" id="invite-show" type="button">Show my invite</button>
+        </div>
+        <div class="panel-body">
+          <div class="row">
+            <div class="field grow">
+              <label for="peer-invite">Peer invite</label>
+              <input id="peer-invite" type="text" autocomplete="off"
+                placeholder="Paste a peer invite (mesh3-...)">
+            </div>
+            <button id="peer-add" type="button" style="align-self:flex-end">Add peer</button>
+          </div>
+          <p id="peer-add-out" class="note muted hide"></p>
+          <p id="invite-out" class="note muted hide"></p>
+        </div>
+        <div class="panel-body flush scroll-x" id="peer-admin"></div>
+      </section>
+
+      <section class="panel" id="trust-card" style="display:none">
+        <div class="panel-head">
+          <h2>Trust policy</h2>
+          <span class="spacer"></span>
+          <span id="trust-default" class="tag"></span>
+          <button class="ghost mini" id="trust-toggle" type="button">Toggle default</button>
+        </div>
+        <div class="panel-note"><p id="trust-out" class="note muted hide"></p></div>
+        <div class="panel-body flush scroll-x" id="trust-grants"></div>
+      </section>
+
+      <section class="panel" id="keys-card" style="display:none">
+        <div class="panel-head"><h2>API keys</h2></div>
+        <div class="panel-body flush scroll-x" id="keys"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h2>This node</h2></div>
+        <div class="panel-body" id="node-info"></div>
+      </section>
+
+    </div>
+  </section>
+
+</main>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 </body>
 </html>
