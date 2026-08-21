@@ -16,7 +16,7 @@ use meshgpu_core::ollama_client::OllamaClient;
 // since that subcommand has its own --ollama-url flag and predates the
 // backend trait; it isn't worth special-casing through build_backend.
 use auth::AuthState;
-use meshgpu_crypto::identity::NodeIdentity;
+use meshgpu_crypto::identity::{IdentityError, NodeIdentity};
 use meshgpu_crypto::invite::InviteData;
 use meshgpu_net::mesh::Mesh;
 use meshgpu_net::peers_file::PeersFile;
@@ -306,12 +306,32 @@ fn data_dir_of(cli: &Cli) -> PathBuf {
     cli.data_dir.clone().unwrap_or_else(default_data_dir)
 }
 
+/// Load this node's identity, saying which of the several ways it can fail
+/// actually happened.
+///
+/// Collapsing these into "no identity found" is actively dangerous rather than
+/// merely unhelpful. There is no key rotation: every peer pins this public key,
+/// so replacing it ends every existing peer relationship. Telling an operator
+/// whose key is present but damaged that it is *missing*, and pointing them at
+/// `init`, walks them toward `init --rotate` when the right move was probably
+/// to restore the file.
 fn load_identity(identity_path: &Path) -> Result<NodeIdentity> {
-    NodeIdentity::load(identity_path).map_err(|_| {
-        anyhow!(
-            "no identity found at {}. Run `meshgpu init` first.",
-            identity_path.display()
-        )
+    let path = identity_path.display();
+    NodeIdentity::load(identity_path).map_err(|e| match e {
+        IdentityError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+            anyhow!("no identity found at {path}. Run `meshgpu init` first.")
+        }
+        IdentityError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => anyhow!(
+            "cannot read the identity at {path}: permission denied. \
+             The key must be readable by the user running meshgpu."
+        ),
+        IdentityError::Io(io) => anyhow!("cannot read the identity at {path}: {io}"),
+        IdentityError::InvalidKey => anyhow!(
+            "the identity at {path} exists but is not a valid key. Do not run \
+             `meshgpu init --rotate`: that mints a new identity, and because \
+             peers pin this public key it would end every existing peer \
+             relationship. Restore the file from a backup if you have one."
+        ),
     })
 }
 
@@ -816,6 +836,37 @@ async fn run() -> Result<()> {
                 lifetime_failure_weight: config.mesh.routing.lifetime_failure_weight,
                 recent_failure_penalty_ms: config.mesh.routing.recent_failure_penalty_ms,
             };
+            // Fail closed on a damaged peer allowlist, the same way a damaged
+            // trust.toml already does.
+            //
+            // `reconnect_saved_peers` treats a load failure as "no saved
+            // peers" and carries on. For an allowlist that is the wrong
+            // default twice over: every explicitly trusted key is dropped, and
+            // because trust-on-first-use is on unless `--no-tofu` is passed,
+            // the node then re-admits whoever dials it. The debounced saver
+            // would go on to write the resulting empty table over the damaged
+            // file, so the only copy of the allowlist is destroyed before
+            // anyone reads the warning.
+            //
+            // An absent file is not an error: that is a fresh node, and
+            // `PeersFile::load` already returns an empty set for it. Only a
+            // file that exists and cannot be read or parsed stops startup. The
+            // value is discarded here; this is a validity check, and the mesh
+            // loads the file again when it reconnects.
+            {
+                let peers_path = PeersFile::default_path(&data_dir);
+                PeersFile::load(&peers_path).await.with_context(|| {
+                    format!(
+                        "failed to load {}. This file is the peer allowlist, so \
+                         starting without it would silently drop every peer this \
+                         node trusts and fall back to admitting unknown peers. \
+                         Repair the file, or delete it to start with no saved \
+                         peers and re-add them by invite.",
+                        peers_path.display()
+                    )
+                })?;
+            }
+
             let trust_policy = Arc::new(
                 meshgpu_core::trust::TrustPolicy::load(&data_dir)
                     .context("failed to load trust.toml")?,
@@ -997,6 +1048,33 @@ async fn run() -> Result<()> {
                     // set changing because the peer set moved underneath us.
                     if mesh_caps.broadcast_capabilities_if_changed().await {
                         tracing::info!("advertisement changed; pushed to peers");
+                    }
+                }
+            });
+
+            // Pick up trust.toml edits made outside this process. `meshgpu
+            // trust` writes the file and reports success, but the daemon used
+            // to keep the policy it read at startup, so a revoked peer went on
+            // being served while the operator believed it was cut off.
+            let mesh_trust = Arc::clone(&mesh);
+            tokio::spawn(async move {
+                let mut last_seen: Option<SystemTime> = None;
+                // Prime from the current file so the policy loaded at startup
+                // is not immediately re-read and re-logged.
+                mesh_trust.reload_trust_policy_if_changed(&mut last_seen);
+                let mut ticker =
+                    tokio::time::interval(meshgpu_net::mesh::TRUST_POLICY_RELOAD_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    if let Some(policy) = mesh_trust.reload_trust_policy_if_changed(&mut last_seen)
+                    {
+                        tracing::info!(
+                            default_allow = policy.default_allow,
+                            grants = policy.grants.len(),
+                            "trust.toml changed on disk; policy reloaded"
+                        );
                     }
                 }
             });
@@ -1549,6 +1627,20 @@ fn print_pull_line(line: &str, in_progress: &mut bool) {
     }
 }
 
+/// Tell the operator when the edit they just made becomes real.
+///
+/// These commands only write the file. A running daemon re-reads it on a short
+/// interval, so the change lands within a few seconds rather than instantly,
+/// and a node that is not running picks it up at startup. Saying so matters
+/// most for `revoke`: an operator cutting off a peer should know whether they
+/// are already protected or still counting seconds.
+fn print_trust_takes_effect() {
+    println!(
+        "A running node applies this within {}s; a stopped one picks it up on next start.",
+        meshgpu_net::mesh::TRUST_POLICY_RELOAD_INTERVAL.as_secs()
+    );
+}
+
 fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
     use meshgpu_core::trust::TrustPolicy;
     let path = TrustPolicy::default_path(data_dir);
@@ -1602,11 +1694,13 @@ fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
                 .map_err(|e| anyhow!(e))?;
             policy.save(&path).context("failed to write trust.toml")?;
             println!("Wrote grant to {}.", path.display());
+            print_trust_takes_effect();
         }
         TrustAction::Revoke { peer } => {
             policy.revoke_peer(&peer).map_err(|e| anyhow!(e))?;
             policy.save(&path).context("failed to write trust.toml")?;
             println!("Revoked peer in {}.", path.display());
+            print_trust_takes_effect();
         }
         TrustAction::Default { allow, deny } => {
             if !allow && !deny {
@@ -1619,6 +1713,7 @@ fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
                 policy.default_allow,
                 path.display()
             );
+            print_trust_takes_effect();
         }
     }
 
@@ -1720,6 +1815,43 @@ mod cli_parse_tests {
             Commands::Start { rendezvous, .. } => assert!(rendezvous.is_none()),
             _ => panic!("expected Start"),
         }
+    }
+
+    /// A damaged key and a missing key need different answers. Reporting a
+    /// damaged key as missing points the operator at `init`, and from there at
+    /// `--rotate`, which would end every peer relationship this node has.
+    #[test]
+    fn a_damaged_identity_is_not_reported_as_a_missing_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+
+        let missing = dir.path().join("absent.key");
+        let err = match load_identity(&missing) {
+            Ok(_) => panic!("an absent key must not load"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("no identity found") && err.contains("meshgpu init"),
+            "a genuinely absent key should still point at init: {err}"
+        );
+
+        let damaged = dir.path().join("damaged.key");
+        std::fs::write(&damaged, b"not a 32 byte ed25519 key").unwrap();
+        let err = match load_identity(&damaged) {
+            Ok(_) => panic!("a damaged key must not load"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            !err.contains("no identity found"),
+            "a key that is present must not be reported as missing: {err}"
+        );
+        assert!(
+            err.contains("not a valid key"),
+            "the damaged case should say what is actually wrong: {err}"
+        );
+        assert!(
+            err.contains("rotate"),
+            "the damaged case must warn against rotating: {err}"
+        );
     }
 
     #[test]

@@ -57,6 +57,8 @@ MeshGPU enforces an **explicit peer allowlist**:
 
 **Revocation:** Removing a peer from the local allowlist (`meshgpu peers remove <fingerprint>`) only takes effect on this node. There is no mesh-wide revocation. If a peer's identity key is compromised, every node in the mesh must independently remove it.
 
+**A damaged allowlist stops the node.** `peers.json` is the allowlist, so a file that exists but cannot be read or parsed aborts startup rather than being treated as an empty one. Starting anyway would drop every explicitly trusted key and, because trust-on-first-use is the default, leave the node admitting whoever dialed it, all without the operator being told. An absent file is still fine: that is a fresh node.
+
 ---
 
 ## Rendering Peer Content
@@ -92,6 +94,29 @@ to another origin, and `default-src 'none'` refuses anything not named.
 payloads, asserting that every tag and attribute in the output comes from the
 renderer's own allowlist. Both layers are verified in a real browser against a
 backend that answers with those payloads.
+
+---
+
+## Trust Policy Propagation
+
+`trust.toml` is re-read by a running node every few seconds, so an edit made
+with `meshgpu trust` or by hand takes effect without a restart. This matters
+most for revocation: the window between deciding to cut a peer off and that
+decision being enforced is exactly the window in which the operator believes
+they are protected and are not.
+
+Two failures deliberately leave the policy already in effect alone rather than
+adopting a new one:
+
+- **A file that does not parse.** Someone is probably mid-edit. Falling back to
+  the allow-all default on a syntax error would silently widen access, which is
+  the same thing the startup loader refuses to do.
+- **A file that has disappeared.** Absent means "default policy" to a starting
+  node, but for a running one it is far more likely to be an accident, and
+  re-opening the node because a file vanished is not a useful behaviour.
+
+Both are logged at ERROR/WARN, and the reload is retried on the next tick, so a
+file saved in a broken state is picked up as soon as it parses.
 
 ---
 
