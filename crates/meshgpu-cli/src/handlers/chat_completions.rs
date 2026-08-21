@@ -10,7 +10,7 @@ use meshgpu_core::translate::{
     chat_request_to_ollama, map_finish_reason, ollama_chat_to_openai, ollama_tool_calls_to_openai,
 };
 use meshgpu_net::mesh::Mesh;
-use meshgpu_net::relay::{MAX_RELAY_RESPONSE_BYTES, RelayHeader, RelayMethod};
+use meshgpu_net::relay::{MAX_RELAY_RESPONSE_BYTES, RelayMethod};
 use std::sync::Arc;
 use tokio_stream::StreamExt;
 
@@ -453,7 +453,7 @@ async fn handle_mesh_chat(
         let guard = peer.metrics.start_request();
         let started = std::time::Instant::now();
 
-        match try_mesh_chat_peer(peer, req, stream, request_id, caller.clone()).await {
+        match try_mesh_chat_peer(mesh, peer, req, stream, request_id, caller.clone()).await {
             Ok(response) => {
                 peer.metrics.record_success(guard);
                 mesh.record_route(&req.model, node, score, true);
@@ -488,6 +488,7 @@ async fn handle_mesh_chat(
 
 /// Attempt a single mesh chat request to one peer.
 async fn try_mesh_chat_peer(
+    mesh: &Arc<Mesh>,
     peer: &meshgpu_net::mesh::ConnectedPeer,
     req: &ChatCompletionRequest,
     stream: bool,
@@ -504,7 +505,7 @@ async fn try_mesh_chat_peer(
         )
     })?;
 
-    let mut header = RelayHeader::new(RelayMethod::Chat, stream);
+    let mut header = mesh.signed_relay_header(RelayMethod::Chat, stream, &body);
     if let Some(id) = request_id {
         header = header.with_request_id(id);
     }

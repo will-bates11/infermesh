@@ -7,7 +7,7 @@ use meshgpu_core::openai_types::{
     EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage,
 };
 use meshgpu_net::mesh::Mesh;
-use meshgpu_net::relay::{MAX_RELAY_RESPONSE_BYTES, RelayHeader, RelayMethod};
+use meshgpu_net::relay::{MAX_RELAY_RESPONSE_BYTES, RelayMethod};
 use std::sync::Arc;
 
 use crate::auth::{Caller, CallerId};
@@ -121,7 +121,7 @@ async fn mesh_embeddings(
         )
     })?;
 
-    let mut header = RelayHeader::new(RelayMethod::Embed, false);
+    let mut header = mesh.signed_relay_header(RelayMethod::Embed, false, &body);
     if let Some(id) = request_id {
         header = header.with_request_id(id);
     }

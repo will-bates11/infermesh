@@ -158,7 +158,7 @@ The relay protocol is a simple framing over QUIC bidirectional streams:
 
 ```
 Client → Server:
-  Line 1: JSON RelayHeader {"method":"chat","stream":true}\n
+  Line 1: JSON RelayHeader {"method":"chat","stream":true,...}\n
   Remaining: JSON request body (Ollama format)
   FIN (close send direction)
 
@@ -167,12 +167,62 @@ Server → Client:
   FIN (close send direction)
 ```
 
+Header fields beyond `method` and `stream` carry request provenance and the
+forwarding budget. All of them are optional on the wire, so a peer running an
+older build still interoperates (its requests are simply judged as coming from
+the peer on the connection, and are never forwarded onward):
+
+| Field | Meaning |
+|---|---|
+| `origin` | Hex Ed25519 public key of the node that first issued the request |
+| `origin_ts` | Unix seconds the originator signed at |
+| `origin_sig` | Hex Ed25519 signature over origin, timestamp, method, and SHA-256 of the body |
+| `hops_remaining` | Forwards still permitted; each forward decrements it |
+| `path` | Node keys the request has already traversed, used to prevent loops |
+
 Supported methods:
 - `"chat"` → forwarded to Ollama's `/api/chat`
 - `"generate"` → forwarded to Ollama's `/api/generate`
 - `"embed"` → forwarded to Ollama's `/api/embed` (embeddings fall back to mesh peers when the model is not available locally)
 
 For streaming requests, the relay handler sends the response body incrementally as Ollama produces it: true end-to-end streaming with no buffering.
+
+### Multi-hop forwarding
+
+A node that receives a relay request for a model it does not have does not
+immediately refuse. If the header still has hop budget left, it looks for a
+peer that can serve the model, forwards the request there, and pipes the
+response back unchanged. Spokes on a hub-and-spoke mesh can therefore reach
+each other's models without being directly connected.
+
+Three properties keep this bounded and safe:
+
+- **Budget.** `hops_remaining` starts at `DEFAULT_MAX_RELAY_HOPS` (2) and is
+  decremented on every forward. At zero the request is answered locally or
+  refused.
+- **Loop prevention.** Each forwarder appends its own key to `path` and
+  refuses to forward to any node already listed, so a request cannot revisit
+  a node even if the topology has cycles.
+- **Provenance.** The trust policy is evaluated against the *signed*
+  originator, not against the peer on the connection. See
+  [THREAT_MODEL.md](THREAT_MODEL.md) for why that distinction matters.
+
+Refusals propagate with their reason intact: if the node two hops away denies
+the request on its trust policy, the originator sees `403`, not a generic
+relay failure.
+
+### Reachable model catalogue
+
+Capability messages carry a `reachable` list alongside the peer's own models:
+the models that peer can reach through *its* peers, with a hop count. A node
+merges those into its routing table so it can pick an indirect target, ordered
+after all direct candidates and then by hop count and routing score. Entries
+at or beyond the hop budget are dropped rather than advertised, so the
+catalogue never suggests a route the budget cannot actually traverse.
+
+Capability updates are re-broadcast whenever the advertised set changes, which
+includes the case where a new peer connects and widens what this node can
+reach.
 
 ---
 
@@ -189,12 +239,12 @@ Try Local Ollama
     ├── Success → Return response
     │
     ▼
-Query Mesh for model
+Query Mesh for model (direct peers, then peers reachable via a forward)
     │
     ├── No peers → Return 404
     │
     ▼
-Sort peers by score (ascending)
+Sort peers by score (ascending); indirect candidates follow direct ones
     │
     ▼
 For each peer (best first):

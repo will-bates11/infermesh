@@ -208,6 +208,13 @@ The peer resets the relay stream with a code that the caller decodes:
 A peer running a build that predates these codes closes the stream without
 one, which still falls back to a generic `502` naming the peer.
 
+These codes survive a forward. If the peer you are connected to does not have
+the model but can reach a node that does, it forwards the request and passes
+the far node's refusal back with its reason intact, so a trust denial two hops
+away still arrives as `403` rather than as a generic relay failure. The node
+named in the message is the peer this node talked to, which is the only hop it
+can attest to; the refusal may have originated further along that path.
+
 ---
 
 ## POST /v1/chat/completions
@@ -635,7 +642,13 @@ MeshGPU-specific endpoint that returns the current mesh state, peer list, and ro
 | `peers[].metrics.active_requests` | int | Currently in-flight requests |
 | `peers[].metrics.avg_latency_ms` | int | Exponential moving average latency |
 | `local_models` | array | Models available on local Ollama |
-| `mesh_models` | array | Models available on mesh peers |
+| `mesh_models` | array | Models this node can route to through the mesh |
+
+`mesh_models` covers both models a connected peer serves itself and models
+that peer can reach by forwarding one hop further. In the indirect case,
+`peer` names the peer this node would send the request to, not the node that
+ultimately serves it. A model reachable through more than one peer appears
+once, attributed to the peer that would be tried first.
 
 ---
 
