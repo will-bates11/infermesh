@@ -3,7 +3,7 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
 use meshgpu_core::backend::Backend;
 use meshgpu_core::openai_types::{ErrorBody, ErrorResponse};
@@ -258,6 +258,9 @@ pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Route
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(handlers::metrics::metrics))
+        // Opening the proxy's address in a browser is the first thing anyone
+        // tries, and a bare 404 gives no hint that there is a UI at all.
+        .route("/", get(|| async { Redirect::temporary("/dashboard") }))
         // The dashboard page itself is static and unauthenticated (it holds no
         // secrets); the `/v1/status` data it fetches stays behind the API-key
         // auth layer, and the page prompts for the key when it gets a 401.
