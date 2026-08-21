@@ -716,3 +716,108 @@ async fn oversized_control_stream_is_dropped_not_buffered() {
         .expect("a normal-size register must still succeed");
     assert_eq!(granted, 60);
 }
+
+/// #108: a node's model list must reach peers that are already connected.
+/// Capabilities used to be exchanged once at connect and never again, so a
+/// model added afterwards stayed invisible for the life of the connection.
+#[tokio::test]
+async fn test_capability_refresh_reaches_connected_peers() {
+    init_crypto();
+
+    let mesh1 = Arc::new(make_mesh("node1").await);
+    let mesh2 = Arc::new(make_mesh("node2").await);
+    let invite = InviteData::new(mesh1.local_addr(), mesh1.identity().public_key_bytes());
+
+    let listener = Arc::clone(&mesh1);
+    tokio::spawn(async move {
+        listener.accept_connections().await;
+    });
+    mesh2.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(mesh1.peer_count().await, 1);
+
+    // node2 starts with nothing advertised.
+    assert!(mesh1.all_mesh_models().await.is_empty());
+
+    // node2 gains a model and pushes.
+    let changed = mesh2
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "late-model".to_string(),
+            ..Default::default()
+        }])
+        .await;
+    assert!(changed, "a new model must count as a change");
+    mesh2.broadcast_capabilities().await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let seen: Vec<String> = mesh1
+        .all_mesh_models()
+        .await
+        .into_iter()
+        .map(|(model, _peer)| model)
+        .collect();
+    assert!(
+        seen.iter().any(|m| m == "late-model"),
+        "peer must learn a model added after connect, saw {seen:?}"
+    );
+
+    // Re-publishing the same list is not a change, so it does not push.
+    let unchanged = mesh2
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "late-model".to_string(),
+            ..Default::default()
+        }])
+        .await;
+    assert!(!unchanged, "an identical list must not count as a change");
+}
+
+/// A refresh must not reset the peer's scorer state. Rebuilding the
+/// ConnectedPeer on every refresh would hand the scorer a fresh PeerMetrics
+/// and silently erase the latency and failure history it routes on.
+#[tokio::test]
+async fn test_capability_refresh_preserves_peer_metrics() {
+    init_crypto();
+
+    let mesh1 = Arc::new(make_mesh("node1").await);
+    let mesh2 = Arc::new(make_mesh("node2").await);
+    let invite = InviteData::new(mesh1.local_addr(), mesh1.identity().public_key_bytes());
+
+    let listener = Arc::clone(&mesh1);
+    tokio::spawn(async move {
+        listener.accept_connections().await;
+    });
+    mesh2.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    // Give node1's view of node2 some history.
+    {
+        let peers = mesh1.peers_snapshot().await;
+        let peer = peers.values().next().expect("one peer");
+        for _ in 0..3 {
+            let guard = peer.metrics.start_request();
+            peer.metrics.record_failure(guard);
+        }
+        assert_eq!(peer.metrics.snapshot().failures, 3);
+    }
+
+    mesh2
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "another".to_string(),
+            ..Default::default()
+        }])
+        .await;
+    mesh2.broadcast_capabilities().await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let peers = mesh1.peers_snapshot().await;
+    let peer = peers.values().next().expect("peer still connected");
+    assert_eq!(
+        peer.metrics.snapshot().failures,
+        3,
+        "refresh must not reset the peer's failure history"
+    );
+    assert!(
+        peer.capabilities.models.iter().any(|m| m.name == "another"),
+        "and it must still have applied the new model list"
+    );
+}

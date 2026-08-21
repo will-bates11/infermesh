@@ -969,6 +969,36 @@ async fn run() -> Result<()> {
                 meshgpu_net::health::run_health_monitor(mesh_health, Duration::from_secs(30)).await;
             });
 
+            // Keep the advertised model list in step with the backend. Without
+            // this a node reads its models once at startup and never again, so
+            // a model pulled onto it later stays invisible to every peer for
+            // the life of the connection.
+            let mesh_caps = Arc::clone(&mesh);
+            let caps_backend = Arc::clone(&backend);
+            let caps_interval = Duration::from_secs(config.timeouts.capability_refresh_secs);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(caps_interval).await;
+                    let models = match caps_backend.list_models().await {
+                        Ok(tags) => tags
+                            .models
+                            .iter()
+                            .map(ModelCapability::from_ollama_model)
+                            .collect(),
+                        // A backend blip should not retract our advertised
+                        // models; keep the last known list and retry next tick.
+                        Err(e) => {
+                            tracing::debug!(error = %e, "capability refresh: backend unreachable");
+                            continue;
+                        }
+                    };
+                    if mesh_caps.update_capabilities(models).await {
+                        tracing::info!("local model list changed; pushing to peers");
+                        mesh_caps.broadcast_capabilities().await;
+                    }
+                }
+            });
+
             // Periodically reconcile the trusted-key set against peers.json so
             // `meshgpu peers remove` and `--no-tofu` take effect without a
             // daemon restart, and the set stays bounded over time.
