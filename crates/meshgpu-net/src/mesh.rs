@@ -1478,8 +1478,24 @@ impl Mesh {
         // names the peer a request would actually be sent to. Without this a
         // model that routing can reach is invisible on /v1/status, which reads
         // as the request being impossible rather than indirect.
+        //
+        // Anything we serve ourselves is skipped. A peer advertises what it
+        // can reach, which includes the models we told it about, so without
+        // this filter our own models come back to us as detours through a peer
+        // and read as if we needed one.
+        let local: HashSet<String> = self
+            .our_capabilities
+            .read()
+            .await
+            .models
+            .iter()
+            .map(|m| m.name.clone())
+            .collect();
         for peer in snapshot.values() {
             for reachable in &peer.capabilities.reachable {
+                if local.contains(&reachable.name) {
+                    continue;
+                }
                 if seen.insert(reachable.name.clone()) {
                     models.push((reachable.name.clone(), peer.capabilities.node_name.clone()));
                 }
