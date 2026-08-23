@@ -359,6 +359,7 @@ All persistent state lives in the data directory (`~/.meshgpu/` by default):
 ├── meshgpu.toml       # Optional daemon config ([proxy], [ollama], [backend], [auth], [cors], [mesh])
 ├── trust.toml         # Optional per-peer authorization policy (meshgpu trust)
 ├── rate_limiter.json  # Snapshotted per-peer rate-limiter state (survives restart)
+├── daemon.json        # Where the running daemon is listening (written by start/proxy)
 └── node_name.txt      # Display name set via `meshgpu init --name`
 ```
 
@@ -381,6 +382,33 @@ Raw binary file containing the 32-byte Ed25519 secret key. The public key is der
 ```
 
 Updated after every peer connect/disconnect. Loaded at startup for auto-reconnection.
+
+### `daemon.json`
+
+```json
+{
+  "host": "127.0.0.1",
+  "port": 8081,
+  "pid": 40213,
+  "node_name": "node-b",
+  "backend_url": "http://127.0.0.1:11435"
+}
+```
+
+Written by `meshgpu start` and `meshgpu proxy` once the HTTP listener has
+bound, and removed on clean shutdown. It exists so the read-only commands can
+resolve *which* daemon a data directory belongs to: `meshgpu --data-dir <dir>
+status` and `meshgpu --data-dir <dir> models` query the address recorded here
+rather than assuming `127.0.0.1:8080`. Without it, running several nodes on one
+host meant those commands answered about whichever node held the default port.
+
+An explicit `--host`/`--port` still wins. When either is given the address is
+the operator's, so the recorded node name, pid and backend URL are dropped
+rather than attached to an endpoint that may well be a different node.
+
+A daemon that is killed outright leaves the file behind. Readers treat it as a
+hint, not a fact: a connection failure against a recorded address says the
+record may be stale and names the pid that wrote it.
 
 ---
 
