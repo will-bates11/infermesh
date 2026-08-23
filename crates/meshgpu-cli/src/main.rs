@@ -1124,12 +1124,14 @@ async fn run() -> Result<()> {
 
             // Start HTTP proxy with mesh-aware state
             let auth = Arc::new(AuthState::from_config(&config.auth));
-            if auth.is_enabled() {
+            let auth_enabled = auth.is_enabled();
+            if auth_enabled {
                 tracing::info!(
                     keys = auth.key_usage().len(),
                     "HTTP API authentication enabled"
                 );
             }
+            announce_metrics_exposure(&config.metrics, auth_enabled, &host);
             let node_name_record = node_name.clone();
             let state = AppState {
                 backend: Arc::clone(&backend),
@@ -1139,6 +1141,7 @@ async fn run() -> Result<()> {
             };
             let router_config = RouterConfig {
                 allowed_origins: config.cors.allowed_origins.clone(),
+                metrics_require_auth: config.metrics.requires_auth(auth_enabled),
             };
             let app = proxy::create_router_with_config(state, router_config);
             let addr = format!("{host}:{port}");
@@ -1321,12 +1324,14 @@ async fn run() -> Result<()> {
             }
 
             let auth = Arc::new(AuthState::from_config(&config.auth));
-            if auth.is_enabled() {
+            let auth_enabled = auth.is_enabled();
+            if auth_enabled {
                 tracing::info!(
                     keys = auth.key_usage().len(),
                     "HTTP API authentication enabled"
                 );
             }
+            announce_metrics_exposure(&config.metrics, auth_enabled, &host);
             let node_name_record = node_name.clone();
             let state = AppState {
                 backend,
@@ -1336,6 +1341,7 @@ async fn run() -> Result<()> {
             };
             let router_config = RouterConfig {
                 allowed_origins: config.cors.allowed_origins.clone(),
+                metrics_require_auth: config.metrics.requires_auth(auth_enabled),
             };
             let app = proxy::create_router_with_config(state, router_config);
             let addr = format!("{host}:{port}");
@@ -1636,6 +1642,57 @@ enum DaemonQueryError {
         #[source]
         source: reqwest::Error,
     },
+}
+
+/// Say, once at startup, who can read `/metrics`.
+///
+/// The endpoint labels its counters with configured API-key names, each key's
+/// request and 429 totals, connected peer names and routing scores. That is a
+/// map of who has access to a shared node and of the fleet around it, and none
+/// of it is reachable through the authenticated API without credentials. Which
+/// way the endpoint is set is worth stating plainly rather than leaving to be
+/// discovered with curl.
+fn announce_metrics_exposure(
+    metrics: &meshgpu_core::config::MetricsConfig,
+    auth_enabled: bool,
+    host: &str,
+) {
+    if metrics.requires_auth(auth_enabled) {
+        eprintln!("/metrics requires an API key, as /v1/* does.");
+        return;
+    }
+    if metrics.is_explicit_opt_out(auth_enabled) {
+        eprintln!(
+            "WARNING: /metrics is unauthenticated by explicit config while /v1/* requires \
+             a key."
+        );
+        eprintln!(
+            "         It discloses API key names, per-key request and 429 counts, peer \
+             names and routing scores."
+        );
+        eprintln!("         Keep it on a trusted network, or remove [metrics] require_auth.");
+        return;
+    }
+    // No auth anywhere: the whole API is open, so /metrics is not the odd one
+    // out. Still worth flagging when the listener is not loopback-only, since
+    // that is when the disclosure leaves the machine.
+    if !host_is_loopback(host) {
+        eprintln!(
+            "Note: this node binds {host}, and /metrics is unauthenticated (as is the rest \
+             of the API)."
+        );
+        eprintln!("      Configure [auth] to require a key, or firewall the port.");
+    }
+}
+
+/// Whether a bind host keeps traffic on this machine. A hostname is treated as
+/// exposed: guessing that it resolves to loopback would suppress the warning
+/// in exactly the case it is for.
+fn host_is_loopback(host: &str) -> bool {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    }
 }
 
 /// Warn when the daemon that answered is not the node the data directory

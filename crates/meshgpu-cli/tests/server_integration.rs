@@ -3,7 +3,7 @@ use axum::routing::{get, post};
 use meshgpu::auth::AuthState;
 use meshgpu::proxy::{AppState, RouterConfig, create_router_with_config};
 use meshgpu_core::backend_ollama::OllamaBackend;
-use meshgpu_core::config::{ApiKeyConfig, AuthConfig};
+use meshgpu_core::config::{ApiKeyConfig, AuthConfig, MetricsConfig};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -27,6 +27,7 @@ async fn serve(state: AppState) -> SocketAddr {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -45,6 +46,7 @@ async fn test_health_endpoint_returns_200_ok() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -66,6 +68,7 @@ async fn test_chat_completions_ollama_unreachable_returns_openai_error_schema() 
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -104,6 +107,7 @@ async fn test_completions_ollama_unreachable_returns_openai_error_schema() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -158,6 +162,7 @@ async fn test_models_aggregates_from_mock_ollama() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -371,6 +376,7 @@ async fn test_chat_falls_back_to_mesh_peer_when_local_lacks_model() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -436,6 +442,7 @@ async fn test_chat_falls_back_to_mesh_when_local_ollama_down() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -472,6 +479,7 @@ async fn test_chat_n_greater_than_one_rejected_with_400() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -507,6 +515,7 @@ async fn test_chat_empty_messages_rejected_with_400() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -539,6 +548,7 @@ async fn test_completion_empty_prompt_rejected_with_400() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -750,6 +760,7 @@ async fn test_request_id_is_generated_when_absent() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -780,6 +791,7 @@ async fn test_request_id_is_honored_when_caller_provides_safe_value() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -812,6 +824,7 @@ async fn test_request_id_unsafe_input_replaced_with_generated_id() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -933,6 +946,7 @@ async fn test_chat_fails_over_to_second_peer_when_first_is_broken() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1095,6 +1109,7 @@ async fn test_relay_works_across_heterogeneous_backends() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1180,6 +1195,7 @@ async fn test_relay_denied_by_responder_trust_policy() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1258,6 +1274,7 @@ async fn test_relay_rate_limit_returns_429_after_quota() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1351,6 +1368,7 @@ async fn test_relay_allowed_by_explicit_grant() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1414,6 +1432,7 @@ async fn test_models_catalog_exposes_mesh_providers_and_capabilities() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1528,6 +1547,7 @@ async fn test_status_records_mesh_routing_decision() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1568,16 +1588,30 @@ async fn test_status_records_mesh_routing_decision() {
 /// Spin up an auth-enabled proxy (no mesh) against a mock Ollama and return
 /// its address.
 async fn auth_server(ollama_url: &str, auth: AuthConfig) -> SocketAddr {
+    auth_server_with_metrics(ollama_url, auth, MetricsConfig::default()).await
+}
+
+/// As `auth_server`, but with an explicit `[metrics]` section. The router is
+/// built through `MetricsConfig::requires_auth` exactly as the daemon does, so
+/// these tests exercise the real resolution rather than a hand-set flag.
+async fn auth_server_with_metrics(
+    ollama_url: &str,
+    auth: AuthConfig,
+    metrics: MetricsConfig,
+) -> SocketAddr {
+    let auth_state = Arc::new(AuthState::from_config(&auth));
+    let metrics_require_auth = metrics.requires_auth(auth_state.is_enabled());
     let state = AppState {
         backend: Arc::new(OllamaBackend::new(ollama_url)),
         mesh: None,
-        auth: Arc::new(AuthState::from_config(&auth)),
+        auth: auth_state,
         node_name: "test-node".to_string(),
     };
     let app = create_router_with_config(
         state,
         RouterConfig {
             allowed_origins: vec![],
+            metrics_require_auth,
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1792,6 +1826,7 @@ async fn test_models_catalog_exposes_context_length() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1864,6 +1899,7 @@ async fn test_hub_relays_to_spoke_that_dialed_it() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1958,6 +1994,7 @@ async fn test_streaming_relay_empty_peer_is_error_not_broken_stream() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2031,6 +2068,7 @@ async fn test_models_pull_relays_progress_from_peer() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2067,6 +2105,7 @@ async fn test_models_pull_without_mesh_is_rejected() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2103,6 +2142,7 @@ async fn test_models_pull_unknown_peer_is_404() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2144,6 +2184,7 @@ async fn test_add_peer_at_runtime_connects_without_restart() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2185,6 +2226,7 @@ async fn test_add_peer_without_mesh_is_rejected() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2218,6 +2260,7 @@ async fn test_add_peer_rejects_garbage_invite() {
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2250,6 +2293,7 @@ async fn serve_node_proxy(mesh: Arc<meshgpu_net::mesh::Mesh>, name: &'static str
         state,
         RouterConfig {
             allowed_origins: vec![],
+            ..Default::default()
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2602,4 +2646,110 @@ async fn test_unknown_model_still_fails_with_forwarding_enabled() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 404, "an unroutable model must still 404");
+}
+
+/// `/metrics` labels its counters with configured API-key names, each key's
+/// request and 429 totals, connected peer names and routing scores. On a node
+/// that requires a key for `/v1/status`, serving that unauthenticated was the
+/// one hole in an otherwise consistent perimeter.
+#[tokio::test]
+async fn metrics_is_behind_the_key_when_the_api_is() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: None,
+        keys: vec![key("alice", "sk-alice", None)],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+    let metrics = format!("http://{addr}/metrics");
+
+    let r = client.get(&metrics).send().await.unwrap();
+    assert_eq!(
+        r.status(),
+        401,
+        "an authenticated node must not disclose key names to an anonymous caller"
+    );
+
+    let r = client
+        .get(&metrics)
+        .bearer_auth("sk-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "a valid key still scrapes");
+    assert!(
+        r.text().await.unwrap().contains("meshgpu_"),
+        "the authenticated scrape returns real metrics, not an empty body"
+    );
+
+    // /health stays open: it carries nothing and is what a load balancer polls.
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "protecting /metrics must not drag /health behind a key"
+    );
+}
+
+/// Scraping over a trusted network is a normal deployment, so the operator can
+/// opt back out. What they could not do before is choose at all.
+#[tokio::test]
+async fn metrics_can_be_left_open_on_an_authenticated_node() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: None,
+        keys: vec![key("alice", "sk-alice", None)],
+    };
+    let addr = auth_server_with_metrics(
+        &format!("http://{ollama}"),
+        auth,
+        MetricsConfig {
+            require_auth: Some(false),
+        },
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "an explicit opt-out must keep an existing scraper working"
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401,
+        "opting metrics out must not open the rest of the API"
+    );
+}
+
+/// An unauthenticated node is unchanged: nothing on it requires a key, so
+/// `/metrics` is not the odd one out and scrapers keep working.
+#[tokio::test]
+async fn metrics_stays_open_when_nothing_else_is_protected() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let addr = auth_server(&format!("http://{ollama}"), AuthConfig::default()).await;
+    assert_eq!(
+        reqwest::get(format!("http://{addr}/metrics"))
+            .await
+            .unwrap()
+            .status(),
+        200,
+    );
 }

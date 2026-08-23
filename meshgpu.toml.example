@@ -52,6 +52,29 @@ recent_failure_penalty_ms = 500
 # name = "bob"
 # key = "sk-bob-your-secret"
 
+[metrics]
+# Whether /metrics requires the same Bearer token as /v1/*.
+#
+# The endpoint is not just throughput numbers: it labels counters with the API
+# key names configured above, each key's request and 429 totals, the names of
+# connected peers, and current routing scores. On a node that requires a key
+# for /v1/status, serving that to anonymous callers is the one hole in an
+# otherwise consistent perimeter.
+#
+# Unset (the default) means "follow [auth]": protected once any key is
+# configured, open when the API itself is open. Uncomment to override.
+#
+# Scraping unauthenticated is normal when the endpoint is on a private
+# interface, so this keeps an existing scraper working:
+# require_auth = false
+#
+# Setting require_auth = true with no key configured is rejected at startup:
+# with no keys the auth layer admits every caller, so it would read as
+# protection and provide none.
+#
+# An authenticated scrape counts against the presenting key's rate_per_minute,
+# so give a scraper its own key with no quota rather than sharing a limited one.
+
 [cors]
 # Origins allowed to make cross-origin requests to the proxy.
 # Defaults to common localhost origins when the [cors] section is omitted.

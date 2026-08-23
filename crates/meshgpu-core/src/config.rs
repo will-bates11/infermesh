@@ -19,6 +19,12 @@ pub enum ConfigError {
     },
     #[error("unrecognized backend kind {kind:?} in {path}; expected one of: ollama, openai, auto")]
     UnknownBackendKind { path: String, kind: String },
+    #[error(
+        "{path} sets [metrics] require_auth = true but configures no API keys, so \
+         nothing could present one and /metrics would stay open. Add an [auth] \
+         api_key or [[auth.keys]] entry, or remove the setting."
+    )]
+    MetricsAuthWithoutKeys { path: String },
 }
 
 /// Backend kinds the daemon knows how to build. An unrecognized kind (a typo,
@@ -47,6 +53,8 @@ pub struct Config {
     pub cors: CorsConfig,
     #[serde(default)]
     pub mesh: MeshConfig,
+    #[serde(default)]
+    pub metrics: MetricsConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -210,6 +218,16 @@ pub struct AuthConfig {
     pub keys: Vec<ApiKeyConfig>,
 }
 
+impl AuthConfig {
+    /// Whether any usable key is configured, and so whether the HTTP API is
+    /// authenticated at all. Mirrors what the proxy's auth state does with the
+    /// same config: an empty secret is not a key, it is a typo.
+    pub fn has_any_key(&self) -> bool {
+        self.api_key.as_ref().is_some_and(|k| !k.is_empty())
+            || self.keys.iter().any(|k| !k.key.is_empty())
+    }
+}
+
 /// A single named API key.
 #[derive(Debug, Deserialize, Clone)]
 pub struct ApiKeyConfig {
@@ -222,6 +240,56 @@ pub struct ApiKeyConfig {
     /// token-bucket limiter. `None` means unlimited.
     #[serde(default)]
     pub rate_per_minute: Option<u32>,
+}
+
+/// Prometheus `/metrics` exposure.
+///
+/// The endpoint carries more than throughput numbers: it labels counters with
+/// configured API-key *names* and each key's request and 429 totals, and it
+/// labels mesh counters with peer names and routing scores. None of that is
+/// reachable through the authenticated API without credentials, so on a node
+/// that has decided its API needs a key, leaving `/metrics` open contradicts
+/// that decision.
+///
+/// Scraping metrics unauthenticated is a normal pattern when the endpoint is
+/// on a private interface, so this stays configurable. What it must not be is
+/// unavailable: before this existed, an operator could not close the gap at
+/// all, because MeshGPU serves everything from one listener.
+#[derive(Debug, Deserialize, Default)]
+pub struct MetricsConfig {
+    /// Whether `/metrics` requires the same Bearer token as `/v1/*`.
+    ///
+    /// Unset (the default) means "follow `[auth]`": protected when any API key
+    /// is configured, open when the API itself is open. Set it explicitly to
+    /// override, e.g. `require_auth = false` to keep an existing scraper
+    /// working against an authenticated node on a trusted network.
+    #[serde(default)]
+    pub require_auth: Option<bool>,
+}
+
+impl MetricsConfig {
+    /// Whether the operator asked for protection that the rest of the config
+    /// cannot deliver. Requiring a key on `/metrics` with no key configured is
+    /// not a stricter posture: the auth layer admits every caller when no keys
+    /// exist, so the setting reads as protection and provides none. Refused at
+    /// load rather than left as a silent no-op.
+    pub fn asks_for_unenforceable_auth(&self, auth_enabled: bool) -> bool {
+        self.require_auth == Some(true) && !auth_enabled
+    }
+
+    /// Resolve the effective setting for a node whose API-key auth is or is
+    /// not enabled.
+    pub fn requires_auth(&self, auth_enabled: bool) -> bool {
+        self.require_auth.unwrap_or(auth_enabled)
+    }
+
+    /// Whether the operator turned protection off on a node that does
+    /// authenticate its API. Worth saying out loud at startup, because it is
+    /// the one combination where `/metrics` discloses things the rest of the
+    /// API refuses to.
+    pub fn is_explicit_opt_out(&self, auth_enabled: bool) -> bool {
+        auth_enabled && self.require_auth == Some(false)
+    }
 }
 
 /// CORS configuration for the HTTP proxy.
@@ -378,6 +446,19 @@ impl Config {
             });
         }
 
+        // Asking for a key on /metrics without configuring one reads as
+        // protection and delivers none: with no keys the auth layer admits
+        // every caller. Refuse rather than let the setting sit there doing
+        // nothing while the operator believes the endpoint is closed.
+        if config
+            .metrics
+            .asks_for_unenforceable_auth(config.auth.has_any_key())
+        {
+            return Err(ConfigError::MetricsAuthWithoutKeys {
+                path: path.display().to_string(),
+            });
+        }
+
         Ok(config)
     }
 }
@@ -431,6 +512,102 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let cfg = Config::load(dir.path()).unwrap();
         assert_eq!(cfg.proxy.port, 8080);
+    }
+
+    #[test]
+    fn metrics_follows_auth_unless_told_otherwise() {
+        let unset = MetricsConfig::default();
+        assert!(
+            unset.requires_auth(true),
+            "a node that requires a key for /v1/* must not serve key names openly"
+        );
+        assert!(
+            !unset.requires_auth(false),
+            "an open API means /metrics is not the odd one out; do not break scrapers"
+        );
+        assert!(!unset.is_explicit_opt_out(true));
+    }
+
+    #[test]
+    fn metrics_can_be_opened_or_closed_against_the_auth_default() {
+        let open = MetricsConfig {
+            require_auth: Some(false),
+        };
+        assert!(!open.requires_auth(true), "an explicit opt-out must hold");
+        assert!(
+            open.is_explicit_opt_out(true),
+            "opting out on an authenticated node is the case worth announcing"
+        );
+        assert!(
+            !open.is_explicit_opt_out(false),
+            "there is nothing to opt out of when nothing is authenticated"
+        );
+
+        let closed = MetricsConfig {
+            require_auth: Some(true),
+        };
+        assert!(
+            closed.requires_auth(false),
+            "a node may protect metrics without protecting the rest of the API"
+        );
+    }
+
+    #[test]
+    fn requiring_metrics_auth_without_keys_is_refused_not_ignored() {
+        // With no keys the auth layer admits every caller, so this setting
+        // would read as protection and provide none. It is the exact shape of
+        // silent no-op the rest of this config refuses.
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("meshgpu.toml"),
+            "[metrics]\nrequire_auth = true\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            Config::load(dir.path()),
+            Err(ConfigError::MetricsAuthWithoutKeys { .. })
+        ));
+
+        // An empty secret is a typo, not a key, so it does not satisfy it
+        // either.
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("meshgpu.toml"),
+            "[metrics]\nrequire_auth = true\n\n[auth]\napi_key = \"\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            Config::load(dir.path()),
+            Err(ConfigError::MetricsAuthWithoutKeys { .. })
+        ));
+
+        // With a real key it loads.
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("meshgpu.toml"),
+            "[metrics]\nrequire_auth = true\n\n[auth]\napi_key = \"s3cret\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(dir.path()).unwrap();
+        assert!(cfg.metrics.requires_auth(cfg.auth.has_any_key()));
+    }
+
+    #[test]
+    fn metrics_require_auth_is_read_from_the_config_file() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("meshgpu.toml"),
+            "[metrics]\nrequire_auth = false\n",
+        )
+        .unwrap();
+        let cfg = Config::load(dir.path()).unwrap();
+        assert_eq!(cfg.metrics.require_auth, Some(false));
+
+        // A config predating the section leaves it unset, not false.
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("meshgpu.toml"), "[proxy]\nport = 9000\n").unwrap();
+        let cfg = Config::load(dir.path()).unwrap();
+        assert_eq!(cfg.metrics.require_auth, None);
     }
 
     #[test]
