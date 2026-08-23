@@ -727,7 +727,34 @@ impl Mesh {
     /// model list changing at all.
     pub async fn outbound_capabilities(&self) -> CapabilityMessage {
         let mut caps = self.our_capabilities.read().await.clone();
-        caps.reachable = self.compute_reachable(&caps).await;
+        caps.reachable = self.compute_reachable(&caps, None).await;
+        caps
+    }
+
+    /// What we advertise to one specific peer.
+    ///
+    /// Split horizon: routes we learned *from* `recipient` are left out of what
+    /// we send *to* `recipient`. Telling a peer it can reach a model through us
+    /// when our own route to that model goes back through that same peer
+    /// describes a path that cannot work. The hop budget and the path check
+    /// stop it from looping, so the cost is not a hang, but the consequences
+    /// are real: the request burns a round trip to learn nothing, and the
+    /// failure it produces names the wrong node. A node whose own backend is
+    /// down asks a peer for its own model and is told "Peer 'other' could not
+    /// serve this request: its backend failed", which is a confident and
+    /// entirely wrong claim about a machine that is fine (#118).
+    ///
+    /// Excluding the recipient from the walk rather than filtering the result
+    /// afterwards means the next-best route through some *other* peer is still
+    /// advertised, instead of the model dropping out of the advertisement
+    /// because its shortest route happened to be the one being suppressed.
+    ///
+    /// Matching is by public key, not node name: names are not unique, and
+    /// suppressing the wrong peer's routes because two nodes share a name
+    /// would silently shrink what the mesh can reach.
+    pub async fn outbound_capabilities_for(&self, recipient: &[u8; 32]) -> CapabilityMessage {
+        let mut caps = self.our_capabilities.read().await.clone();
+        caps.reachable = self.compute_reachable(&caps, Some(recipient)).await;
         caps
     }
 
@@ -738,12 +765,21 @@ impl Mesh {
     /// advertisement stays bounded and cannot grow without limit as the mesh
     /// widens. Locally served models are excluded: advertising a detour to
     /// something we serve directly would only invite a pointless extra hop.
-    async fn compute_reachable(&self, ours: &CapabilityMessage) -> Vec<ReachableModel> {
+    async fn compute_reachable(
+        &self,
+        ours: &CapabilityMessage,
+        exclude: Option<&[u8; 32]>,
+    ) -> Vec<ReachableModel> {
         let local: HashSet<&str> = ours.models.iter().map(|m| m.name.as_str()).collect();
         // Keep the shortest known route per model name.
         let mut best: HashMap<String, ReachableModel> = HashMap::new();
 
-        for peer in self.peers_snapshot().await.values() {
+        for (key, peer) in self.peers_snapshot().await.iter() {
+            // Split horizon: never describe a route back to whoever we are
+            // describing it to. See `outbound_capabilities_for`.
+            if exclude == Some(key) {
+                continue;
+            }
             let via = peer.capabilities.node_name.clone();
             let direct = peer
                 .capabilities
@@ -807,9 +843,9 @@ impl Mesh {
     /// the peer learns our current models and we learn theirs. Each peer is
     /// handled on its own task so one slow or dead peer cannot stall the rest.
     pub async fn broadcast_capabilities(self: &Arc<Self>) {
-        let our_caps = self.outbound_capabilities().await;
         for (key, peer) in self.peers_snapshot().await.iter() {
-            let (key, conn, caps) = (*key, peer.connection.clone(), our_caps.clone());
+            let caps = self.outbound_capabilities_for(key).await;
+            let (key, conn) = (*key, peer.connection.clone());
             let name = peer.capabilities.node_name.clone();
             let mesh = Arc::clone(self);
             tokio::spawn(async move {
@@ -853,7 +889,7 @@ impl Mesh {
             .await?;
         tracing::info!(addr = %invite.addr, "QUIC connection established");
 
-        let our_caps = self.outbound_capabilities().await;
+        let our_caps = self.outbound_capabilities_for(&invite.public_key).await;
         let peer_caps = peer::exchange_capabilities(&connection, &our_caps)
             .await
             .map_err(|e| transport::TransportError::Tls(e.to_string()))?;
@@ -1015,7 +1051,17 @@ impl Mesh {
         send: quinn::SendStream,
         data: &[u8],
     ) {
-        let our_caps = self.outbound_capabilities().await;
+        // Resolve who is asking before answering, so the reply can leave out
+        // the routes we learned from them. This is the path a refresh loop
+        // runs on, so it is where a route reflected back at its source would
+        // otherwise be re-established every cycle. An unverifiable peer is
+        // still answered, with the unfiltered set since there is no identity
+        // to suppress against, and still not stored.
+        let key = connection_peer_key(connection);
+        let our_caps = match key.as_ref() {
+            Some(k) => self.outbound_capabilities_for(k).await,
+            None => self.outbound_capabilities().await,
+        };
         let peer_caps = match peer::handle_capability_exchange_data(send, data, &our_caps).await {
             Ok(caps) => caps,
             Err(e) => {
@@ -1024,7 +1070,7 @@ impl Mesh {
                 return;
             }
         };
-        let Some(key) = connection_peer_key(connection) else {
+        let Some(key) = key else {
             tracing::debug!("ignoring capability refresh from an unverifiable peer");
             return;
         };
