@@ -169,6 +169,25 @@ pub struct TimeoutsConfig {
     /// onto this node stays invisible to the rest of the mesh.
     #[serde(default = "default_capability_refresh_secs")]
     pub capability_refresh_secs: u64,
+    /// How often each side pings an otherwise-idle mesh connection. Must be at
+    /// most half of `peer_idle_timeout_secs`, or connections expire before
+    /// they can be kept alive.
+    #[serde(default = "default_peer_keepalive_secs")]
+    pub peer_keepalive_secs: u64,
+    /// How long a mesh connection may go unacknowledged before QUIC declares
+    /// it dead. This is what bounds how long a request already routed to a
+    /// peer that died without closing will stall before failing over, so
+    /// raising it for a flaky link trades responsiveness for tolerance.
+    #[serde(default = "default_peer_idle_timeout_secs")]
+    pub peer_idle_timeout_secs: u64,
+}
+
+fn default_peer_keepalive_secs() -> u64 {
+    2
+}
+
+fn default_peer_idle_timeout_secs() -> u64 {
+    10
 }
 
 /// Optional API key authentication for the HTTP proxy.
@@ -315,6 +334,8 @@ impl Default for TimeoutsConfig {
             peer_connect_secs: default_peer_connect_secs(),
             status_cli_secs: default_status_cli_secs(),
             capability_refresh_secs: default_capability_refresh_secs(),
+            peer_keepalive_secs: default_peer_keepalive_secs(),
+            peer_idle_timeout_secs: default_peer_idle_timeout_secs(),
         }
     }
 }

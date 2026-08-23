@@ -73,6 +73,9 @@ pub struct Mesh {
     /// wide mesh cannot turn into unbounded advertisement or an endless chain
     /// of forwards.
     max_relay_hops: u8,
+    /// Liveness settings reused when dialing out, so outbound connections
+    /// match the listener's.
+    transport_timeouts: transport::TransportTimeouts,
     /// The advertisement we last pushed. Our reachable set changes whenever a
     /// peer connects or leaves, not only when our own models change, so
     /// comparing the whole advertisement is what catches those.
@@ -515,6 +518,7 @@ impl Mesh {
         accept_any: bool,
         score_weights: ScoreWeights,
         trust_policy: Option<Arc<meshgpu_core::trust::TrustPolicy>>,
+        transport_timeouts: transport::TransportTimeouts,
     ) -> Result<Self, transport::TransportError> {
         let trusted_keys: transport::TrustedKeys = Arc::new(PlRwLock::new(HashSet::new()));
         let pending_punch_keys: transport::PendingPunchKeys =
@@ -529,6 +533,7 @@ impl Mesh {
             Arc::clone(&trusted_keys),
             Arc::clone(&pending_punch_keys),
             Arc::clone(&accept_any_flag),
+            transport_timeouts,
         )?;
         let endpoint = transport::create_endpoint(bind_addr, server_config).await?;
 
@@ -577,6 +582,7 @@ impl Mesh {
             saver,
             directory_registry: None,
             max_relay_hops: DEFAULT_MAX_RELAY_HOPS,
+            transport_timeouts,
             last_advertised: Mutex::new(None),
             trust_policy: PlRwLock::new(
                 trust_policy
@@ -880,7 +886,11 @@ impl Mesh {
         self: &Arc<Self>,
         invite: &InviteData,
     ) -> Result<(), transport::TransportError> {
-        let client_config = transport::build_client_config(&self.node_cert, invite.public_key)?;
+        let client_config = transport::build_client_config(
+            &self.node_cert,
+            invite.public_key,
+            self.transport_timeouts,
+        )?;
 
         tracing::info!(addr = %invite.addr, "connecting to peer");
         let connection = self
