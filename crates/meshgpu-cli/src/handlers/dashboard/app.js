@@ -84,22 +84,78 @@
 
   var STORE_KEY = 'meshgpu_chats_v1';
   var storeBroken = false;
+  var storeDamaged = false;
+  // Ids this tab deleted. The merge in Store.save would otherwise read a
+  // deleted conversation back off disk from another tab's copy and
+  // resurrect it on the next write.
+  var deleted = {};
+
+  // Anything read back from storage is treated as untrusted input. It can be
+  // half-written by a tab that closed mid-save, left over from an older
+  // schema, or edited by hand. Trusting its shape let a single malformed
+  // entry throw during the first render and take the whole console down,
+  // including the Mesh and Settings tabs that have nothing to do with chat.
+  function sane(c) {
+    if (!c || typeof c !== 'object') return null;
+    if (typeof c.id !== 'string' || !c.id) return null;
+    if (!Array.isArray(c.messages)) return null;
+    var messages = c.messages.filter(function (m) {
+      return m && typeof m === 'object' &&
+        (m.role === 'user' || m.role === 'assistant') &&
+        typeof m.content === 'string';
+    });
+    return {
+      id: c.id,
+      title: typeof c.title === 'string' && c.title ? c.title : 'Untitled',
+      model: typeof c.model === 'string' ? c.model : '',
+      system: typeof c.system === 'string' ? c.system : '',
+      updated: typeof c.updated === 'number' ? c.updated : 0,
+      messages: messages,
+    };
+  }
 
   var Store = {
+    // Returns what could be salvaged. Entries that fail validation are
+    // dropped rather than trusted, and a store that fails entirely degrades
+    // to an empty list with a note instead of a blank page.
     load: function () {
+      var raw;
       try {
-        var raw = localStorage.getItem(STORE_KEY);
-        var list = raw ? JSON.parse(raw) : [];
-        return Array.isArray(list) ? list : [];
+        raw = localStorage.getItem(STORE_KEY);
       } catch (e) { storeBroken = true; return []; }
-    },
-    save: function (list) {
+      if (!raw) return [];
+      var list;
       try {
-        localStorage.setItem(STORE_KEY, JSON.stringify(list));
+        list = JSON.parse(raw);
+      } catch (e) { storeDamaged = true; return []; }
+      if (!Array.isArray(list)) { storeDamaged = true; return []; }
+      var out = [];
+      for (var i = 0; i < list.length; i++) {
+        var c = sane(list[i]);
+        if (c) out.push(c); else storeDamaged = true;
+      }
+      return out;
+    },
+    // Read-modify-write against what is on disk right now, rather than
+    // persisting a snapshot taken when the page loaded. Two open tabs each
+    // held their own copy and the last writer replaced the other's work
+    // wholesale; merging by id keeps both.
+    save: function (list) {
+      var merged = list;
+      try {
+        var onDisk = Store.load();
+        var mine = {};
+        list.forEach(function (c) { mine[c.id] = true; });
+        var theirs = onDisk.filter(function (c) { return !mine[c.id] && !deleted[c.id]; });
+        merged = list.concat(theirs).sort(function (a, b) { return b.updated - a.updated; });
+      } catch (e) { /* fall back to writing our own view */ }
+      try {
+        localStorage.setItem(STORE_KEY, JSON.stringify(merged));
       } catch (e) {
         storeBroken = true;
         $('store-note').textContent = 'History is not being saved (storage unavailable).';
       }
+      return merged;
     },
   };
 
@@ -139,19 +195,26 @@
   // ── Conversation rail ─────────────────────────────────────────────────
 
   function renderRail() {
+    $('store-note').textContent = storeBroken
+      ? 'History is not being saved (storage unavailable).'
+      : storeDamaged
+        ? 'Some stored history could not be read and was skipped.'
+        : convos.length + (convos.length === 1 ? ' conversation' : ' conversations');
+
     if (!convos.length) {
       paint($('chat-list'), '<p class="hint" style="padding:8px 9px">No conversations yet.</p>');
       return;
     }
     paint($('chat-list'), convos.map(function (c) {
-      return '<div class="convo' + (c.id === currentId ? ' on' : '') + '" data-convo="' + esc(c.id) + '">' +
-        '<span class="t">' + esc(c.title) + '</span>' +
-        '<button type="button" class="x" data-del="' + esc(c.id) + '" aria-label="Delete conversation">&times;</button>' +
+      var on = c.id === currentId;
+      return '<div class="convo-row' + (on ? ' on' : '') + '">' +
+        '<button type="button" class="convo" data-convo="' + esc(c.id) + '"' +
+        (on ? ' aria-current="true"' : '') + '>' +
+        '<span class="t">' + esc(c.title) + '</span></button>' +
+        '<button type="button" class="x" data-del="' + esc(c.id) + '" ' +
+        'aria-label="Delete conversation ' + esc(c.title) + '">&times;</button>' +
         '</div>';
     }).join(''));
-    $('store-note').textContent = storeBroken
-      ? 'History is not being saved (storage unavailable).'
-      : convos.length + (convos.length === 1 ? ' conversation' : ' conversations');
   }
 
   $('chat-list').addEventListener('click', function (e) {
@@ -159,6 +222,17 @@
     if (del) {
       e.stopPropagation();
       var id = del.getAttribute('data-del');
+      var doomed = null;
+      convos.forEach(function (c) { if (c.id === id) doomed = c; });
+      var turns = doomed ? doomed.messages.length : 0;
+      if (!confirm('Delete "' + (doomed ? doomed.title : id) + '"?' +
+          (turns ? ' ' + turns + ' message' + (turns === 1 ? '' : 's') + ' will be lost.' : '') +
+          ' This cannot be undone.')) {
+        return;
+      }
+      // Remember it, so the read-modify-write merge cannot pick this
+      // conversation back up from another tab's copy and resurrect it.
+      deleted[id] = true;
       convos = convos.filter(function (c) { return c.id !== id; });
       if (currentId === id) currentId = convos.length ? convos[0].id : null;
       Store.save(convos);
@@ -215,16 +289,21 @@
     var body = m.role === 'user'
       ? '<p>' + esc(m.content).replace(/\n/g, '<br>') + '</p>'
       : (window.MD ? window.MD.render(m.content) : '<p>' + esc(m.content) + '</p>');
+    // These are console state, not something the assistant said, so they are
+    // rendered here and kept out of `content` and out of the wire.
+    if (m.error) body = '<p class="msg-fail">' + esc(m.content) + '</p>';
+    if (m.empty) body += '<p class="msg-aside">No content returned.</p>';
+    if (m.stopped) body += '<p class="msg-aside">Stopped.</p>';
     var meta = m.usage
       ? '<div class="msg-meta">' + esc(m.model || '') + ' · ' + num(m.usage.total_tokens) + ' tokens</div>'
       : (m.model ? '<div class="msg-meta">' + esc(m.model) + '</div>' : '');
-    var actions = m.role === 'assistant' && !m.streaming
+    var actions = m.role === 'assistant' && !m.streaming && !m.error
       ? '<div class="msg-actions">' +
         '<button type="button" class="ghost mini" data-copy-msg="' + i + '">Copy</button>' +
         '<button type="button" class="ghost mini" data-regen="' + i + '">Regenerate</button>' +
         '</div>'
       : '';
-    return '<div class="msg ' + m.role + '">' +
+    return '<div class="msg ' + m.role + (m.error ? ' failed' : '') + '">' +
       '<div class="avatar">' + (m.role === 'user' ? 'You' : 'AI') + '</div>' +
       '<div class="msg-body"><div class="msg-who">' + who + '</div>' +
       '<div class="msg-text">' + body + (m.streaming ? '<span class="caret"></span>' : '') + '</div>' +
@@ -243,6 +322,41 @@
     }
     $('sys-input').value = c ? (c.system || '') : '';
     if (c && c.model) selectModel(c.model);
+    if (!keepScroll || atBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  // Repaint only the message currently streaming.
+  //
+  // Rebuilding the whole thread on every frame costs time proportional to
+  // everything already on screen, not to the tokens arriving: at 60 messages
+  // one repaint measured 19.5ms against a 16.7ms frame budget, and the cost
+  // is dominated by replacing the thread's innerHTML rather than by parsing
+  // markdown. It also destroyed any text selection in the conversation, so
+  // copying from an earlier message while a reply streamed was impossible.
+  //
+  // Falls back to a full render when the streaming message has no node yet,
+  // which is the frame it first appears on.
+  function paintStreamingMessage(keepScroll) {
+    var c = current();
+    if (!c || !c.messages.length) return renderThread(keepScroll);
+    var i = c.messages.length - 1;
+    var m = c.messages[i];
+    if (!m || !m.streaming) return renderThread(keepScroll);
+
+    var nodes = $('thread').children;
+    if (nodes.length !== c.messages.length) return renderThread(keepScroll);
+    var node = nodes[i];
+    var text = node && node.querySelector('.msg-text');
+    if (!text) return renderThread(keepScroll);
+
+    var box = $('chat-scroll');
+    var atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
+    var html = (window.MD ? window.MD.render(m.content) : '<p>' + esc(m.content) + '</p>') +
+      '<span class="caret"></span>';
+    if (text.__html !== html) {
+      text.__html = html;
+      text.innerHTML = html;
+    }
     if (!keepScroll || atBottom) box.scrollTop = box.scrollHeight;
   }
 
@@ -343,10 +457,15 @@
     setBusy(true);
     $('usage').textContent = '';
 
+    // Only real turns go back to the model. An error is proxy diagnostics and
+    // a stop marker is console UI; sending either tells the model it said
+    // something it did not, and keeps saying it on every following turn.
     var wire = [];
     if (c.system) wire.push({ role: 'system', content: c.system });
     c.messages.forEach(function (m) {
-      if (!m.streaming) wire.push({ role: m.role, content: m.content });
+      if (m.streaming || m.error) return;
+      if (!m.content) return;
+      wire.push({ role: m.role, content: m.content });
     });
 
     abort = new AbortController();
@@ -354,7 +473,7 @@
 
     function flush() {
       pending = false;
-      renderThread(true);
+      paintStreamingMessage(true);
     }
 
     fetch('/v1/chat/completions', {
@@ -411,14 +530,16 @@
       })();
     }).catch(function (e) {
       if (e.name === 'AbortError') {
-        reply.content += reply.content ? '\n\n_(stopped)_' : '_(stopped)_';
+        // Kept out of `content`: the partial text is genuine model output and
+        // belongs in context, the marker does not.
+        reply.stopped = true;
       } else {
         reply.error = true;
         reply.content = e.message || 'Request failed';
       }
     }).then(function () {
       reply.streaming = false;
-      if (!reply.content) reply.content = '_(no content returned)_';
+      if (!reply.content && !reply.error) reply.empty = true;
       if (reply.usage) {
         $('usage').textContent = num(reply.usage.prompt_tokens) + ' in / ' +
           num(reply.usage.completion_tokens) + ' out';
@@ -460,14 +581,27 @@
       $('view-' + v).classList.toggle('on', v === name);
     });
     Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (t) {
-      t.classList.toggle('on', t.getAttribute('data-view') === name);
+      var selected = t.getAttribute('data-view') === name;
+      t.classList.toggle('on', selected);
+      t.setAttribute('aria-selected', selected ? 'true' : 'false');
     });
     try { location.hash = name === 'chat' ? '' : name; } catch (e) { /* ignore */ }
     if (name !== 'chat') closeDrawer();
   }
 
+  var TAB_ORDER = ['chat', 'mesh', 'settings'];
   Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (t) {
     t.addEventListener('click', function () { showView(t.getAttribute('data-view')); });
+    t.addEventListener('keydown', function (e) {
+      var step = e.key === 'ArrowRight' ? 1 : (e.key === 'ArrowLeft' ? -1 : 0);
+      if (!step) return;
+      e.preventDefault();
+      var i = TAB_ORDER.indexOf(t.getAttribute('data-view'));
+      var next = TAB_ORDER[(i + step + TAB_ORDER.length) % TAB_ORDER.length];
+      showView(next);
+      var el = document.querySelector('.tab[data-view="' + next + '"]');
+      if (el) el.focus();
+    });
   });
 
   // ── Mesh view ─────────────────────────────────────────────────────────

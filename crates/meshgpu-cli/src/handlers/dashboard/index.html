@@ -24,13 +24,16 @@
       <path d="M11 7.2 6.3 15M13 7.2l4.7 7.8M7.3 17.3h9.4"/>
     </svg>
   </span>
-  <span class="brand-name">MeshGPU</span>
+  <h1 class="brand-name">MeshGPU</h1>
 
-  <nav class="tabs" aria-label="Sections">
-    <button type="button" class="tab on" data-view="chat">Chat</button>
-    <button type="button" class="tab" data-view="mesh">Mesh</button>
-    <button type="button" class="tab" data-view="settings">Settings</button>
-  </nav>
+  <div class="tabs" role="tablist" aria-label="Sections">
+    <button type="button" class="tab on" role="tab" aria-selected="true"
+      aria-controls="view-chat" data-view="chat">Chat</button>
+    <button type="button" class="tab" role="tab" aria-selected="false"
+      aria-controls="view-mesh" data-view="mesh">Mesh</button>
+    <button type="button" class="tab" role="tab" aria-selected="false"
+      aria-controls="view-settings" data-view="settings">Settings</button>
+  </div>
 
   <div class="topbar-right">
     <span class="livetag" id="livetag">
@@ -49,7 +52,7 @@
 <main class="views">
 
   <!-- ── Chat ─────────────────────────────────────────────────────────── -->
-  <section class="view view-chat on" id="view-chat">
+  <section class="view view-chat on" id="view-chat" role="tabpanel" tabindex="0">
     <div class="scrim" id="scrim"></div>
 
     <aside class="rail" id="rail" aria-label="Conversations">
@@ -107,7 +110,7 @@
   </section>
 
   <!-- ── Mesh ─────────────────────────────────────────────────────────── -->
-  <section class="view view-scroll" id="view-mesh">
+  <section class="view view-scroll" id="view-mesh" role="tabpanel" tabindex="0">
     <div class="page">
       <section class="stats" id="stats" aria-label="Mesh summary"></section>
 
@@ -141,7 +144,7 @@
   </section>
 
   <!-- ── Settings ─────────────────────────────────────────────────────── -->
-  <section class="view view-scroll" id="view-settings">
+  <section class="view view-scroll" id="view-settings" role="tabpanel" tabindex="0">
     <div class="page page-narrow">
 
       <section class="panel">

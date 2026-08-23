@@ -228,6 +228,78 @@ mod tests {
         }
     }
 
+    /// Anything carrying a click handler must also be reachable by keyboard.
+    /// The conversation rows were `div`s, so switching conversations was
+    /// mouse-only while the destructive delete control beside them was not.
+    #[test]
+    fn interactive_rows_are_real_buttons() {
+        assert!(
+            !APP_JS.contains(r#"<div class="convo'"#),
+            "a conversation row must be a button, not a div with a handler"
+        );
+        assert!(
+            APP_JS.contains(r#"<button type="button" class="convo""#),
+            "the conversation row is missing its button element"
+        );
+    }
+
+    /// A tab set has to announce itself as one, or a screen reader hears three
+    /// unrelated buttons with no indication of which view is current.
+    #[test]
+    fn the_tab_bar_is_marked_up_as_tabs() {
+        assert!(INDEX_HTML.contains(r#"role="tablist""#));
+        assert!(INDEX_HTML.contains(r#"role="tab""#));
+        assert!(INDEX_HTML.contains(r#"role="tabpanel""#));
+        assert!(INDEX_HTML.contains(r#"aria-controls="view-chat""#));
+        assert!(
+            APP_JS.contains("aria-selected"),
+            "the selected tab must be updated, not only styled"
+        );
+        assert!(
+            INDEX_HTML.contains("<h1"),
+            "the document needs a top-level heading"
+        );
+    }
+
+    /// Streaming must not rebuild the whole thread each frame: the cost grows
+    /// with the conversation rather than with the tokens arriving, and a full
+    /// repaint destroys any text selection in it.
+    #[test]
+    fn streaming_repaints_only_the_streaming_message() {
+        assert!(
+            APP_JS.contains("function paintStreamingMessage"),
+            "streaming needs a scoped repaint path"
+        );
+        assert!(
+            APP_JS.contains("paintStreamingMessage(true)"),
+            "the streaming flush must use the scoped repaint, not renderThread"
+        );
+    }
+
+    /// A failure is proxy diagnostics, not a turn the assistant took. Sending
+    /// it back tells the model it said something it did not.
+    #[test]
+    fn failed_turns_are_kept_out_of_the_wire() {
+        assert!(
+            APP_JS.contains("if (m.streaming || m.error) return;"),
+            "errored messages must be excluded when building the request"
+        );
+    }
+
+    /// Deleting a conversation destroys the only copy of that data.
+    #[test]
+    fn deleting_a_conversation_is_confirmed() {
+        let at = APP_JS
+            .find("data-del")
+            .and_then(|i| APP_JS[i..].find("getAttribute('data-del')").map(|j| i + j))
+            .expect("the delete handler reads the id");
+        let window = &APP_JS[at..(at + 700).min(APP_JS.len())];
+        assert!(
+            window.contains("confirm("),
+            "delete must be confirmed before it destroys the conversation"
+        );
+    }
+
     /// The error slot is where an unreachable proxy is reported. Without a
     /// live region that message is shown but never announced.
     #[test]
