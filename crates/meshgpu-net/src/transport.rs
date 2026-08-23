@@ -16,16 +16,27 @@ use thiserror::Error;
 /// How often each side sends a QUIC keep-alive ping. An alive peer therefore
 /// pings well within [`MESH_MAX_IDLE`], so an otherwise-idle mesh connection
 /// stays up indefinitely; only a peer that stops answering is torn down.
-const MESH_KEEPALIVE: Duration = Duration::from_secs(10);
+const MESH_KEEPALIVE: Duration = Duration::from_secs(2);
 
 /// How long a connection may go without acknowledged traffic before QUIC
 /// declares it dead. Kept to a few missed keep-alives (not the protocol
 /// maximum) so an abruptly-dead peer -- SIGKILL, crash, network partition --
-/// is detected in ~30s: its connection then errors, in-flight relay reads
+/// is detected quickly: its connection then errors, in-flight relay reads
 /// fail instead of hanging, the routing loop fails over to a healthy peer, and
 /// the health monitor evicts it. Previously this was 300s, so a dead peer
 /// stayed the preferred route with requests hanging for up to 5 minutes (#88).
-const MESH_MAX_IDLE: Duration = Duration::from_secs(30);
+///
+/// This is what bounds how long a request to a silently-dead peer stalls, and
+/// it is deliberately the *only* thing that bounds it. An application-level
+/// deadline on time-to-first-byte looks like the more precise fix but cannot
+/// work: a relayed request produces no bytes until the responder's backend
+/// produces its first token, and a large model with a long prompt can take
+/// tens of seconds to do that. Any first-byte deadline short enough to catch a
+/// dead peer would also abort a healthy one mid prompt-eval. Transport
+/// liveness is the only signal that distinguishes "gone" from "still working",
+/// so the keep-alive cadence above, not a timer around the read, is the knob
+/// that matters (#117).
+const MESH_MAX_IDLE: Duration = Duration::from_secs(10);
 
 /// Shared trust-set type used by the verifier and the mesh manager.
 /// `parking_lot::RwLock` is used so the verifier (called inside rustls' TLS
@@ -89,7 +100,11 @@ pub fn build_server_config(
 
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(MESH_KEEPALIVE));
-    transport.max_idle_timeout(Some(MESH_MAX_IDLE.try_into().expect("30 s fits in VarInt")));
+    transport.max_idle_timeout(Some(
+        MESH_MAX_IDLE
+            .try_into()
+            .expect("the idle timeout fits in a VarInt"),
+    ));
     server_config.transport_config(Arc::new(transport));
 
     Ok(server_config)
@@ -117,7 +132,11 @@ pub fn build_client_config(
 
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(MESH_KEEPALIVE));
-    transport.max_idle_timeout(Some(MESH_MAX_IDLE.try_into().expect("30 s fits in VarInt")));
+    transport.max_idle_timeout(Some(
+        MESH_MAX_IDLE
+            .try_into()
+            .expect("the idle timeout fits in a VarInt"),
+    ));
     client_config.transport_config(Arc::new(transport));
 
     Ok(client_config)

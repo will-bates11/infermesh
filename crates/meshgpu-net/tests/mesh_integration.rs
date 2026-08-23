@@ -904,3 +904,83 @@ async fn a_damaged_trust_file_does_not_widen_the_live_policy() {
         "the revocation already in effect must survive a damaged file"
     );
 }
+
+/// Split horizon: what we tell a peer must never include routes we learned
+/// from that peer. Describing a path back through the node being told about it
+/// costs a wasted round trip and, worse, makes the resulting failure name the
+/// wrong machine.
+#[tokio::test]
+async fn a_peer_is_not_told_about_routes_it_taught_us() {
+    init_crypto();
+    let hub = std::sync::Arc::new(make_mesh("hub").await);
+    let spoke_b = std::sync::Arc::new(make_mesh("spoke-b").await);
+    let spoke_c = std::sync::Arc::new(make_mesh("spoke-c").await);
+
+    hub.update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+        name: "alpha".to_string(),
+        ..Default::default()
+    }])
+    .await;
+    spoke_b
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "beta".to_string(),
+            ..Default::default()
+        }])
+        .await;
+    spoke_c
+        .update_capabilities(vec![meshgpu_core::capability::ModelCapability {
+            name: "gamma".to_string(),
+            ..Default::default()
+        }])
+        .await;
+
+    // Both spokes dial the hub; they never learn about each other directly.
+    let invite = InviteData::new(hub.local_addr(), hub.identity().public_key_bytes());
+    let listener = std::sync::Arc::clone(&hub);
+    tokio::spawn(async move { listener.accept_connections().await });
+
+    spoke_b.connect_to_peer(&invite).await.unwrap();
+    spoke_c.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    hub.broadcast_capabilities().await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    let b_key = spoke_b.identity().public_key_bytes();
+    let c_key = spoke_c.identity().public_key_bytes();
+
+    // The unfiltered view is what the hub can actually reach, and it is the
+    // basis for change detection, so it must still list both spokes' models.
+    let everything = hub.outbound_capabilities().await;
+    assert!(
+        everything.reachable.iter().any(|r| r.name == "beta"),
+        "the hub really can reach beta: {:?}",
+        everything.reachable
+    );
+
+    // But what it sends to B must not describe a route to B's own model that
+    // runs back through B.
+    let to_b = hub.outbound_capabilities_for(&b_key).await;
+    assert!(
+        !to_b.reachable.iter().any(|r| r.name == "beta"),
+        "the hub told B it can reach beta, whose only route is back through B: {:?}",
+        to_b.reachable
+    );
+    assert!(
+        to_b.reachable.iter().any(|r| r.name == "gamma"),
+        "gamma was learned from C, so B must still be told about it: {:?}",
+        to_b.reachable
+    );
+
+    // And symmetrically for C.
+    let to_c = hub.outbound_capabilities_for(&c_key).await;
+    assert!(
+        !to_c.reachable.iter().any(|r| r.name == "gamma"),
+        "the hub told C it can reach gamma, whose only route is back through C: {:?}",
+        to_c.reachable
+    );
+    assert!(
+        to_c.reachable.iter().any(|r| r.name == "beta"),
+        "beta was learned from B, so C must still be told about it: {:?}",
+        to_c.reachable
+    );
+}

@@ -163,7 +163,7 @@ Symmetric NAT (common on corporate networks and some mobile providers) can block
 QUIC uses UDP, which is stateless. Some firewalls and network appliances:
 
 - **Block UDP by default:** Ensure UDP is explicitly allowed on the mesh port.
-- **Apply short idle timeouts to UDP flows:** MeshGPU sends QUIC keep-alive packets every 10 seconds to prevent this.
+- **Apply short idle timeouts to UDP flows:** MeshGPU sends QUIC keep-alive packets every 2 seconds to prevent this.
 - **Throttle or QoS UDP traffic:** QUIC is resilient to packet loss and reordering, so throttling typically degrades performance rather than breaking connectivity.
 
 If UDP is completely blocked on your network, MeshGPU currently has no fallback. TCP-based transport is not supported.
@@ -212,7 +212,7 @@ QUIC connections are kept alive with:
 - **Ping interval:** Every 10 seconds
 - **Idle timeout:** 5 minutes
 
-If a peer becomes unreachable, the connection will be detected as closed within ~30 seconds by the health monitor and removed from the peer list.
+If a peer becomes unreachable, its connection is torn down by the QUIC idle timeout within ~10 seconds and removed from the peer list. That bound is also what caps how long a request already routed to a peer that died without closing will wait before failing over to another peer.
 
 ---
 
