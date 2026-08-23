@@ -114,7 +114,7 @@ Create self-signed TLS certificate from Ed25519 key (rcgen)
 Configure QUIC server with:
   - Mutual TLS (TrustedClientsVerifier: admits trusted keys, or any key while TOFU is on)
   - ALPN: "meshgpu/1"
-  - Keep-alive: 10s pings, 5min idle timeout
+  - Keep-alive: 2s pings, 10s idle timeout
 Bind QUIC endpoint on mesh-port
 Load saved peers from peers.json
 Attempt reconnection to each saved peer
@@ -223,6 +223,16 @@ catalogue never suggests a route the budget cannot actually traverse.
 Capability updates are re-broadcast whenever the advertised set changes, which
 includes the case where a new peer connects and widens what this node can
 reach.
+
+The catalogue is filtered per recipient (**split horizon**): routes learned
+from a peer are left out of what is advertised back to that peer. Otherwise
+each pair of nodes accumulates a mutual route that cannot work, since its next
+hop is the node being told about it. The hop budget and the `path` check stop
+that from looping, but the request still burns a round trip, and the failure it
+produces names the wrong node: a node whose own backend is down would ask a
+peer for its own model and be told that peer's backend had failed. The
+recipient is excluded from the walk rather than filtered out of the result, so
+a next-best route through some other peer is still advertised.
 
 ---
 
