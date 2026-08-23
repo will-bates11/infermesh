@@ -42,7 +42,7 @@ Requests without a valid token receive `401 Unauthorized`:
 }
 ```
 
-The `/health` and `/metrics` endpoints are always unauthenticated.
+`/health` is always unauthenticated. `/metrics` requires the same Bearer token whenever an API key is configured, because it discloses key names and per-key volumes; see [GET /metrics](#get-metrics).
 
 ---
 
@@ -59,7 +59,13 @@ ok
 
 ## GET /metrics
 
-Prometheus metrics endpoint. Exposes HTTP request counters, latency histograms, and connected peer counts. No authentication required.
+Prometheus metrics endpoint. Exposes HTTP request counters, latency histograms, and connected peer counts.
+
+**Authentication.** This endpoint labels counters with configured API-key names, each key's admitted-request and `429` totals, connected peer names, and routing scores, so it requires the same Bearer token as `/v1/*` whenever any key is configured. On a node with no keys the whole API is open and this endpoint is too, unchanged.
+
+Override with `[metrics] require_auth` in `meshgpu.toml`: `false` keeps an existing scraper working against an authenticated node on a trusted network. `true` without any configured key is rejected at startup, since with no keys nothing could present one.
+
+An authenticated scrape is attributed to the presenting key and counts against that key's `rate_per_minute`, so give a scraper a key with no quota rather than sharing a rate-limited one.
 
 **Response:** `200 OK` with `Content-Type: text/plain; version=0.0.4; charset=utf-8`
 

@@ -225,8 +225,18 @@ fn build_cors(allowed_origins: &[String]) -> CorsLayer {
         .allow_headers(AllowHeaders::mirror_request())
 }
 
+#[derive(Default)]
 pub struct RouterConfig {
     pub allowed_origins: Vec<String>,
+    /// Put `/metrics` behind the same Bearer-token check as `/v1/*`.
+    ///
+    /// The endpoint labels counters with API-key names, per-key request and
+    /// 429 totals, peer names and routing scores. On a node that requires a
+    /// key for `/v1/status`, serving all of that unauthenticated is the one
+    /// hole in an otherwise consistent perimeter. Resolved by
+    /// `MetricsConfig::requires_auth`, which defaults it to whether the node
+    /// authenticates its API at all.
+    pub metrics_require_auth: bool,
 }
 
 pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Router {
@@ -255,9 +265,20 @@ pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Route
             auth_middleware,
         ));
 
+    // Built separately from the always-open routes so it can be layered with
+    // the auth middleware without dragging `/health` and the dashboard assets
+    // behind a key as well.
+    let mut metrics_route = Router::new().route("/metrics", get(handlers::metrics::metrics));
+    if config.metrics_require_auth {
+        metrics_route = metrics_route.layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
+    }
+
     Router::new()
         .route("/health", get(health))
-        .route("/metrics", get(handlers::metrics::metrics))
+        .merge(metrics_route)
         // Opening the proxy's address in a browser is the first thing anyone
         // tries, and a bare 404 gives no hint that there is a UI at all.
         .route("/", get(|| async { Redirect::temporary("/dashboard") }))

@@ -197,7 +197,8 @@ api_key = "your-secret-key"
 When set:
 - All `/v1/*` requests must include `Authorization: Bearer <key>`.
 - Requests without a valid key receive `401 Unauthorized` with an OpenAI-format error body.
-- The `/health` and `/metrics` endpoints are always unauthenticated (they expose no sensitive data).
+- `/health` is always unauthenticated. It carries nothing and is what a load balancer polls.
+- `/metrics` follows `[auth]` by default: it requires the same Bearer token once any key is configured. See **Metrics exposure** below.
 
 **Multiple named keys.** For a node shared by several callers, define named keys instead of (or alongside) the single `api_key`:
 
@@ -215,6 +216,21 @@ key = "sk-bob-secret"
 Each key identifies a distinct caller, so one person can be revoked without rotating everyone's key, usage is attributed per key (request counts and prompt/completion token totals on `/v1/status` `auth_keys`, plus the `meshgpu_http_requests_by_key_total` and `meshgpu_http_tokens_by_key_total` metrics), and a key with `rate_per_minute` set is throttled by a per-key token-bucket limiter that returns `429 Too Many Requests` when the quota is exceeded. All configured keys are compared in constant time on every request, so timing does not reveal which key (if any) matched. The single `api_key` form is still accepted and behaves as a key named `default`.
 
 **Without an API key configured**, anyone who can reach the HTTP port can call the API. By default, MeshGPU binds to `127.0.0.1`, so only local processes can reach it. If you bind to `0.0.0.0`, set an API key.
+
+**Metrics exposure.** `/metrics` is not just throughput numbers. It labels counters with the configured API-key *names*, each key's admitted-request and `429` totals, the names of every connected peer, and the current routing scores. That enumerates who has access to a shared node and how much each of them uses it, and it maps the surrounding fleet including which peers are degraded. None of it is reachable through the authenticated API without credentials.
+
+So `/metrics` requires a key whenever one is configured. Scraping unauthenticated is a normal deployment when the endpoint sits on a private interface, so it stays configurable:
+
+```toml
+[metrics]
+require_auth = false   # keep an existing scraper working on a trusted network
+```
+
+Unset means "follow `[auth]`". Setting `require_auth = true` with no key configured is rejected at startup rather than accepted: with no keys the auth layer admits every caller, so the setting would read as protection and provide none. When it is explicitly turned off on a node that does authenticate its API, startup says so and names what the endpoint discloses.
+
+An authenticated scrape goes through the same middleware as any other request, so it is attributed to the presenting key and counts against that key's `rate_per_minute`. Give a scraper its own key with no quota, or a quota above the scrape interval; pointing Prometheus at a tightly quota'd key will return `429` and break the scrape.
+
+MeshGPU serves everything from one listener, so before this setting existed an operator could not close the gap at all. There is still no separate metrics bind address; if you need `/metrics` on a different interface from the API, firewall the port.
 
 **Constant-time comparison:** The Bearer token check uses `subtle::ConstantTimeEq` so the comparison time does not leak the secret length or content through timing side channels.
 
