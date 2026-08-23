@@ -9,14 +9,14 @@
   --border-strong: #cfd6e1;
   --fg: #0f1521;
   --fg-2: #3a4557;
-  --muted: #6b7688;
+  --muted: #636e80;
   --accent: #5450d8;
   --accent-ink: #ffffff;
   --accent-soft: rgba(84, 80, 216, .10);
-  --ok: #0e8f5c;
-  --ok-soft: rgba(14, 143, 92, .14);
-  --warn: #a86a00;
-  --warn-soft: rgba(168, 106, 0, .15);
+  --ok: #0a7a4d;
+  --ok-soft: rgba(10, 122, 77, .13);
+  --warn: #8f5a00;
+  --warn-soft: rgba(143, 90, 0, .14);
   --bad: #c9372c;
   --bad-soft: rgba(201, 55, 44, .13);
   --data: #2f7fd4;
@@ -210,25 +210,35 @@ button.wide { width: 100%; }
 .rail-list { flex: 1 1 auto; overflow-y: auto; padding: 8px; }
 .rail-foot { padding: 9px 12px; border-top: 1px solid var(--border); }
 
-.convo {
-  display: flex; align-items: center; gap: 6px; width: 100%;
-  padding: 7px 9px; border-radius: var(--r-sm); cursor: pointer;
-  color: var(--fg-2); font-size: 13px; border: 0; background: transparent;
-  text-align: left;
+/* The row is a container; the title is a real button so it can be focused
+   and activated by keyboard, with the delete control beside it rather than
+   nested inside it. */
+.convo-row {
+  display: flex; align-items: center; gap: 2px;
+  border-radius: var(--r-sm);
 }
-.convo:hover { background: var(--surface-3); }
-.convo.on { background: var(--accent-soft); color: var(--fg); font-weight: 550; }
+.convo-row:hover { background: var(--surface-3); }
+.convo-row.on { background: var(--accent-soft); }
+.convo {
+  flex: 1 1 auto; min-width: 0; display: block;
+  padding: 7px 9px; cursor: pointer; text-align: left;
+  color: var(--fg-2); font-size: 13px; font-weight: 500;
+  border: 0; background: transparent; border-radius: var(--r-sm);
+}
+.convo-row.on .convo { color: var(--fg); font-weight: 550; }
+.convo:hover { background: transparent; filter: none; }
 .convo .t {
-  flex: 1 1 auto; min-width: 0; overflow: hidden;
+  display: block; min-width: 0; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap;
 }
-.convo .x {
+.convo-row .x {
   flex: 0 0 auto; opacity: 0; border: 0; background: transparent;
-  color: var(--muted); padding: 2px 4px; border-radius: 4px; font-size: 15px;
-  line-height: 1;
+  color: var(--muted); padding: 2px 6px; border-radius: 4px; font-size: 15px;
+  line-height: 1; margin-right: 5px;
 }
-.convo:hover .x, .convo.on .x { opacity: 1; }
-.convo .x:hover { color: var(--bad); background: var(--bad-soft); filter: none; }
+/* Keyboard users never hover, so focus has to reveal it too. */
+.convo-row:hover .x, .convo-row.on .x, .convo-row .x:focus-visible { opacity: 1; }
+.convo-row .x:hover { color: var(--bad); background: var(--bad-soft); filter: none; }
 
 .scrim { display: none; }
 
@@ -280,6 +290,11 @@ button.wide { width: 100%; }
 @media (prefers-reduced-motion: reduce) { .msg-text .caret { animation: none } }
 
 .msg-actions { display: flex; gap: 6px; margin-top: 9px; }
+/* A failure is console state, not something the assistant said, so it must not
+   look like a reply. */
+.msg.failed .avatar { background: var(--bad-soft); color: var(--bad); }
+.msg-fail { color: var(--bad); margin: 0; }
+.msg-aside { color: var(--muted); font-style: italic; margin: 6px 0 0; font-size: 13px; }
 .msg-meta { font-size: 11.5px; color: var(--muted); margin-top: 7px; font-family: var(--mono); }
 
 /* Code blocks */
