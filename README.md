@@ -221,12 +221,39 @@ Test-connect to a peer using an invite code (one-shot, not persistent).
 
 ### `meshgpu models`
 
-List locally available Ollama models.
+List the models you can actually use: the ones this node serves, plus the ones
+reachable through mesh peers.
+
+The mesh half is only known to a running daemon, so the command queries the
+daemon first and falls back to the inference backend when none answers. A
+backend-only listing says so, in both the human output and `--json`, rather
+than presenting a local subset as the whole picture.
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--json` | off | Emit machine-readable JSON instead of a human-formatted list |
-| `--ollama-url` | `http://localhost:11434` | Ollama server URL to query |
+| `--host` | recorded, then `[proxy]` | Daemon host to query (see `--data-dir`, below) |
+| `--port` | recorded, then `[proxy]` | Daemon port to query |
+| `--api-key` | (none) | API key to present if the daemon has auth configured |
+| `--local-only` | off | Skip the daemon and list only what the local backend serves |
+| `--ollama-url` | `[ollama] url` | Backend URL to fall back to when no daemon answers |
+
+`--json` reports which source answered and keeps the two halves apart:
+
+```json
+{
+  "source": "daemon",
+  "node_name": "node-a",
+  "daemon_url": "http://127.0.0.1:8080",
+  "local": [{ "name": "alpha", "parameter_size": "7B", "quantization": "Q4_0" }],
+  "mesh":  [{ "name": "beta",  "peer": "node-b" }],
+  "models": [/* alias of `local`, for consumers of the original shape */]
+}
+```
+
+`mesh` is `null` when the answer came from the backend, which cannot see the
+mesh at all, and `[]` when a daemon answered and no mesh models are reachable.
+`source` is `"daemon"` or `"backend"`.
 
 ### `meshgpu models pull <MODEL>`
 
@@ -251,8 +278,30 @@ Query a running daemon's mesh state.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--port` | `8080` | Port of the running daemon |
-| `--host` | `127.0.0.1` | Host of the running daemon |
+| `--port` | recorded, then `[proxy]` | Port of the running daemon |
+| `--host` | recorded, then `[proxy]` | Host of the running daemon |
+| `--api-key` | (none) | API key to present if the daemon has auth configured |
+
+### Which node these commands talk to
+
+`status`, `models` and `peers add` reach a daemon over HTTP, so `--data-dir`
+alone did not use to select one: they queried `127.0.0.1:8080` whatever
+directory you named, which on a host running several nodes meant a well-formed
+answer about the wrong node.
+
+`meshgpu start` (and `meshgpu proxy`) now record their listening address in
+`daemon.json` inside the data directory, and these commands read it back:
+
+```bash
+meshgpu --data-dir ./node-b status     # queries node-b, wherever it is listening
+meshgpu --data-dir ./node-b models     # node-b's local models, and its mesh
+```
+
+Resolution order is the explicit flag, then the record, then `[proxy]` in
+`meshgpu.toml`. Passing `--host` or `--port` still pins the address exactly as
+before. If a command falls back to config and the node that answers is not the
+one the data directory belongs to, it says so instead of letting the answer
+pass as correct.
 
 ### `meshgpu peers list`
 

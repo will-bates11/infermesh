@@ -1,5 +1,7 @@
 mod auth;
+mod daemon;
 mod handlers;
+mod model_listing;
 mod prom_metrics;
 mod proxy;
 mod self_update;
@@ -12,6 +14,7 @@ use meshgpu_core::backend_openai::OpenAiBackend;
 use meshgpu_core::capability::ModelCapability;
 use meshgpu_core::config::Config;
 use meshgpu_core::ollama_client::OllamaClient;
+use model_listing::ModelListing;
 // Models subcommand keeps its hand-rolled Ollama path for `meshgpu models`
 // since that subcommand has its own --ollama-url flag and predates the
 // backend trait; it isn't worth special-casing through build_backend.
@@ -132,24 +135,44 @@ enum Commands {
         #[arg(long)]
         ollama_url: Option<String>,
     },
-    /// Check available models (local + mesh), or pull one onto a peer
+    /// List usable models (local, plus mesh models when a daemon is
+    /// reachable), or pull one onto a peer
     Models {
-        #[arg(long, default_value = "http://localhost:11434")]
-        ollama_url: String,
+        /// Inference backend URL to fall back to when no daemon is reachable
+        /// (defaults to `[ollama] url` in the data directory's config).
+        #[arg(long)]
+        ollama_url: Option<String>,
         /// Emit machine-readable JSON instead of a human-formatted listing.
         #[arg(long)]
         json: bool,
+        /// Daemon host to query. Defaults to the address recorded by
+        /// `meshgpu start` in the data directory, then to `[proxy]` config.
+        #[arg(long)]
+        host: Option<String>,
+        /// Daemon port to query. Defaults as `--host` does.
+        #[arg(short, long)]
+        port: Option<u16>,
+        /// API key to present if the daemon has authentication configured.
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Skip the daemon and list only what the local backend serves.
+        #[arg(long)]
+        local_only: bool,
         #[command(subcommand)]
         action: Option<ModelsAction>,
     },
     /// Show mesh status (requires running daemon)
     Status {
-        /// Proxy host to query
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        /// Proxy port to query
-        #[arg(short, long, default_value = "8080")]
-        port: u16,
+        /// Proxy host to query. Defaults to the address recorded by
+        /// `meshgpu start` in the data directory, then to `[proxy]` config.
+        #[arg(long)]
+        host: Option<String>,
+        /// Proxy port to query. Defaults as `--host` does.
+        #[arg(short, long)]
+        port: Option<u16>,
+        /// API key to present if the daemon has authentication configured.
+        #[arg(long)]
+        api_key: Option<String>,
     },
     /// Manage saved peers
     Peers {
@@ -189,12 +212,14 @@ enum ModelsAction {
         /// Pull on any one connected peer instead of a named one.
         #[arg(long, conflicts_with = "peer")]
         anywhere: bool,
-        /// Local daemon host to send the request through.
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        /// Local daemon port to send the request through.
-        #[arg(short, long, default_value = "8080")]
-        port: u16,
+        /// Local daemon host to send the request through. Defaults to the
+        /// address recorded by `meshgpu start` in the data directory.
+        #[arg(long)]
+        host: Option<String>,
+        /// Local daemon port to send the request through. Defaults as
+        /// `--host` does.
+        #[arg(short, long)]
+        port: Option<u16>,
         /// API key to present if the daemon has authentication configured.
         #[arg(long)]
         api_key: Option<String>,
@@ -285,12 +310,14 @@ enum PeersAction {
     Add {
         /// Invite code from the peer (`meshgpu invite create`).
         invite: String,
-        /// Local daemon host to send the request through.
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        /// Local daemon port to send the request through.
-        #[arg(short, long, default_value = "8080")]
-        port: u16,
+        /// Local daemon host to send the request through. Defaults to the
+        /// address recorded by `meshgpu start` in the data directory.
+        #[arg(long)]
+        host: Option<String>,
+        /// Local daemon port to send the request through. Defaults as
+        /// `--host` does.
+        #[arg(short, long)]
+        port: Option<u16>,
         /// API key to present if the daemon has authentication configured.
         #[arg(long)]
         api_key: Option<String>,
@@ -1103,6 +1130,7 @@ async fn run() -> Result<()> {
                     "HTTP API authentication enabled"
                 );
             }
+            let node_name_record = node_name.clone();
             let state = AppState {
                 backend: Arc::clone(&backend),
                 mesh: Some(Arc::clone(&mesh)),
@@ -1121,6 +1149,26 @@ async fn run() -> Result<()> {
             let listener = tokio::net::TcpListener::bind(&addr)
                 .await
                 .with_context(|| format!("failed to bind {addr}"))?;
+
+            // Record where we are listening so `meshgpu --data-dir <dir>
+            // status` and `models` can find this node instead of guessing at
+            // the default port. Written after the bind succeeds so the record
+            // never names an address nothing is serving. Failing to write it
+            // costs those commands their shortcut but should not stop a daemon
+            // that is otherwise up.
+            if let Err(e) = daemon::DaemonEndpoint::write(
+                &data_dir,
+                &host,
+                port,
+                &node_name_record,
+                &backend_url,
+            ) {
+                tracing::warn!(
+                    error = %e,
+                    "could not record the daemon endpoint; `status` and `models` \
+                     will fall back to the configured proxy address"
+                );
+            }
 
             let serve_handle = tokio::spawn(async move { axum::serve(listener, app).await });
 
@@ -1152,6 +1200,10 @@ async fn run() -> Result<()> {
 
             // Persist peers before exit so they are available on next start.
             mesh.save_peers().await;
+            // Best effort: a daemon that is killed outright leaves the record
+            // behind, which is why readers treat it as a hint and say so when
+            // the address does not answer.
+            daemon::DaemonEndpoint::remove(&data_dir);
         }
 
         Commands::Invite { action } => match action {
@@ -1162,16 +1214,7 @@ async fn run() -> Result<()> {
             } => {
                 let identity = load_identity(&identity_path)?;
 
-                let advertise_addr: SocketAddr = addr
-                    .unwrap_or_else(|| "127.0.0.1:9990".to_string())
-                    .parse()
-                    .map_err(|_| {
-                        anyhow!(
-                            "invalid address format. Use ip:port for IPv4 \
-                             (`192.168.1.10:9990`) or [ip]:port for IPv6 \
-                             (`[2001:db8::1]:9990`)."
-                        )
-                    })?;
+                let advertise_addr = parse_advertise_addr(addr.as_deref())?;
 
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1284,6 +1327,7 @@ async fn run() -> Result<()> {
                     "HTTP API authentication enabled"
                 );
             }
+            let node_name_record = node_name.clone();
             let state = AppState {
                 backend,
                 mesh: None,
@@ -1301,6 +1345,23 @@ async fn run() -> Result<()> {
                 .await
                 .with_context(|| format!("failed to bind {addr}"))?;
 
+            // Recorded for the same reason `start` records it: this serves
+            // `/v1/status` too, so `--data-dir` should find it rather than
+            // whatever holds the default port.
+            if let Err(e) = daemon::DaemonEndpoint::write(
+                &data_dir,
+                &host,
+                port,
+                &node_name_record,
+                &backend_url,
+            ) {
+                tracing::warn!(
+                    error = %e,
+                    "could not record the proxy endpoint; `status` and `models` \
+                     will fall back to the configured proxy address"
+                );
+            }
+
             let serve_handle = tokio::spawn(async move { axum::serve(listener, app).await });
 
             tokio::select! {
@@ -1315,6 +1376,7 @@ async fn run() -> Result<()> {
                     tracing::info!("received shutdown signal");
                 }
             };
+            daemon::DaemonEndpoint::remove(&data_dir);
         }
 
         Commands::Models {
@@ -1329,12 +1391,17 @@ async fn run() -> Result<()> {
                 }),
             ..
         } => {
+            let config = Config::load(&data_dir).context("failed to load meshgpu.toml")?;
+            let target =
+                daemon::resolve(&data_dir, host, port, &config.proxy.host, config.proxy.port);
+            if let Some(note) = target.note() {
+                eprintln!("{note}");
+            }
             pull_model_on_peer(
                 &model,
                 peer.as_deref(),
                 anywhere,
-                &host,
-                port,
+                &target,
                 api_key.as_deref(),
             )
             .await?;
@@ -1342,64 +1409,127 @@ async fn run() -> Result<()> {
         Commands::Models {
             ollama_url,
             json,
+            host,
+            port,
+            api_key,
+            local_only,
             action: None,
         } => {
-            let client = OllamaClient::new(&ollama_url);
-            match client.list_models().await {
-                Ok(tags) => {
-                    if json {
-                        let s = serde_json::to_string_pretty(&serde_json::json!({
-                            "models": tags.models.iter().map(|m| serde_json::json!({
-                                "name": m.name,
-                                "parameter_size": m.details.as_ref().and_then(|d| d.parameter_size.clone()),
-                                "quantization": m.details.as_ref().and_then(|d| d.quantization_level.clone()),
-                                "size": m.size,
-                                "modified_at": m.modified_at,
-                            })).collect::<Vec<_>>(),
-                        }))
-                        .context("failed to serialize models")?;
-                        println!("{s}");
-                    } else if tags.models.is_empty() {
-                        println!("No local models. Pull one with: ollama pull <model>");
-                    } else {
-                        println!("Local models:");
-                        for m in &tags.models {
-                            let details = m
-                                .details
-                                .as_ref()
-                                .map(|d| {
-                                    format!(
-                                        " ({}, {})",
-                                        d.parameter_size.as_deref().unwrap_or("?"),
-                                        d.quantization_level.as_deref().unwrap_or("?")
-                                    )
-                                })
-                                .unwrap_or_default();
-                            println!("  {}{details}", m.name);
+            let config = Config::load(&data_dir).context("failed to load meshgpu.toml")?;
+            let target =
+                daemon::resolve(&data_dir, host, port, &config.proxy.host, config.proxy.port);
+
+            // The daemon is the only component that knows the mesh half of the
+            // catalogue, so it is asked first. The backend is the fallback, not
+            // the primary: it can only ever answer "what does this one machine
+            // serve", which is the answer that used to be presented as the
+            // whole picture.
+            let mut listing = None;
+            if !local_only {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(config.timeouts.status_cli_secs))
+                    .build()
+                    .context("failed to build HTTP client")?;
+                match fetch_daemon_status(&client, &target, api_key.as_deref()).await {
+                    Ok(status) => {
+                        warn_if_a_different_node_answered(&data_dir, &target, &status);
+                        listing = Some(ModelListing::from_status(&status, &target.base_url()))
+                    }
+                    Err(e) => {
+                        // Say why the mesh half is missing before printing a
+                        // local-only answer, so nobody reads the short list as
+                        // the full one.
+                        eprintln!("Note: {e}");
+                        if matches!(e, DaemonQueryError::Unreachable(_)) {
+                            eprintln!("      {}", target.failure_hint());
+                        }
+                        eprintln!("      Showing local backend models only.");
+                    }
+                }
+            }
+
+            // Which backend describes the node this command is about. An
+            // explicit --ollama-url is the operator naming one. Failing that,
+            // the backend the directory's own daemon recorded, which is the
+            // only one guaranteed to belong to the node being asked about; on
+            // a host running several nodes, this command's [ollama] config
+            // points at somebody else's. That last case is a guess, so it is
+            // usable as a listing of last resort but not as a source of detail
+            // to attach to another node's models.
+            let (backend_url, backend_describes_this_node) = match ollama_url {
+                Some(url) => (url, true),
+                None => match target.backend_url.clone() {
+                    Some(url) => (url, true),
+                    None => (config.ollama.url.clone(), false),
+                },
+            };
+
+            let listing = match listing {
+                Some(mut from_daemon) => {
+                    // `/v1/status` reports model names only, so the parameter
+                    // size and quantization the old local-only output printed
+                    // have to be recovered from a backend.
+                    if backend_describes_this_node
+                        && let Ok(tags) = OllamaClient::new(&backend_url).list_models().await
+                    {
+                        from_daemon.enrich_from_backend(&tags);
+                    }
+                    from_daemon
+                }
+                None => {
+                    let client = OllamaClient::new(&backend_url);
+                    match client.list_models().await {
+                        Ok(tags) => ModelListing::from_backend(&tags, &backend_url),
+                        Err(e) => {
+                            eprintln!(
+                                "Error: cannot reach the inference backend at {backend_url}: {e}"
+                            );
+                            if local_only {
+                                bail!("no model source available");
+                            }
+                            bail!(
+                                "no model source available: neither the daemon at {} nor the \
+                                 backend at {backend_url} answered",
+                                target.base_url()
+                            );
                         }
                     }
                 }
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                }
+            };
+
+            if json {
+                println!("{}", listing.to_json()?);
+            } else {
+                listing.print();
             }
         }
 
-        Commands::Status { host, port } => {
+        Commands::Status {
+            host,
+            port,
+            api_key,
+        } => {
             let config = Config::load(&data_dir).context("failed to load meshgpu.toml")?;
-            let url = format!("http://{host}:{port}/v1/status");
+            let target =
+                daemon::resolve(&data_dir, host, port, &config.proxy.host, config.proxy.port);
+            if let Some(note) = target.note() {
+                eprintln!("{note}");
+            }
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(config.timeouts.status_cli_secs))
                 .build()
                 .context("failed to build HTTP client")?;
-            let resp = client.get(&url).send().await.with_context(|| {
-                format!("cannot reach MeshGPU daemon at {url}. Is `meshgpu start` running?")
-            })?;
-            if !resp.status().is_success() {
-                bail!("HTTP {}", resp.status());
-            }
-            let status: serde_json::Value =
-                resp.json().await.context("failed to parse response")?;
+            let status = fetch_daemon_status(&client, &target, api_key.as_deref())
+                .await
+                .map_err(|e| match e {
+                    DaemonQueryError::Unreachable(source) => anyhow!(source).context(format!(
+                        "cannot reach MeshGPU daemon at {}. {}",
+                        target.base_url(),
+                        target.failure_hint()
+                    )),
+                    other => anyhow!(other),
+                })?;
+            warn_if_a_different_node_answered(&data_dir, &target, &status);
             let s = serde_json::to_string_pretty(&status).context("failed to format response")?;
             println!("{s}");
         }
@@ -1442,7 +1572,18 @@ async fn run() -> Result<()> {
                     port,
                     api_key,
                 } => {
-                    add_peer_at_runtime(&invite, &host, port, api_key.as_deref()).await?;
+                    let config = Config::load(&data_dir).context("failed to load meshgpu.toml")?;
+                    let target = daemon::resolve(
+                        &data_dir,
+                        host,
+                        port,
+                        &config.proxy.host,
+                        config.proxy.port,
+                    );
+                    if let Some(note) = target.note() {
+                        eprintln!("{note}");
+                    }
+                    add_peer_at_runtime(&invite, &target, api_key.as_deref()).await?;
                 }
                 PeersAction::Remove { fingerprint } => {
                     let mut file = PeersFile::load(&peers_path).await.unwrap_or_default();
@@ -1470,13 +1611,111 @@ async fn run() -> Result<()> {
 /// Tell a running daemon to connect to a new peer by invite, without a
 /// restart. Sends the invite to the daemon's `POST /v1/peers`, which dials
 /// and persists the peer.
+/// Why a `/v1/status` query did not produce an answer. Kept separate from a
+/// flat error string because `models` treats the three cases differently: it
+/// falls back to the backend when there is no daemon, but a daemon that
+/// answered 401 is a daemon the operator meant to reach and should be told
+/// about by name.
+#[derive(Debug, thiserror::Error)]
+enum DaemonQueryError {
+    #[error("no daemon answered")]
+    Unreachable(#[source] reqwest::Error),
+    #[error(
+        "the daemon at {url} requires an API key. Pass --api-key, or the key \
+         named in [auth] in meshgpu.toml."
+    )]
+    Unauthorized { url: String },
+    #[error("daemon at {url} returned HTTP {status}")]
+    Http {
+        url: String,
+        status: reqwest::StatusCode,
+    },
+    #[error("daemon at {url} returned a response that is not valid status JSON")]
+    Malformed {
+        url: String,
+        #[source]
+        source: reqwest::Error,
+    },
+}
+
+/// Warn when the daemon that answered is not the node the data directory
+/// belongs to.
+///
+/// The record resolves this in the normal case, and an explicit `--host`/
+/// `--port` is the operator's own choice. What is left is a directory whose
+/// daemon has never run (or was stopped), where the address falls back to
+/// `[proxy]` config and some other node on the default port answers happily.
+/// That is the original failure: a well-formed answer about the wrong node
+/// with nothing to indicate it. Nothing here can pick the right node, but it
+/// can refuse to let the wrong one pass unremarked.
+fn warn_if_a_different_node_answered(
+    data_dir: &Path,
+    target: &daemon::Target,
+    status: &serde_json::Value,
+) {
+    if target.origin != daemon::Origin::Config {
+        return;
+    }
+    // Without an identity the directory does not name a node, so there is no
+    // claim for the answer to contradict.
+    let Ok(identity) = NodeIdentity::load(&data_dir.join("identity.key")) else {
+        return;
+    };
+    let Some(answered) = status.get("node_name").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let ours = resolve_node_name(data_dir, Some(&identity));
+    if answered == ours {
+        return;
+    }
+    eprintln!(
+        "Warning: this answer is from node \"{answered}\", but {} belongs to node \"{ours}\".",
+        data_dir.display()
+    );
+    eprintln!(
+        "         No daemon has recorded itself there, so the address came from \
+         [proxy] in meshgpu.toml."
+    );
+    eprintln!("         Start that node, or pass --host/--port for the one you meant.");
+}
+
+/// Fetch `/v1/status` from a resolved daemon. The single place that knows how
+/// to reach a daemon's status, so `status` and `models` cannot drift apart in
+/// how they authenticate or how they report a failure.
+async fn fetch_daemon_status(
+    client: &reqwest::Client,
+    target: &daemon::Target,
+    api_key: Option<&str>,
+) -> std::result::Result<serde_json::Value, DaemonQueryError> {
+    let url = format!("{}/v1/status", target.base_url());
+    let mut request = client.get(&url);
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+    let resp = request
+        .send()
+        .await
+        .map_err(DaemonQueryError::Unreachable)?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(DaemonQueryError::Unauthorized { url });
+    }
+    if !resp.status().is_success() {
+        return Err(DaemonQueryError::Http {
+            url,
+            status: resp.status(),
+        });
+    }
+    resp.json()
+        .await
+        .map_err(|source| DaemonQueryError::Malformed { url, source })
+}
+
 async fn add_peer_at_runtime(
     invite: &str,
-    host: &str,
-    port: u16,
+    target: &daemon::Target,
     api_key: Option<&str>,
 ) -> Result<()> {
-    let url = format!("http://{host}:{port}/v1/peers");
+    let url = format!("{}/v1/peers", target.base_url());
     let client = reqwest::Client::builder()
         .build()
         .context("failed to build HTTP client")?;
@@ -1488,7 +1727,10 @@ async fn add_peer_at_runtime(
     }
 
     let resp = request.send().await.with_context(|| {
-        format!("cannot reach MeshGPU daemon at {url}. Is `meshgpu start` running?")
+        format!(
+            "cannot reach MeshGPU daemon at {url}. {}",
+            target.failure_hint()
+        )
     })?;
 
     if !resp.status().is_success() {
@@ -1524,8 +1766,7 @@ async fn pull_model_on_peer(
     model: &str,
     peer: Option<&str>,
     anywhere: bool,
-    host: &str,
-    port: u16,
+    daemon_target: &daemon::Target,
     api_key: Option<&str>,
 ) -> Result<()> {
     use tokio_stream::StreamExt;
@@ -1534,7 +1775,7 @@ async fn pull_model_on_peer(
         bail!("specify --peer <node> or --anywhere");
     }
 
-    let url = format!("http://{host}:{port}/v1/models/pull");
+    let url = format!("{}/v1/models/pull", daemon_target.base_url());
     let client = reqwest::Client::builder()
         .build()
         .context("failed to build HTTP client")?;
@@ -1548,7 +1789,10 @@ async fn pull_model_on_peer(
     }
 
     let resp = request.send().await.with_context(|| {
-        format!("cannot reach MeshGPU daemon at {url}. Is `meshgpu start` running?")
+        format!(
+            "cannot reach MeshGPU daemon at {url}. {}",
+            daemon_target.failure_hint()
+        )
     })?;
 
     if !resp.status().is_success() {
@@ -1566,10 +1810,10 @@ async fn pull_model_on_peer(
         bail!("pull failed (HTTP {status}): {msg}");
     }
 
-    let target = peer
+    let peer_label = peer
         .map(str::to_string)
         .unwrap_or_else(|| "a peer".to_string());
-    println!("Pulling '{model}' on {target} ...");
+    println!("Pulling '{model}' on {peer_label} ...");
 
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
@@ -1635,6 +1879,32 @@ fn print_pull_line(line: &str, in_progress: &mut bool) {
             println!("{status}");
         }
     }
+}
+
+/// Parse the address an invite advertises, defaulting to the loopback mesh
+/// port when none was given.
+///
+/// Port 0 parses as a socket address and means "any free port" to a listener,
+/// but an invite is a dial target: nothing can connect to it. Rejected here so
+/// it surfaces as a clear error on the node creating the code, rather than as
+/// an unexplained connection failure on whoever redeems it.
+fn parse_advertise_addr(addr: Option<&str>) -> Result<SocketAddr> {
+    let raw = addr.unwrap_or("127.0.0.1:9990");
+    let parsed: SocketAddr = raw.parse().map_err(|_| {
+        anyhow!(
+            "invalid address format. Use ip:port for IPv4 \
+             (`192.168.1.10:9990`) or [ip]:port for IPv6 \
+             (`[2001:db8::1]:9990`)."
+        )
+    })?;
+    if parsed.port() == 0 {
+        bail!(
+            "port 0 is not a reachable address, so an invite advertising it cannot \
+             be redeemed. Pass the port this node's mesh listener is actually bound \
+             to (`--mesh-port` on `meshgpu start`, or `[mesh] port` in meshgpu.toml)."
+        );
+    }
+    Ok(parsed)
 }
 
 /// Tell the operator when the edit they just made becomes real.
@@ -1789,6 +2059,70 @@ mod cli_parse_tests {
             Commands::Models { json, .. } => assert!(json),
             _ => panic!("expected Models"),
         }
+    }
+
+    #[test]
+    fn models_takes_a_daemon_address_like_status_does() {
+        let cli =
+            Cli::try_parse_from(["meshgpu", "models", "--host", "10.0.0.5", "--port", "8081"])
+                .unwrap();
+        match cli.command {
+            Commands::Models { host, port, .. } => {
+                assert_eq!(host.as_deref(), Some("10.0.0.5"));
+                assert_eq!(port, Some(8081));
+            }
+            _ => panic!("expected Models"),
+        }
+    }
+
+    #[test]
+    fn an_unspecified_daemon_address_is_left_for_the_resolver() {
+        // None, not a baked-in 127.0.0.1:8080: the resolver has to be able to
+        // tell "the operator did not say" from "the operator said the default".
+        let cli = Cli::try_parse_from(["meshgpu", "status"]).unwrap();
+        match cli.command {
+            Commands::Status { host, port, .. } => {
+                assert_eq!(host, None);
+                assert_eq!(port, None);
+            }
+            _ => panic!("expected Status"),
+        }
+    }
+
+    #[test]
+    fn an_invite_cannot_advertise_port_zero() {
+        let err = parse_advertise_addr(Some("127.0.0.1:0"))
+            .expect_err("port 0 cannot be dialed, so it must not be advertised");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("port 0"),
+            "the error should name the problem: {msg}"
+        );
+        assert!(
+            msg.contains("--mesh-port"),
+            "the error should say where the right port comes from: {msg}"
+        );
+    }
+
+    #[test]
+    fn an_invite_accepts_the_addresses_it_always_did() {
+        assert_eq!(
+            parse_advertise_addr(None).unwrap().to_string(),
+            "127.0.0.1:9990"
+        );
+        assert_eq!(
+            parse_advertise_addr(Some("192.168.1.10:9990"))
+                .unwrap()
+                .to_string(),
+            "192.168.1.10:9990"
+        );
+        assert_eq!(
+            parse_advertise_addr(Some("[2001:db8::1]:9990"))
+                .unwrap()
+                .to_string(),
+            "[2001:db8::1]:9990"
+        );
+        assert!(parse_advertise_addr(Some("not-an-address")).is_err());
     }
 
     #[test]
