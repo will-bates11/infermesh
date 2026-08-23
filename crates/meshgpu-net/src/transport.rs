@@ -38,6 +38,58 @@ const MESH_KEEPALIVE: Duration = Duration::from_secs(2);
 /// that matters (#117).
 const MESH_MAX_IDLE: Duration = Duration::from_secs(10);
 
+/// Liveness settings for mesh QUIC connections.
+///
+/// These are the only thing bounding how long a request to a peer that died
+/// without closing will stall, so they are worth being able to tune: a mesh
+/// over a flaky link may need a longer idle window than the default, and a
+/// mesh of machines on one LAN can afford a shorter one.
+#[derive(Debug, Clone, Copy)]
+pub struct TransportTimeouts {
+    pub keepalive: Duration,
+    pub max_idle: Duration,
+}
+
+impl Default for TransportTimeouts {
+    fn default() -> Self {
+        Self {
+            keepalive: MESH_KEEPALIVE,
+            max_idle: MESH_MAX_IDLE,
+        }
+    }
+}
+
+impl TransportTimeouts {
+    /// Build from configured seconds, refusing a combination that cannot work.
+    ///
+    /// A keep-alive interval at or above the idle timeout means a connection
+    /// expires before its next ping is due, so every mesh connection would die
+    /// and reconnect forever. That is a misconfiguration worth refusing at
+    /// startup rather than clamping silently: a quietly adjusted value looks
+    /// like it was honoured, and the operator would be tuning a number that
+    /// does nothing. A ping needs room for at least two attempts inside the
+    /// window, hence the halving.
+    pub fn from_secs(keepalive_secs: u64, max_idle_secs: u64) -> Result<Self, TransportError> {
+        if keepalive_secs == 0 || max_idle_secs == 0 {
+            return Err(TransportError::Config(
+                "peer_keepalive_secs and peer_idle_timeout_secs must both be greater than zero"
+                    .to_string(),
+            ));
+        }
+        if keepalive_secs * 2 > max_idle_secs {
+            return Err(TransportError::Config(format!(
+                "peer_keepalive_secs ({keepalive_secs}) must be at most half of \
+                 peer_idle_timeout_secs ({max_idle_secs}), otherwise a connection \
+                 expires before it can be kept alive"
+            )));
+        }
+        Ok(Self {
+            keepalive: Duration::from_secs(keepalive_secs),
+            max_idle: Duration::from_secs(max_idle_secs),
+        })
+    }
+}
+
 /// Shared trust-set type used by the verifier and the mesh manager.
 /// `parking_lot::RwLock` is used so the verifier (called inside rustls' TLS
 /// handshake) cannot deadlock on poisoning and so reads are cheap.
@@ -64,6 +116,8 @@ pub enum TransportError {
     Tls(String),
     #[error("Certificate error: {0}")]
     Cert(String),
+    #[error("Invalid transport configuration: {0}")]
+    Config(String),
     #[error("Peer identity mismatch")]
     IdentityMismatch,
 }
@@ -80,6 +134,7 @@ pub fn build_server_config(
     trusted_keys: TrustedKeys,
     pending_punch_keys: PendingPunchKeys,
     accept_any: Arc<AtomicBool>,
+    timeouts: TransportTimeouts,
 ) -> Result<quinn::ServerConfig, TransportError> {
     let client_verifier = Arc::new(TrustedClientsVerifier {
         trusted_keys,
@@ -99,11 +154,12 @@ pub fn build_server_config(
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_config));
 
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(MESH_KEEPALIVE));
+    transport.keep_alive_interval(Some(timeouts.keepalive));
     transport.max_idle_timeout(Some(
-        MESH_MAX_IDLE
+        timeouts
+            .max_idle
             .try_into()
-            .expect("the idle timeout fits in a VarInt"),
+            .map_err(|_| TransportError::Config("idle timeout is too large".to_string()))?,
     ));
     server_config.transport_config(Arc::new(transport));
 
@@ -114,6 +170,7 @@ pub fn build_server_config(
 pub fn build_client_config(
     node_cert: &NodeCert,
     expected_peer_key: [u8; 32],
+    timeouts: TransportTimeouts,
 ) -> Result<quinn::ClientConfig, TransportError> {
     let verifier = Arc::new(PeerKeyVerifier { expected_peer_key });
 
@@ -131,11 +188,12 @@ pub fn build_client_config(
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic_config));
 
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(MESH_KEEPALIVE));
+    transport.keep_alive_interval(Some(timeouts.keepalive));
     transport.max_idle_timeout(Some(
-        MESH_MAX_IDLE
+        timeouts
+            .max_idle
             .try_into()
-            .expect("the idle timeout fits in a VarInt"),
+            .map_err(|_| TransportError::Config("idle timeout is too large".to_string()))?,
     ));
     client_config.transport_config(Arc::new(transport));
 
@@ -442,5 +500,46 @@ mod tests {
             v.verify_server_cert(&bad, &[], &server_name, &[], UnixTime::now())
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_leave_room_for_several_pings() {
+        let t = TransportTimeouts::default();
+        assert!(
+            t.keepalive * 2 <= t.max_idle,
+            "a connection must survive at least two ping attempts: {t:?}"
+        );
+    }
+
+    /// A keep-alive that cannot fit inside the idle window means every mesh
+    /// connection dies and reconnects forever. Refuse it at startup rather
+    /// than shipping a mesh that flaps.
+    #[test]
+    fn refuses_a_keepalive_that_cannot_keep_anything_alive() {
+        assert!(TransportTimeouts::from_secs(30, 10).is_err());
+        assert!(TransportTimeouts::from_secs(10, 10).is_err());
+        // Exactly half is the boundary and is allowed.
+        assert!(TransportTimeouts::from_secs(5, 10).is_ok());
+        assert!(TransportTimeouts::from_secs(2, 10).is_ok());
+    }
+
+    #[test]
+    fn refuses_zero() {
+        assert!(TransportTimeouts::from_secs(0, 10).is_err());
+        assert!(TransportTimeouts::from_secs(2, 0).is_err());
+    }
+
+    #[test]
+    fn the_error_names_both_values_so_it_can_be_acted_on() {
+        let err = TransportTimeouts::from_secs(30, 10)
+            .expect_err("must refuse")
+            .to_string();
+        assert!(err.contains("30") && err.contains("10"), "{err}");
+        assert!(err.contains("peer_keepalive_secs"), "{err}");
     }
 }

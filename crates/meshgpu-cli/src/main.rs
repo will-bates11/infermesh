@@ -878,6 +878,14 @@ async fn run() -> Result<()> {
                     trust_policy.grants.len(),
                 );
             }
+            // Refused rather than clamped: a silently adjusted keep-alive
+            // looks honoured, and the operator would be tuning a dead number.
+            let transport_timeouts = meshgpu_net::transport::TransportTimeouts::from_secs(
+                config.timeouts.peer_keepalive_secs,
+                config.timeouts.peer_idle_timeout_secs,
+            )
+            .context("invalid [timeouts] in meshgpu.toml")?;
+
             let mut mesh = Mesh::new(
                 identity,
                 mesh_bind,
@@ -887,6 +895,7 @@ async fn run() -> Result<()> {
                 accept_any,
                 score_weights,
                 Some(trust_policy),
+                transport_timeouts,
             )
             .await
             .with_context(|| format!("failed to start mesh on {mesh_bind}"))?;
@@ -1207,6 +1216,7 @@ async fn run() -> Result<()> {
                     false,
                     meshgpu_net::metrics::ScoreWeights::default(),
                     None,
+                    meshgpu_net::transport::TransportTimeouts::default(),
                 )
                 .await
                 .context("failed to create mesh endpoint")?;

@@ -23,6 +23,7 @@ async fn make_mesh(name: &str) -> Mesh {
         true,
         meshgpu_net::metrics::ScoreWeights::default(),
         None,
+        meshgpu_net::transport::TransportTimeouts::default(),
     )
     .await
     .unwrap()
@@ -43,6 +44,7 @@ async fn make_mesh_in(name: &str, data_dir: &std::path::Path, accept_any: bool) 
         accept_any,
         meshgpu_net::metrics::ScoreWeights::default(),
         None,
+        meshgpu_net::transport::TransportTimeouts::default(),
     )
     .await
     .unwrap()

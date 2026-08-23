@@ -77,6 +77,20 @@ peer_connect_secs = 10
 # Timeout for `meshgpu status` CLI requests in seconds (default: 5).
 status_cli_secs = 5
 
+# Mesh connection liveness. Together these decide how quickly a peer that died
+# without closing is noticed, and that is also what caps how long a request
+# already routed to it will stall before failing over to another peer.
+#
+# Raise both for a mesh over a flaky or high-latency link, where a brief
+# outage should not tear the connection down. Lower them for machines on one
+# LAN, where a faster failover is worth more than that tolerance.
+#
+# peer_keepalive_secs must be at most half of peer_idle_timeout_secs, or a
+# connection would expire before it could be kept alive. A combination that
+# cannot work is refused at startup rather than quietly adjusted.
+# peer_keepalive_secs = 2
+# peer_idle_timeout_secs = 10
+
 # Per-peer authorization lives in trust.toml (sibling of this file),
 # not here. Use the `meshgpu trust` subcommand to manage it. Example
 # trust.toml that locks down inbound relays:

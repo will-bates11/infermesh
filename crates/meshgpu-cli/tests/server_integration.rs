@@ -306,6 +306,7 @@ async fn make_mesh_node_with_backend_and_trust(
         true,
         meshgpu_net::metrics::ScoreWeights::default(),
         trust_policy,
+        meshgpu_net::transport::TransportTimeouts::default(),
     )
     .await
     .unwrap();
