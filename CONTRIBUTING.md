@@ -37,6 +37,7 @@ cargo build --release
 - Run `cargo clippy -- -D warnings` and fix all warnings before submitting.
 - Do not add `#[allow(...)]` attributes to suppress clippy lints without discussion.
 - Keep comments minimal. Comments should explain *why*, not *what*.
+- Do not use the em dash character (U+2014) in committed content. Use commas, colons, semicolons, parentheses, or hyphens. The validation gate rejects it.
 
 ---
 
@@ -49,6 +50,48 @@ cargo test
 ```
 
 Some integration tests start real network listeners; they use ephemeral ports and do not require Ollama to be running. The full suite (`cargo test`) runs without any external services.
+
+---
+
+## Local Validation
+
+`./scripts/local-gate.sh` runs everything CI runs, plus the repository checks CI does not cover. Run it before committing:
+
+```bash
+./scripts/local-gate.sh
+```
+
+It runs every step to completion rather than stopping at the first failure, prints a pass/skip/fail summary, and exits non-zero only if a step actually failed. A step whose tool is not installed is reported as skipped, with the command to install it, and does not fail the run.
+
+| Step | Mirrors |
+|------|---------|
+| `cargo fmt --all -- --check` | CI `lint` |
+| `cargo clippy --all-targets --all-features -- -D warnings` | CI `lint` |
+| `cargo +<MSRV> check --workspace` | CI `msrv` (version read from `rust-version` in `Cargo.toml`) |
+| `cargo test --all` | CI `test`, host platform only |
+| `cargo build --release` | CI `test` |
+| `cargo check --target x86_64-pc-windows-gnu` | stands in for CI's Windows leg |
+| `cargo audit` | CI `audit` |
+| dashboard markdown tests | not in CI |
+| release asset names | not in CI |
+| em dash scan | not in CI |
+
+Optional tooling, each skipped with a message when absent:
+
+```bash
+rustup toolchain install 1.88                 # MSRV check
+rustup target add x86_64-pc-windows-gnu       # Windows cross-check
+sudo apt-get install mingw-w64                # C toolchain the cross-check needs
+cargo install --locked cargo-audit            # advisory scan
+```
+
+### What it cannot cover
+
+CI runs the test suite on Linux, Windows, and macOS runners; the gate executes tests on the host only.
+
+For Windows it substitutes a cross-compiled `cargo check`, which type-checks the `cfg(windows)` code (the self-update backup-and-swap path, the identity key ACL hardening) but does not run it. Note this targets `windows-gnu` while CI uses `windows-msvc`, so the ABI differs even though the same `cfg(windows)` branches are compiled.
+
+For macOS there is no substitute: `ring` and `aws-lc-sys` need the Apple SDK, so an Apple target cannot even be checked on Linux. The only macOS-specific code is `current_asset_name()` in `self_update.rs`, and the release asset name step covers exactly that: it extracts the asset names the updater expects and the names `release.yml` uploads, and fails if they disagree. Nothing else links those two lists, so a rename or a new target could otherwise break self-update on a platform that still builds fine.
 
 ---
 
