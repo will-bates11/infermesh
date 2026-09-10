@@ -17,7 +17,7 @@ pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         infermesh_net::prom::publish_routing_scores(
             peers
                 .iter()
-                .map(|(name, _addr, _models, _metrics, score, _fp)| (name.as_str(), *score as i64)),
+                .map(|p| (p.node_name.as_str(), p.routing_score as i64)),
         );
     }
 

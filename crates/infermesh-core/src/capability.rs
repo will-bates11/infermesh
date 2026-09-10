@@ -102,6 +102,69 @@ pub struct ReachableModel {
     pub hops: u8,
 }
 
+/// One model resident on a node's backend right now.
+///
+/// `size_bytes` is what the model occupies in total and `vram_bytes` how much
+/// of that is on the accelerator, so the pair separates a model fully on the
+/// GPU from one running on the CPU from one partially offloaded. Both are
+/// `None` when the backend does not report them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoadedModel {
+    pub name: String,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub vram_bytes: Option<u64>,
+}
+
+/// What a node's backend currently has in memory.
+///
+/// Deliberately reports only what a backend actually tells us. Ollama's
+/// `/api/ps` gives the resident models and their VRAM split; it does not give
+/// total or free VRAM, so neither is modelled here rather than being guessed
+/// from the numbers that are available.
+///
+/// A node whose backend cannot report this (any OpenAI-compatible server) sends
+/// no `PeerResources` at all, which routing reads as "no opinion" rather than
+/// as bad news.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeerResources {
+    #[serde(default)]
+    pub loaded: Vec<LoadedModel>,
+}
+
+impl PeerResources {
+    /// Whether `model` is resident right now, so a request for it can start
+    /// generating instead of waiting on a load from disk.
+    ///
+    /// Matched with the same rules as routing uses for model names, so a
+    /// request for `llama3.2` matches a resident `llama3.2:latest`.
+    pub fn is_resident(&self, model: &str) -> bool {
+        self.loaded
+            .iter()
+            .any(|m| crate::translate::models_match(&m.name, model))
+    }
+
+    /// Whether this node appears to have a usable accelerator.
+    ///
+    /// `Some(true)` when some resident model has bytes on the GPU, `Some(false)`
+    /// when models are resident and none of them do, and `None` when nothing is
+    /// loaded, which tells us nothing either way. The distinction matters:
+    /// `None` must not be read as "no GPU", or an idle GPU node would be
+    /// penalized for being idle.
+    pub fn accelerator(&self) -> Option<bool> {
+        let mut reported = false;
+        for m in &self.loaded {
+            match m.vram_bytes {
+                Some(v) if v > 0 => return Some(true),
+                Some(_) => reported = true,
+                None => {}
+            }
+        }
+        reported.then_some(false)
+    }
+}
+
 /// A node's capability advertisement sent to peers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilityMessage {
@@ -127,6 +190,12 @@ pub struct CapabilityMessage {
     /// means nothing extra is reachable through it.
     #[serde(default)]
     pub reachable: Vec<ReachableModel>,
+    /// What this node's backend currently holds in memory, when it can report
+    /// it. `None` from a peer that predates the field and from any backend
+    /// without the notion, and routing treats `None` as no information rather
+    /// than as a node with no accelerator.
+    #[serde(default)]
+    pub resources: Option<PeerResources>,
 }
 
 fn default_capability_kind() -> String {
@@ -156,6 +225,7 @@ mod tests {
             version: PROTOCOL_VERSION,
             listen_port: Some(9990),
             reachable: Vec::new(),
+            resources: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         let decoded: CapabilityMessage = serde_json::from_str(&json).unwrap();
@@ -178,6 +248,7 @@ mod tests {
             version: PROTOCOL_VERSION,
             listen_port: None,
             reachable: Vec::new(),
+            resources: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         let decoded: CapabilityMessage = serde_json::from_str(&json).unwrap();
@@ -193,6 +264,115 @@ mod tests {
         assert!(decoded.listen_port.is_none());
         // Legacy peer omits kind: defaults to "capability".
         assert_eq!(decoded.kind, "capability");
+        assert!(
+            decoded.resources.is_none(),
+            "a peer predating residency reports None, not an empty set: routing \
+             must be able to tell 'cannot say' from 'nothing loaded'"
+        );
+    }
+
+    #[test]
+    fn resources_round_trip_and_tolerate_a_peer_omitting_the_byte_counts() {
+        let msg = CapabilityMessage {
+            kind: "capability".to_string(),
+            node_name: "gpu-box".to_string(),
+            models: vec![],
+            accepting_requests: true,
+            version: PROTOCOL_VERSION,
+            listen_port: None,
+            reachable: Vec::new(),
+            resources: Some(PeerResources {
+                loaded: vec![LoadedModel {
+                    name: "llama3.2:latest".to_string(),
+                    size_bytes: Some(4_700_000_000),
+                    vram_bytes: Some(4_700_000_000),
+                }],
+            }),
+        };
+        let decoded: CapabilityMessage =
+            serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
+        let resources = decoded.resources.expect("resources survive the round trip");
+        assert_eq!(resources.accelerator(), Some(true));
+        assert!(resources.is_resident("llama3.2"));
+
+        // A backend built without GPU support reports the model but no byte
+        // counts. That must decode, and must read as "cannot say" rather than
+        // as a CPU-only node.
+        let json = r#"{"loaded":[{"name":"phi3:latest"}]}"#;
+        let sparse: PeerResources = serde_json::from_str(json).unwrap();
+        assert!(sparse.is_resident("phi3"));
+        assert_eq!(sparse.accelerator(), None);
+    }
+
+    #[test]
+    fn residency_matches_models_the_way_routing_does() {
+        let loaded = PeerResources {
+            loaded: vec![LoadedModel {
+                name: "llama3.2:latest".to_string(),
+                size_bytes: None,
+                vram_bytes: None,
+            }],
+        };
+        assert!(loaded.is_resident("llama3.2"), "bare name matches :latest");
+        assert!(loaded.is_resident("llama3.2:latest"));
+        assert!(
+            !loaded.is_resident("llama3.2:70b"),
+            "a different tag is a different model"
+        );
+        assert!(!loaded.is_resident("mistral"));
+    }
+
+    #[test]
+    fn accelerator_reads_a_partial_offload_as_having_one() {
+        // Ollama reports size_vram below size when a model only partly fits.
+        // Some bytes on the GPU still means there is a GPU.
+        let partial = PeerResources {
+            loaded: vec![LoadedModel {
+                name: "llama3.2:70b".to_string(),
+                size_bytes: Some(40_000),
+                vram_bytes: Some(8_000),
+            }],
+        };
+        assert_eq!(partial.accelerator(), Some(true));
+
+        let all_cpu = PeerResources {
+            loaded: vec![
+                LoadedModel {
+                    name: "a".to_string(),
+                    size_bytes: Some(1),
+                    vram_bytes: Some(0),
+                },
+                LoadedModel {
+                    name: "b".to_string(),
+                    size_bytes: Some(1),
+                    vram_bytes: Some(0),
+                },
+            ],
+        };
+        assert_eq!(all_cpu.accelerator(), Some(false));
+
+        // One model on the GPU is enough, whatever order it appears in.
+        let mixed = PeerResources {
+            loaded: vec![
+                LoadedModel {
+                    name: "a".to_string(),
+                    size_bytes: Some(1),
+                    vram_bytes: Some(0),
+                },
+                LoadedModel {
+                    name: "b".to_string(),
+                    size_bytes: Some(1),
+                    vram_bytes: Some(9),
+                },
+            ],
+        };
+        assert_eq!(mixed.accelerator(), Some(true));
+
+        assert_eq!(
+            PeerResources::default().accelerator(),
+            None,
+            "nothing loaded says nothing either way"
+        );
     }
 
     #[test]
@@ -227,6 +407,7 @@ mod tests {
             version: PROTOCOL_VERSION,
             listen_port: None,
             reachable: Vec::new(),
+            resources: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.len() > 64 * 1024, "expected oversized message");

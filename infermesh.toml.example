@@ -31,6 +31,17 @@ active_request_penalty_ms = 200
 lifetime_failure_weight = 1000
 # Milliseconds per consecutive failure since the last success. Resets on success.
 recent_failure_penalty_ms = 500
+# Milliseconds added when a peer reports which models it currently holds in
+# memory and the requested one is not among them, so serving it means loading
+# from disk first. Peers whose backend cannot report residency (any
+# OpenAI-compatible server, and any node predating the field) are never charged
+# this. Set to 0 to ignore residency when routing.
+cold_model_penalty_ms = 5000
+# Milliseconds added when a peer reports resident models and none of them have
+# any bytes on an accelerator. A peer with nothing loaded is not charged this:
+# an idle GPU node reports no VRAM in use, which says nothing about whether it
+# has one. Set to 0 to ignore accelerators when routing.
+cpu_only_penalty_ms = 2000
 
 [auth]
 # Optional Bearer token authentication for /v1/* endpoints.

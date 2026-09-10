@@ -300,11 +300,48 @@ The `consecutive_failures` term sharply deprioritizes a peer that is
 failing right now (its streak resets to 0 on the next success), while
 the lifetime term reflects its long-run reliability.
 
+Two further terms are added by the router rather than by the peer's own
+metrics, because they depend on which model was asked for:
+
+```
++ cold_model_penalty_ms (5000)   if the peer reports its resident models
+                                 and the requested one is not among them
++ cpu_only_penalty_ms   (2000)   if the peer reports resident models and
+                                 none have any bytes on an accelerator
+```
+
+Both are skipped entirely for a peer that reports no residency at all, which
+covers every OpenAI-compatible backend and every node predating the field.
+Silence means "cannot say", never "no GPU".
+
 This means:
 - **Fast peers** with low latency are preferred
 - **Busy peers** with active requests are penalized (load balancing)
 - **Unreliable peers** with high failure rates are deprioritized
-- **New peers** with no history start at score 0 (given a chance)
+- **Warm peers** holding the requested model in memory are preferred over
+  peers that would have to load it from disk first
+- **CPU-only peers** are deprioritized when a peer with an accelerator can
+  serve the same model
+
+### Ranking a peer with no history
+
+Every term above is derived from completed requests, so a peer that has
+completed none scores 0: the best value possible. Ranking it there would mean
+the request after any peer joins goes to the peer we know least about, whatever
+hardware it is on. Ranking it worst is the opposite mistake, since it would
+never be chosen, never gain a measurement, and stay frozen out for the life of
+the connection.
+
+So an unmeasured peer is ranked at the **median** of the peers that do have
+measurements, computed across the candidate set for that request. It beats the
+worse half, which earns it a sample quickly, without displacing peers already
+known to be good. Its residency penalties still apply on top, which is the
+point: residency is known from the advertisement before the peer has served
+anything, so a cold CPU-only peer that just connected does not look identical
+to a warm one with a GPU.
+
+When no candidate has any measurements they all tie, and the shuffle that
+precedes the sort decides the order.
 
 ---
 

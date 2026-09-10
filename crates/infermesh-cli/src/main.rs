@@ -862,6 +862,8 @@ async fn run() -> Result<()> {
                 active_request_penalty_ms: config.mesh.routing.active_request_penalty_ms,
                 lifetime_failure_weight: config.mesh.routing.lifetime_failure_weight,
                 recent_failure_penalty_ms: config.mesh.routing.recent_failure_penalty_ms,
+                cold_model_penalty_ms: config.mesh.routing.cold_model_penalty_ms,
+                cpu_only_penalty_ms: config.mesh.routing.cpu_only_penalty_ms,
             };
             // Fail closed on a damaged peer allowlist, the same way a damaged
             // trust.toml already does.
@@ -1081,8 +1083,18 @@ async fn run() -> Result<()> {
                         }
                     };
                     mesh_caps.update_capabilities(models).await;
-                    // Covers both our own models changing and our reachable
-                    // set changing because the peer set moved underneath us.
+                    // Which models are resident, and how much of each is on an
+                    // accelerator. Refreshed on the same tick because residency
+                    // changes on its own as models load on demand and expire,
+                    // so it goes stale without being asked for again. None when
+                    // the backend cannot report it, which peers read as no
+                    // information rather than as an empty backend.
+                    mesh_caps
+                        .update_resources(caps_backend.loaded_models().await)
+                        .await;
+                    // Covers our own models changing, our residency changing,
+                    // and our reachable set changing because the peer set moved
+                    // underneath us.
                     if mesh_caps.broadcast_capabilities_if_changed().await {
                         tracing::info!("advertisement changed; pushed to peers");
                     }

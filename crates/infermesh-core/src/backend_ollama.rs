@@ -7,9 +7,10 @@
 //! `BackendStream` of bytes (which is what every caller actually needed).
 
 use crate::backend::{Backend, BackendError, BackendStream};
+use crate::capability::{LoadedModel, PeerResources};
 use crate::ollama_types::{
     OllamaChatRequest, OllamaEmbedRequest, OllamaEmbedResponse, OllamaGenerateRequest,
-    OllamaPullRequest, OllamaShowResponse, OllamaTagsResponse,
+    OllamaPsResponse, OllamaPullRequest, OllamaShowResponse, OllamaTagsResponse,
 };
 use async_trait::async_trait;
 use reqwest::Client;
@@ -163,6 +164,40 @@ impl Backend for OllamaBackend {
             .unwrap()
             .insert(model.to_string(), result);
         result
+    }
+
+    /// Not cached, unlike `context_length`: residency is the value that
+    /// changes on its own, as models load on demand and expire out of memory.
+    /// A cached answer here would advertise a model as warm long after it was
+    /// evicted, which is worse than not answering at all.
+    async fn loaded_models(&self) -> Option<PeerResources> {
+        let resp = self
+            .client
+            .get(format!("{}/api/ps", self.base_url))
+            .timeout(Duration::from_secs(self.timeout_secs))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        // Every failure path returns None rather than an empty set: a backend
+        // that is unreachable, too old to serve /api/ps, or answering with
+        // something unparseable is not a backend with nothing loaded, and
+        // advertising the latter would tell peers this node is cold for every
+        // model it has.
+        let ps = resp.json::<OllamaPsResponse>().await.ok()?;
+        Some(PeerResources {
+            loaded: ps
+                .models
+                .into_iter()
+                .map(|m| LoadedModel {
+                    name: m.name,
+                    size_bytes: m.size,
+                    vram_bytes: m.size_vram,
+                })
+                .collect(),
+        })
     }
 
     async fn pull(&self, model: &str) -> Result<BackendStream, BackendError> {
