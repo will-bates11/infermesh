@@ -126,11 +126,15 @@ check_asset_names() {
 }
 run "release asset names" check_asset_names
 
-# Repository style rule: no U+2014 in committed content. Written as an escape
-# so this file does not itself contain the character it rejects.
+# Repository style rule: no U+2014 in committed content.
+#
+# The pattern is built from its code point rather than written literally. A
+# literal would put the character in this file, which git grep searches like
+# any other tracked file, so the check would report itself and never pass.
 check_no_em_dash() {
-    local hits
-    hits="$(git grep -n -- $'—' -- . || true)"
+    local em_dash hits
+    em_dash="$(printf '\xe2\x80\x94')"
+    hits="$(git grep -n -- "$em_dash" -- . || true)"
     if [ -n "$hits" ]; then
         echo "em dash (U+2014) found in tracked content:"
         echo "$hits"
