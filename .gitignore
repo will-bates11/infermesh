@@ -7,7 +7,7 @@
 *.dylib
 
 # Config (contains local secrets/paths)
-meshgpu.toml
+infermesh.toml
 
 # Identity and peer data
 *.key

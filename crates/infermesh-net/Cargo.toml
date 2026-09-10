@@ -1,0 +1,39 @@
+[package]
+name = "infermesh-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "QUIC/mTLS peer-to-peer mesh networking and routing for InferMesh."
+
+[dependencies]
+infermesh-core = { path = "../infermesh-core", version = "0.1.0" }
+infermesh-crypto = { path = "../infermesh-crypto", version = "0.1.0" }
+async-trait = { workspace = true }
+quinn = { workspace = true }
+rustls = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+futures-core = { workspace = true }
+async-stream = { workspace = true }
+tokio-stream = { workspace = true }
+reqwest = { workspace = true }
+ed25519-dalek = { workspace = true }
+rand = { workspace = true }
+bs58 = { workspace = true }
+parking_lot = { workspace = true }
+prometheus = { workspace = true }
+mdns-sd = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "routing_score"
+harness = false

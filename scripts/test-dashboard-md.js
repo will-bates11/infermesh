@@ -12,7 +12,7 @@
 
 'use strict';
 
-const MD = require('../crates/meshgpu-cli/src/handlers/dashboard/md.js');
+const MD = require('../crates/infermesh-cli/src/handlers/dashboard/md.js');
 
 let passed = 0;
 const failures = [];

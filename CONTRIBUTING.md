@@ -1,4 +1,4 @@
-# Contributing to MeshGPU
+# Contributing to InferMesh
 
 Thank you for your interest in contributing! This document covers how to set up a development environment, run tests, and submit changes.
 
@@ -18,12 +18,12 @@ repo, no manual `rustup override` is needed.
 ## Building
 
 ```bash
-git clone https://github.com/will-bates11/meshgpu.git
-cd meshgpu
+git clone https://github.com/will-bates11/infermesh.git
+cd infermesh
 cargo build
 ```
 
-The debug binary is at `target/debug/meshgpu`. For a release build:
+The debug binary is at `target/debug/infermesh`. For a release build:
 
 ```bash
 cargo build --release
@@ -81,10 +81,10 @@ Keep the summary under 72 characters. The body is optional and should explain *w
 
 | Crate | Purpose |
 |-------|---------|
-| `meshgpu-cli` | Binary, HTTP proxy, CLI commands |
-| `meshgpu-core` | Shared types: OpenAI types, Ollama types, config, translation |
-| `meshgpu-net` | QUIC mesh networking, routing, peer management |
-| `meshgpu-crypto` | Ed25519 identity, TLS certs, invite codes |
+| `infermesh-cli` | Binary, HTTP proxy, CLI commands |
+| `infermesh-core` | Shared types: OpenAI types, Ollama types, config, translation |
+| `infermesh-net` | QUIC mesh networking, routing, peer management |
+| `infermesh-crypto` | Ed25519 identity, TLS certs, invite codes |
 
 ---
 

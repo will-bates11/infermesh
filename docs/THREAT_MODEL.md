@@ -1,12 +1,12 @@
-# MeshGPU Security Model
+# InferMesh Security Model
 
-This document describes the security architecture of MeshGPU: what is protected, how, and what is explicitly out of scope.
+This document describes the security architecture of InferMesh: what is protected, how, and what is explicitly out of scope.
 
 ---
 
 ## Design Goals
 
-MeshGPU is designed for **trusted groups of users who want to share GPU resources** over a local network or the internet without a central server. The security model is built around:
+InferMesh is designed for **trusted groups of users who want to share GPU resources** over a local network or the internet without a central server. The security model is built around:
 
 1. **Peer identity verification** - You connect only to the specific peer you invited.
 2. **Encrypted transit** - All mesh traffic is encrypted in transit.
@@ -19,12 +19,12 @@ MeshGPU is designed for **trusted groups of users who want to share GPU resource
 
 All peer-to-peer communication uses **QUIC with mutual TLS (mTLS)**:
 
-- Each node generates an **Ed25519 keypair** at `meshgpu init`. The private key is stored in `~/.meshgpu/identity.key` (mode 0o600 on Unix).
+- Each node generates an **Ed25519 keypair** at `infermesh init`. The private key is stored in `~/.infermesh/identity.key` (mode 0o600 on Unix).
 - For each QUIC connection, both sides present a **self-signed TLS certificate** backed by their Ed25519 key.
 - The certificate is verified by checking the embedded public key against the expected peer key, not by a certificate authority. This is sometimes called **key-pinning**.
-- **Both sides authenticate each other** (mTLS). An unauthenticated client cannot open a QUIC stream to a MeshGPU node.
+- **Both sides authenticate each other** (mTLS). An unauthenticated client cannot open a QUIC stream to a InferMesh node.
 
-The ALPN protocol identifier is `meshgpu/1`. Connections using a different ALPN are rejected.
+The ALPN protocol identifier is `infermesh/1`. Connections using a different ALPN are rejected.
 
 Every QUIC stream's first JSON line carries an explicit `kind` discriminator (`"relay"` or `"capability"`) so the receiver dispatches on the declared type rather than guessing from the field set. Legacy peers that predate the discriminator are still accepted via structural detection; unknown `kind` values are rejected outright so a future protocol change cannot be silently downgraded.
 
@@ -34,28 +34,28 @@ Every QUIC stream's first JSON line carries an explicit `kind` discriminator (`"
 
 Every node has a permanent Ed25519 identity:
 
-- `meshgpu init` generates a fresh 32-byte Ed25519 signing key.
-- The public key (32 bytes) is the node's identity. Its fingerprint (first 8 bytes, base58-encoded) is displayed by `meshgpu init` and `meshgpu status`.
+- `infermesh init` generates a fresh 32-byte Ed25519 signing key.
+- The public key (32 bytes) is the node's identity. Its fingerprint (first 8 bytes, base58-encoded) is displayed by `infermesh init` and `infermesh status`.
 - The public key is embedded in invite codes so connecting nodes know exactly who they are connecting to.
 - If the connecting node's certificate does not match the expected public key, the connection is dropped before any data is exchanged.
 
-**Key rotation** is not currently supported. A new identity requires `meshgpu init` in a fresh data directory and re-establishing connections with all peers.
+**Key rotation** is not currently supported. A new identity requires `infermesh init` in a fresh data directory and re-establishing connections with all peers.
 
 ---
 
 ## Peer Allowlist
 
-MeshGPU enforces an **explicit peer allowlist**:
+InferMesh enforces an **explicit peer allowlist**:
 
 - When a node starts, its allowlist is empty.
-- A peer is added to the allowlist only when you explicitly connect to it via `meshgpu start --connect <invite>` or `meshgpu invite accept <invite>`.
-- On reconnect, only previously-saved peers (whose keys are in `~/.meshgpu/peers.json`) are trusted.
+- A peer is added to the allowlist only when you explicitly connect to it via `infermesh start --connect <invite>` or `infermesh invite accept <invite>`.
+- On reconnect, only previously-saved peers (whose keys are in `~/.infermesh/peers.json`) are trusted.
 - By default the node runs in **trust-on-first-use (TOFU) mode**: any peer presenting a valid Ed25519 cert is admitted whenever its key is not already trusted. This window exists so a fresh node can accept inbound connections from invited peers. Each TOFU admission is logged at WARN with the peer's fingerprint.
-- Pass `--no-tofu` to `meshgpu start` to lock the node down. With TOFU disabled, only keys already in `peers.json` (or added via `--connect`) are accepted; new invites cannot be redeemed by an inbound connection until you restart without `--no-tofu`.
+- Pass `--no-tofu` to `infermesh start` to lock the node down. With TOFU disabled, only keys already in `peers.json` (or added via `--connect`) are accepted; new invites cannot be redeemed by an inbound connection until you restart without `--no-tofu`.
 
 > **Recommended posture:** Start fresh without `--no-tofu` to bootstrap, exchange invites with all intended peers, then restart with `--no-tofu` once the mesh is stable.
 
-**Revocation:** Removing a peer from the local allowlist (`meshgpu peers remove <fingerprint>`) only takes effect on this node. There is no mesh-wide revocation. If a peer's identity key is compromised, every node in the mesh must independently remove it.
+**Revocation:** Removing a peer from the local allowlist (`infermesh peers remove <fingerprint>`) only takes effect on this node. There is no mesh-wide revocation. If a peer's identity key is compromised, every node in the mesh must independently remove it.
 
 **A damaged allowlist stops the node.** `peers.json` is the allowlist, so a file that exists but cannot be read or parsed aborts startup rather than being treated as an empty one. Starting anyway would drop every explicitly trusted key and, because trust-on-first-use is the default, leave the node admitting whoever dialed it, all without the operator being told. An absent file is still fine: that is a fresh node.
 
@@ -100,7 +100,7 @@ backend that answers with those payloads.
 ## Trust Policy Propagation
 
 `trust.toml` is re-read by a running node every few seconds, so an edit made
-with `meshgpu trust` or by hand takes effect without a restart. This matters
+with `infermesh trust` or by hand takes effect without a restart. This matters
 most for revocation: the window between deciding to cut a peer off and that
 decision being enforced is exactly the window in which the operator believes
 they are protected and are not.
@@ -213,9 +213,9 @@ name = "bob"
 key = "sk-bob-secret"
 ```
 
-Each key identifies a distinct caller, so one person can be revoked without rotating everyone's key, usage is attributed per key (request counts and prompt/completion token totals on `/v1/status` `auth_keys`, plus the `meshgpu_http_requests_by_key_total` and `meshgpu_http_tokens_by_key_total` metrics), and a key with `rate_per_minute` set is throttled by a per-key token-bucket limiter that returns `429 Too Many Requests` when the quota is exceeded. All configured keys are compared in constant time on every request, so timing does not reveal which key (if any) matched. The single `api_key` form is still accepted and behaves as a key named `default`.
+Each key identifies a distinct caller, so one person can be revoked without rotating everyone's key, usage is attributed per key (request counts and prompt/completion token totals on `/v1/status` `auth_keys`, plus the `infermesh_http_requests_by_key_total` and `infermesh_http_tokens_by_key_total` metrics), and a key with `rate_per_minute` set is throttled by a per-key token-bucket limiter that returns `429 Too Many Requests` when the quota is exceeded. All configured keys are compared in constant time on every request, so timing does not reveal which key (if any) matched. The single `api_key` form is still accepted and behaves as a key named `default`.
 
-**Without an API key configured**, anyone who can reach the HTTP port can call the API. By default, MeshGPU binds to `127.0.0.1`, so only local processes can reach it. If you bind to `0.0.0.0`, set an API key.
+**Without an API key configured**, anyone who can reach the HTTP port can call the API. By default, InferMesh binds to `127.0.0.1`, so only local processes can reach it. If you bind to `0.0.0.0`, set an API key.
 
 **Metrics exposure.** `/metrics` is not just throughput numbers. It labels counters with the configured API-key *names*, each key's admitted-request and `429` totals, the names of every connected peer, and the current routing scores. That enumerates who has access to a shared node and how much each of them uses it, and it maps the surrounding fleet including which peers are degraded. None of it is reachable through the authenticated API without credentials.
 
@@ -230,7 +230,7 @@ Unset means "follow `[auth]`". Setting `require_auth = true` with no key configu
 
 An authenticated scrape goes through the same middleware as any other request, so it is attributed to the presenting key and counts against that key's `rate_per_minute`. Give a scraper its own key with no quota, or a quota above the scrape interval; pointing Prometheus at a tightly quota'd key will return `429` and break the scrape.
 
-MeshGPU serves everything from one listener, so before this setting existed an operator could not close the gap at all. There is still no separate metrics bind address; if you need `/metrics` on a different interface from the API, firewall the port.
+InferMesh serves everything from one listener, so before this setting existed an operator could not close the gap at all. There is still no separate metrics bind address; if you need `/metrics` on a different interface from the API, firewall the port.
 
 **Constant-time comparison:** The Bearer token check uses `subtle::ConstantTimeEq` so the comparison time does not leak the secret length or content through timing side channels.
 
@@ -248,11 +248,11 @@ MeshGPU serves everything from one listener, so before this setting existed an o
 
 ## What Is Out of Scope
 
-- **Compromised peer node:** If a peer node is compromised, it can observe all inference requests it handles, including ones it merely forwards. MeshGPU does not provide end-to-end encryption at the application layer beyond the transport.
-- **Denial of service:** Per-peer trust policy and token-bucket rate limiting (`trust.toml`, `meshgpu trust`) bound what a peer may ask for and how often, on forwarded requests as well as direct ones. They do not bound the cost of an individual permitted request, so a peer within its quota can still occupy your GPU with expensive work.
+- **Compromised peer node:** If a peer node is compromised, it can observe all inference requests it handles, including ones it merely forwards. InferMesh does not provide end-to-end encryption at the application layer beyond the transport.
+- **Denial of service:** Per-peer trust policy and token-bucket rate limiting (`trust.toml`, `infermesh trust`) bound what a peer may ask for and how often, on forwarded requests as well as direct ones. They do not bound the cost of an individual permitted request, so a peer within its quota can still occupy your GPU with expensive work.
 - **Invite code confidentiality:** Treat invite codes like passwords. Anyone who has the code can connect to your node during its validity window. Do not share invite codes in public channels.
-- **Key storage security:** The private key at `~/.meshgpu/identity.key` is protected by filesystem permissions (0o600 on Unix). If an attacker has read access to your filesystem, they can steal the key. Full-disk encryption is recommended for production deployments.
-- **API key strength:** MeshGPU does not enforce a minimum API key length or complexity. Use a strong random key (e.g., `openssl rand -hex 32`).
+- **Key storage security:** The private key at `~/.infermesh/identity.key` is protected by filesystem permissions (0o600 on Unix). If an attacker has read access to your filesystem, they can steal the key. Full-disk encryption is recommended for production deployments.
+- **API key strength:** InferMesh does not enforce a minimum API key length or complexity. Use a strong random key (e.g., `openssl rand -hex 32`).
 - **Replay attacks on API requests:** The HTTP API does not use request signing or nonces. A captured API request can be replayed if the API key is still valid.
 
 ---
