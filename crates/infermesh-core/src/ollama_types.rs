@@ -190,6 +190,30 @@ pub struct OllamaModelDetails {
     pub quantization_level: Option<String>,
 }
 
+// ── Ps (running models) ──
+
+/// Ollama's `/api/ps`: the models currently loaded in memory, as opposed to
+/// `/api/tags`, which lists everything pulled to disk whether resident or not.
+#[derive(Debug, Deserialize)]
+pub struct OllamaPsResponse {
+    #[serde(default)]
+    pub models: Vec<OllamaRunningModel>,
+}
+
+/// One resident model. `size` is what it occupies in total and `size_vram` how
+/// much of that sits on the accelerator, so the pair distinguishes a model
+/// fully on the GPU (equal) from one on the CPU (`size_vram` 0) from one
+/// partially offloaded (between). Both are optional because a backend build
+/// without GPU support omits them.
+#[derive(Debug, Deserialize)]
+pub struct OllamaRunningModel {
+    pub name: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub size_vram: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

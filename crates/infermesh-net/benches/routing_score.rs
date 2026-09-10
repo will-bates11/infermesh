@@ -28,6 +28,7 @@ fn bench_score_custom_weights(c: &mut Criterion) {
         active_request_penalty_ms: 150,
         lifetime_failure_weight: 800,
         recent_failure_penalty_ms: 250,
+        ..ScoreWeights::default()
     };
 
     c.bench_function("PeerMetrics::score_with_weights (custom)", |b| {

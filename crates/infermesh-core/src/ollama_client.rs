@@ -49,6 +49,25 @@ impl OllamaClient {
         Ok(resp.json().await?)
     }
 
+    /// Models currently resident in memory, from `/api/ps`.
+    ///
+    /// Distinct from [`list_models`](Self::list_models): that reports what is
+    /// pulled to disk, this reports what is loaded right now and how much of
+    /// each sits on the accelerator.
+    pub async fn ps(&self) -> Result<OllamaPsResponse, OllamaError> {
+        let resp = self
+            .client
+            .get(format!("{}/api/ps", self.base_url))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(OllamaError::Api { status, body });
+        }
+        Ok(resp.json().await?)
+    }
+
     pub async fn chat(&self, req: &OllamaChatRequest) -> Result<reqwest::Response, OllamaError> {
         let resp = self
             .client
