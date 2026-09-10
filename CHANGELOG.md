@@ -35,6 +35,7 @@ All notable changes to InferMesh are documented here.
   - The web console stores its conversations and session key under new browser storage keys, so existing saved conversations do not carry over.
   - Container: the image runs as user `infermesh` and persists `/home/infermesh/.infermesh`. Existing volumes must be remounted at the new path.
   - Release assets are named `infermesh-<platform>`, `self-update` tracks `will-bates11/infermesh`, and release signing reads the `INFERMESH_RELEASE_SIGNING_KEY` repository secret.
+- Dependency updates, none of which required a source change: `rcgen` 0.13 to 0.14 (X.509 generation, pulling `pem` 4.0 and `yasna` 0.6), `toml` 0.8 to 1.x, `mdns-sd` 0.20 to 0.21, `quinn` 0.11.9 to 0.11.11, and `async-trait` 0.1.92. `chacha20` moves off the yanked 0.10.1 to 0.10.2, which clears the only yanked crate in the tree and leaves `cargo audit` warning-free. The release workflow's pinned `softprops/action-gh-release` SHA moves to v3.0.3.
 - Invite codes now use the `mesh2-` prefix and include an expiry timestamp and checksum byte by default. Legacy `mesh-` codes are still accepted.
 
 ### Security
