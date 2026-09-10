@@ -1,0 +1,2277 @@
+mod auth;
+mod daemon;
+mod handlers;
+mod model_listing;
+mod prom_metrics;
+mod proxy;
+mod self_update;
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::Parser;
+use infermesh_core::backend::Backend;
+use infermesh_core::backend_ollama::OllamaBackend;
+use infermesh_core::backend_openai::OpenAiBackend;
+use infermesh_core::capability::ModelCapability;
+use infermesh_core::config::Config;
+use infermesh_core::ollama_client::OllamaClient;
+use model_listing::ModelListing;
+// Models subcommand keeps its hand-rolled Ollama path for `infermesh models`
+// since that subcommand has its own --ollama-url flag and predates the
+// backend trait; it isn't worth special-casing through build_backend.
+use auth::AuthState;
+use infermesh_crypto::identity::{IdentityError, NodeIdentity};
+use infermesh_crypto::invite::InviteData;
+use infermesh_net::mesh::Mesh;
+use infermesh_net::peers_file::PeersFile;
+use proxy::{AppState, RouterConfig};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn default_data_dir() -> PathBuf {
+    if let Some(home) = home::home_dir() {
+        home.join(".infermesh")
+    } else {
+        PathBuf::from(".infermesh")
+    }
+}
+
+#[derive(Parser)]
+#[command(
+    name = "infermesh",
+    about = "InferMesh - Peer-to-peer inference sharing for local AI",
+    version
+)]
+struct Cli {
+    /// Data directory (default: ~/.infermesh)
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
+    /// Enable debug-level log output
+    #[arg(long, global = true)]
+    debug: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(clap::Subcommand)]
+enum Commands {
+    /// Initialize a new InferMesh node (generate identity)
+    Init {
+        /// Display name shown to peers (saved for future starts)
+        #[arg(long)]
+        name: Option<String>,
+        /// Replace the existing identity with a freshly-generated one. The
+        /// previous identity.key is renamed to identity.key.bak so an
+        /// operator can roll back if rotation was a mistake. All previously
+        /// trusting peers will reject the new key until they re-add it.
+        #[arg(long, requires = "yes")]
+        rotate: bool,
+        /// Confirm rotation. Required with --rotate to avoid accidental
+        /// identity loss.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Start the InferMesh daemon (proxy + mesh listener)
+    Start {
+        /// HTTP proxy port (overrides infermesh.toml)
+        #[arg(short, long)]
+        port: Option<u16>,
+        /// HTTP proxy host (overrides infermesh.toml)
+        #[arg(long)]
+        host: Option<String>,
+        /// QUIC mesh port (overrides infermesh.toml [mesh] port)
+        #[arg(long)]
+        mesh_port: Option<u16>,
+        /// Ollama server URL (overrides infermesh.toml)
+        #[arg(long)]
+        ollama_url: Option<String>,
+        /// Connect to a peer on start (invite code)
+        #[arg(long)]
+        connect: Option<String>,
+        /// Reject inbound peers whose key is not already trusted. Use after
+        /// the mesh has stabilized to disable trust-on-first-use admission.
+        /// New invites cannot be redeemed until --no-tofu is removed.
+        #[arg(long)]
+        no_tofu: bool,
+        /// Accept directory REGISTER and LOOKUP traffic from connected
+        /// peers. Off by default. The node still runs as a normal mesh
+        /// participant when this is set; this just lets it answer peer
+        /// discovery queries. See docs/DEPLOYMENT.md for the topology
+        /// this enables.
+        #[arg(long)]
+        enable_directory: bool,
+        /// Register this node with a rendezvous so other peers can find it
+        /// by public key and broker hole-punched connections to it. Takes a
+        /// direct invite code for the rendezvous (which must be running with
+        /// --enable-directory). The node connects to the rendezvous, then
+        /// periodically re-registers so its advertised address stays fresh.
+        #[arg(long)]
+        rendezvous: Option<String>,
+        /// Discover and auto-connect to peers on the local network via mDNS.
+        /// The node advertises its mesh endpoint and dials any peer it finds
+        /// advertising the same, admitting them through the normal trust model
+        /// (trust-on-first-use unless --no-tofu). Off by default; intended for
+        /// same-LAN "my own machines" setups. See docs/NETWORKING.md.
+        #[arg(long)]
+        lan_discovery: bool,
+    },
+    /// Manage invite codes
+    Invite {
+        #[command(subcommand)]
+        action: InviteAction,
+    },
+    /// Start only the OpenAI-compatible proxy (no mesh)
+    Proxy {
+        /// HTTP proxy port (overrides infermesh.toml)
+        #[arg(short, long)]
+        port: Option<u16>,
+        /// HTTP proxy host (overrides infermesh.toml)
+        #[arg(long)]
+        host: Option<String>,
+        /// Ollama server URL (overrides infermesh.toml)
+        #[arg(long)]
+        ollama_url: Option<String>,
+    },
+    /// List usable models (local, plus mesh models when a daemon is
+    /// reachable), or pull one onto a peer
+    Models {
+        /// Inference backend URL to fall back to when no daemon is reachable
+        /// (defaults to `[ollama] url` in the data directory's config).
+        #[arg(long)]
+        ollama_url: Option<String>,
+        /// Emit machine-readable JSON instead of a human-formatted listing.
+        #[arg(long)]
+        json: bool,
+        /// Daemon host to query. Defaults to the address recorded by
+        /// `infermesh start` in the data directory, then to `[proxy]` config.
+        #[arg(long)]
+        host: Option<String>,
+        /// Daemon port to query. Defaults as `--host` does.
+        #[arg(short, long)]
+        port: Option<u16>,
+        /// API key to present if the daemon has authentication configured.
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Skip the daemon and list only what the local backend serves.
+        #[arg(long)]
+        local_only: bool,
+        #[command(subcommand)]
+        action: Option<ModelsAction>,
+    },
+    /// Show mesh status (requires running daemon)
+    Status {
+        /// Proxy host to query. Defaults to the address recorded by
+        /// `infermesh start` in the data directory, then to `[proxy]` config.
+        #[arg(long)]
+        host: Option<String>,
+        /// Proxy port to query. Defaults as `--host` does.
+        #[arg(short, long)]
+        port: Option<u16>,
+        /// API key to present if the daemon has authentication configured.
+        #[arg(long)]
+        api_key: Option<String>,
+    },
+    /// Manage saved peers
+    Peers {
+        #[command(subcommand)]
+        action: PeersAction,
+    },
+    /// Generate shell completions
+    Completions {
+        /// Shell to generate completions for
+        shell: clap_complete::Shell,
+    },
+    /// Download the latest released binary and replace this one in place.
+    /// Verifies the release's published sha256 before installing.
+    SelfUpdate {
+        /// Report whether an update is available without installing it.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Manage per-peer authorization for inbound relay requests
+    /// (trust.toml in the data directory).
+    Trust {
+        #[command(subcommand)]
+        action: TrustAction,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum ModelsAction {
+    /// Ask a mesh peer to download/warm a model, streaming its pull progress.
+    /// Requires a running local daemon (`infermesh start`) with mesh peers.
+    Pull {
+        /// Model to provision on the peer (e.g. "qwen2.5-coder").
+        model: String,
+        /// Node name of the peer to pull on. Mutually exclusive with --anywhere.
+        #[arg(long, conflicts_with = "anywhere")]
+        peer: Option<String>,
+        /// Pull on any one connected peer instead of a named one.
+        #[arg(long, conflicts_with = "peer")]
+        anywhere: bool,
+        /// Local daemon host to send the request through. Defaults to the
+        /// address recorded by `infermesh start` in the data directory.
+        #[arg(long)]
+        host: Option<String>,
+        /// Local daemon port to send the request through. Defaults as
+        /// `--host` does.
+        #[arg(short, long)]
+        port: Option<u16>,
+        /// API key to present if the daemon has authentication configured.
+        #[arg(long)]
+        api_key: Option<String>,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum InviteAction {
+    /// Create an invite code for a peer
+    Create {
+        /// Override the advertised address (default: 127.0.0.1:9990). In
+        /// the default direct mode this is the local mesh endpoint. With
+        /// --via-rendezvous, it is the rendezvous peer's endpoint
+        /// instead; the redeemer will look up the actual target there.
+        #[arg(long)]
+        addr: Option<String>,
+        /// Hours until the invite expires (default: 1). Anyone who captures the
+        /// invite before it expires can join the mesh once, so a tight expiry
+        /// is the cheapest defense.
+        #[arg(long, default_value = "1")]
+        expires_hours: u64,
+        /// Emit a `mesh3r-` invite. The redeemer connects to the
+        /// rendezvous address first, looks up this node's current
+        /// reachable address there, then dials the target directly.
+        /// Requires the rendezvous peer to be running with --enable-directory.
+        #[arg(long)]
+        via_rendezvous: bool,
+    },
+    /// Accept a peer's invite code
+    Accept {
+        /// The invite code
+        code: String,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum TrustAction {
+    /// Print the current trust policy (parsed from trust.toml).
+    Show,
+    /// List per-peer grants in a compact table.
+    List,
+    /// Grant a peer access to one or more model patterns. Creates
+    /// trust.toml if absent.
+    Add {
+        /// Peer public key (64 hex chars). Find it in `peers list --json`.
+        peer: String,
+        /// Model glob(s): "*" (any), "llama*", "*-instruct", or exact.
+        /// May be passed multiple times.
+        #[arg(long = "model", num_args = 1.., required = true)]
+        models: Vec<String>,
+        /// Per-peer requests/minute cap. Omit for unlimited.
+        #[arg(long)]
+        rate: Option<u32>,
+        /// Hours from now until the grant expires. Omit for no expiry.
+        #[arg(long)]
+        expires_hours: Option<u64>,
+        /// Free-form note attached to the grant.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Revoke a peer's grants by rewriting their entry to deny-all.
+    Revoke {
+        /// Peer public key (64 hex chars).
+        peer: String,
+    },
+    /// Switch the default-allow flag. With --deny, peers without an
+    /// explicit grant are refused.
+    Default {
+        /// Allow peers without an explicit grant.
+        #[arg(long, conflicts_with = "deny")]
+        allow: bool,
+        /// Deny peers without an explicit grant.
+        #[arg(long, conflicts_with = "allow")]
+        deny: bool,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum PeersAction {
+    /// List saved peers
+    List {
+        /// Emit machine-readable JSON instead of a human-formatted listing.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Connect a running daemon to a new peer by invite, without a restart.
+    /// The peer is dialed and persisted just like `start --connect`.
+    Add {
+        /// Invite code from the peer (`infermesh invite create`).
+        invite: String,
+        /// Local daemon host to send the request through. Defaults to the
+        /// address recorded by `infermesh start` in the data directory.
+        #[arg(long)]
+        host: Option<String>,
+        /// Local daemon port to send the request through. Defaults as
+        /// `--host` does.
+        #[arg(short, long)]
+        port: Option<u16>,
+        /// API key to present if the daemon has authentication configured.
+        #[arg(long)]
+        api_key: Option<String>,
+    },
+    /// Remove a saved peer by fingerprint (first 8 bytes of public key, base58)
+    Remove {
+        /// Peer fingerprint to remove
+        fingerprint: String,
+    },
+}
+
+fn data_dir_of(cli: &Cli) -> PathBuf {
+    cli.data_dir.clone().unwrap_or_else(default_data_dir)
+}
+
+/// Load this node's identity, saying which of the several ways it can fail
+/// actually happened.
+///
+/// Collapsing these into "no identity found" is actively dangerous rather than
+/// merely unhelpful. There is no key rotation: every peer pins this public key,
+/// so replacing it ends every existing peer relationship. Telling an operator
+/// whose key is present but damaged that it is *missing*, and pointing them at
+/// `init`, walks them toward `init --rotate` when the right move was probably
+/// to restore the file.
+fn load_identity(identity_path: &Path) -> Result<NodeIdentity> {
+    let path = identity_path.display();
+    NodeIdentity::load(identity_path).map_err(|e| match e {
+        IdentityError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+            anyhow!("no identity found at {path}. Run `infermesh init` first.")
+        }
+        IdentityError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => anyhow!(
+            "cannot read the identity at {path}: permission denied. \
+             The key must be readable by the user running infermesh."
+        ),
+        IdentityError::Io(io) => anyhow!("cannot read the identity at {path}: {io}"),
+        IdentityError::InvalidKey => anyhow!(
+            "the identity at {path} exists but is not a valid key. Do not run \
+             `infermesh init --rotate`: that mints a new identity, and because \
+             peers pin this public key it would end every existing peer \
+             relationship. Restore the file from a backup if you have one."
+        ),
+    })
+}
+
+/// Pools used to derive a deterministic friendly fallback name from the
+/// node's public key. Kept short and lower-case so they look natural in logs.
+const NAME_ADJECTIVES: &[&str] = &[
+    "amber", "azure", "brave", "calm", "cosmic", "crimson", "daring", "eager", "fierce", "glacial",
+    "golden", "happy", "humble", "indigo", "jolly", "keen", "lively", "lunar", "merry", "mystic",
+    "nimble", "noble", "olive", "polar", "quiet", "rapid", "rustic", "silver", "solar", "stormy",
+    "swift", "tidy", "valiant", "vivid", "warm", "witty", "zealous",
+];
+const NAME_ANIMALS: &[&str] = &[
+    "aardvark",
+    "badger",
+    "bear",
+    "beaver",
+    "camel",
+    "cheetah",
+    "cobra",
+    "cougar",
+    "coyote",
+    "dolphin",
+    "eagle",
+    "falcon",
+    "ferret",
+    "fox",
+    "gazelle",
+    "gecko",
+    "heron",
+    "hippo",
+    "ibex",
+    "jaguar",
+    "koala",
+    "lemur",
+    "lynx",
+    "manta",
+    "marmot",
+    "moose",
+    "newt",
+    "octopus",
+    "orca",
+    "otter",
+    "panda",
+    "panther",
+    "raven",
+    "salamander",
+    "seal",
+    "sloth",
+    "stork",
+    "tapir",
+    "tiger",
+    "turtle",
+    "viper",
+    "walrus",
+    "wolf",
+];
+
+/// Build a stable two-word identifier from the node's public key so the
+/// daemon does not leak a hostname when the operator has not chosen a name.
+fn friendly_fallback_name(public_key: &[u8; 32]) -> String {
+    let a = NAME_ADJECTIVES[public_key[0] as usize % NAME_ADJECTIVES.len()];
+    let n = NAME_ANIMALS[public_key[1] as usize % NAME_ANIMALS.len()];
+    format!("{a}-{n}")
+}
+
+/// Keep retrying the initial `--connect` peer in the background until it
+/// connects once. The health monitor only re-dials peers that connected at
+/// least once, so a peer that was down at startup (slow to boot, briefly
+/// unreachable, started before this node) would otherwise never be retried and
+/// the daemon would run silently degraded. Backoff doubles from 5s to a 5min
+/// cap; the task exits as soon as one connection succeeds, after which the
+/// health monitor owns reconnection.
+fn spawn_connect_retry(mesh: Arc<Mesh>, invite: InviteData, fingerprint: String) {
+    tokio::spawn(async move {
+        let mut delay = Duration::from_secs(5);
+        let max_delay = Duration::from_secs(300);
+        loop {
+            tokio::time::sleep(delay).await;
+            match mesh.connect_to_peer(&invite).await {
+                Ok(()) => {
+                    tracing::info!(
+                        addr = %invite.addr,
+                        fingerprint = %fingerprint,
+                        "connected to peer on retry",
+                    );
+                    eprintln!(
+                        "Connected to peer at {} (fingerprint {}) after retrying.",
+                        invite.addr, fingerprint,
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        addr = %invite.addr,
+                        retry_in_secs = delay.as_secs(),
+                        "still cannot reach --connect peer; will retry",
+                    );
+                    delay = (delay * 2).min(max_delay);
+                }
+            }
+        }
+    });
+}
+
+/// Construct the configured inference backend.
+///
+/// Resolution rules:
+///   * `kind = "ollama"` (or absent): build an [`OllamaBackend`] at the
+///     supplied URL.
+///   * `kind = "openai"`: build an [`OpenAiBackend`] at the supplied
+///     URL, optionally with bearer auth.
+///   * `kind = "auto"`: probe well-known local ports in order
+///     (Ollama 11434, vLLM 8000, llama.cpp 8081) and use the first one
+///     that answers. Falls back to Ollama if nothing answers, so a
+///     freshly installed Ollama is still served on first launch.
+async fn build_backend(
+    kind: &str,
+    url: &str,
+    api_key: &str,
+    timeout_secs: u64,
+) -> Arc<dyn Backend> {
+    match kind {
+        "openai" => Arc::new(OpenAiBackend::with_timeout_and_key(
+            url,
+            timeout_secs,
+            api_key,
+        )),
+        "auto" => detect_backend(timeout_secs).await,
+        "ollama" => Arc::new(OllamaBackend::with_timeout(url, timeout_secs)),
+        // Config::load fails closed on an unrecognized kind, so this arm is
+        // defense in depth for any caller that bypasses it. Warn rather than
+        // silently route to ollama with no signal.
+        other => {
+            tracing::warn!(
+                kind = other,
+                "unrecognized backend kind, defaulting to ollama"
+            );
+            Arc::new(OllamaBackend::with_timeout(url, timeout_secs))
+        }
+    }
+}
+
+/// TTL (seconds) requested on each rendezvous registration. The directory
+/// clamps this to its own ceiling, so requesting the maximum minimizes how
+/// often we have to re-register. The granted value is what the refresh loop
+/// actually schedules against.
+const RENDEZVOUS_TTL_SECONDS: u32 = 3600;
+
+/// How long to wait before re-registering, given the TTL the directory
+/// granted. Refresh at two-thirds of the lease so a single missed attempt
+/// still leaves a margin before the entry expires; floor at 30s so a small
+/// (or zero, on initial failure) TTL does not busy-loop.
+fn rendezvous_refresh_secs(granted_ttl: u32) -> u64 {
+    ((granted_ttl as u64) * 2 / 3).max(30)
+}
+
+/// Keep this node's rendezvous registration alive. Re-registers shortly
+/// before the current lease expires; on failure (e.g. the connection is
+/// momentarily down while the health monitor reconnects) it retries on the
+/// floor interval so it self-heals without operator action.
+fn spawn_rendezvous_refresh(
+    mesh: Arc<Mesh>,
+    rendezvous_key: [u8; 32],
+    listen_port: u16,
+    initial_ttl: u32,
+) {
+    tokio::spawn(async move {
+        let mut ttl = initial_ttl;
+        loop {
+            tokio::time::sleep(Duration::from_secs(rendezvous_refresh_secs(ttl))).await;
+            match mesh
+                .register_with_rendezvous(rendezvous_key, Some(listen_port), RENDEZVOUS_TTL_SECONDS)
+                .await
+            {
+                Ok(granted) => {
+                    ttl = granted;
+                    tracing::debug!(ttl = granted, "refreshed rendezvous registration");
+                }
+                Err(e) => {
+                    // Retry on the floor interval until the connection is
+                    // back; the health monitor re-dials the saved rendezvous.
+                    ttl = 0;
+                    tracing::warn!(error = %e, "rendezvous re-registration failed; will retry");
+                }
+            }
+        }
+    });
+}
+
+/// One probe candidate: base URL, factory that builds the backend at
+/// that URL, and the path to GET to confirm liveness.
+type BackendProbe = (
+    &'static str,
+    fn(&str, u64) -> Arc<dyn Backend>,
+    &'static str,
+);
+
+/// Probe known local backends in priority order. The first one that
+/// answers /api/tags or /v1/models within 500ms wins. Order is chosen
+/// so an existing Ollama install keeps working without operator action,
+/// then vLLM (which sometimes runs locally for testing), then
+/// llama-server. Anything else needs an explicit [backend] kind+url.
+async fn detect_backend(timeout_secs: u64) -> Arc<dyn Backend> {
+    let candidates: [BackendProbe; 3] = [
+        (
+            "http://localhost:11434",
+            |url, t| Arc::new(OllamaBackend::with_timeout(url, t)),
+            "/api/tags",
+        ),
+        (
+            "http://localhost:8000",
+            |url, t| Arc::new(OpenAiBackend::with_timeout(url, t)),
+            "/v1/models",
+        ),
+        (
+            "http://localhost:8081",
+            |url, t| Arc::new(OpenAiBackend::with_timeout(url, t)),
+            "/v1/models",
+        ),
+    ];
+    let probe_client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(500))
+        .build()
+        .expect("probe http client");
+    for (url, build, probe_path) in candidates {
+        let probe_url = format!("{url}{probe_path}");
+        if probe_client
+            .get(&probe_url)
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+        {
+            tracing::info!(backend_url = url, "auto-detected local backend");
+            return build(url, timeout_secs);
+        }
+    }
+    tracing::warn!(
+        "no local backend responded to probe; defaulting to Ollama at http://localhost:11434"
+    );
+    Arc::new(OllamaBackend::with_timeout(
+        "http://localhost:11434",
+        timeout_secs,
+    ))
+}
+
+/// Read the saved node name from node_name.txt, falling back to a
+/// fingerprint-derived friendly name. If `identity` is None (early CLI
+/// paths), falls back to the hostname.
+fn resolve_node_name(data_dir: &Path, identity: Option<&NodeIdentity>) -> String {
+    let name_file = data_dir.join("node_name.txt");
+    if let Ok(name) = std::fs::read_to_string(&name_file) {
+        let trimmed = name.trim().to_string();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    if let Some(id) = identity {
+        return friendly_fallback_name(&id.public_key_bytes());
+    }
+    hostname::get()
+        .map(|h| h.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+/// Resolves when SIGINT (Ctrl-C) or SIGTERM is received.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler");
+
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    ctrl_c.await;
+}
+
+#[tokio::main]
+async fn main() {
+    // Thin entry point: every operational error is propagated through
+    // anyhow::Result and surfaced here with the full context chain. The
+    // exit code is 0 on Ok and 1 on Err.
+    if let Err(err) = run().await {
+        eprintln!("Error: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<()> {
+    // Install rustls crypto provider (ring) explicitly since both ring
+    // and aws-lc-rs may be pulled in transitively.
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| anyhow!("failed to install rustls crypto provider"))?;
+
+    let cli = Cli::parse();
+
+    let filter = if cli.debug {
+        tracing_subscriber::EnvFilter::new("debug")
+    } else {
+        // Show INFO logs from every crate in the workspace by default.
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            tracing_subscriber::EnvFilter::new(
+                "infermesh=info,infermesh_net=info,infermesh_core=info,infermesh_crypto=info",
+            )
+        })
+    };
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    // Sweep up any backup/temp files a previous self-update left next to the
+    // executable (notably `<exe>.old` on Windows). Best-effort and cheap, so
+    // it runs on every launch regardless of the subcommand.
+    if let Ok(exe) = std::env::current_exe() {
+        self_update::remove_stale_backup_on_startup(&exe);
+    }
+
+    // Compute data_dir before destructuring cli.command to avoid partial-move issues.
+    let data_dir = data_dir_of(&cli);
+    let identity_path = data_dir.join("identity.key");
+
+    match cli.command {
+        Commands::Completions { shell } => {
+            use clap::CommandFactory;
+            use clap_complete::generate;
+            let mut cmd = Cli::command();
+            let bin_name = cmd.get_name().to_string();
+            generate(shell, &mut cmd, bin_name, &mut std::io::stdout());
+        }
+
+        Commands::SelfUpdate { check } => {
+            self_update::run(check).await?;
+        }
+
+        Commands::Init { name, rotate, yes } => {
+            if identity_path.exists() {
+                if !rotate {
+                    let identity = NodeIdentity::load(&identity_path)
+                        .with_context(|| "failed to read existing identity")?;
+                    eprintln!("Identity already exists at {}", identity_path.display());
+                    eprintln!("  Fingerprint: {}", identity.fingerprint());
+                    eprintln!();
+                    eprintln!(
+                        "Pass --rotate --yes to replace it. Every peer that already trusts this"
+                    );
+                    eprintln!("node will need to re-add the new key.");
+                    return Ok(());
+                }
+
+                // --rotate requires --yes (enforced by clap requires).
+                if !yes {
+                    bail!("--rotate also requires --yes to confirm");
+                }
+
+                let backup_path = identity_path.with_extension("key.bak");
+                std::fs::rename(&identity_path, &backup_path).with_context(|| {
+                    format!(
+                        "failed to back up existing identity to {}",
+                        backup_path.display()
+                    )
+                })?;
+                // A rename carries the original file's permissions, so a key
+                // created before the owner-only write path stays loose in the
+                // backup. The backup holds a live private key, so tighten it.
+                if let Err(e) = infermesh_crypto::identity::restrict_to_owner(&backup_path) {
+                    eprintln!(
+                        "Warning: could not restrict permissions on {}: {e}",
+                        backup_path.display()
+                    );
+                    eprintln!("  That file holds your previous private key. Restrict it by hand.");
+                }
+                eprintln!("Previous identity moved to {}", backup_path.display());
+            }
+
+            let identity = NodeIdentity::generate();
+            std::fs::create_dir_all(&data_dir).with_context(|| {
+                format!("failed to create data directory {}", data_dir.display())
+            })?;
+            identity
+                .save(&identity_path)
+                .await
+                .context("failed to save identity")?;
+
+            // Persist the display name if one was provided.
+            if let Some(ref node_name) = name {
+                let name_file = data_dir.join("node_name.txt");
+                if let Err(e) = std::fs::write(&name_file, node_name.trim()) {
+                    eprintln!("Warning: Could not save node name: {e}");
+                }
+            }
+
+            if rotate {
+                eprintln!("Identity rotated.");
+            } else {
+                eprintln!("InferMesh node initialized!");
+            }
+            eprintln!("  Data dir: {}", data_dir.display());
+            eprintln!("  Fingerprint: {}", identity.fingerprint());
+            if let Some(ref node_name) = name {
+                eprintln!("  Node name: {node_name}");
+            }
+            eprintln!();
+            if rotate {
+                eprintln!(
+                    "Existing peers must re-add this node's new fingerprint before they will trust it."
+                );
+            } else {
+                eprintln!("Next: `infermesh start` to begin serving.");
+            }
+        }
+
+        Commands::Start {
+            port,
+            host,
+            mesh_port,
+            ollama_url,
+            connect,
+            no_tofu,
+            enable_directory,
+            rendezvous,
+            lan_discovery,
+        } => {
+            let config = Config::load(&data_dir).context("failed to load infermesh.toml")?;
+
+            let port = port.unwrap_or(config.proxy.port);
+            let host = host.unwrap_or(config.proxy.host);
+            let ollama_url = ollama_url.unwrap_or_else(|| config.ollama.url.clone());
+            let mesh_port = mesh_port.unwrap_or(config.mesh.port);
+            let peer_timeout = Duration::from_secs(config.timeouts.peer_connect_secs);
+
+            let identity = load_identity(&identity_path)?;
+            eprintln!("Node fingerprint: {}", identity.fingerprint());
+
+            // Resolve the backend kind and URL with the following
+            // precedence (highest first):
+            //   1. --ollama-url overrides the URL but only when the
+            //      backend kind is ollama (it's an Ollama-specific flag).
+            //   2. [backend] kind + url from config.
+            //   3. Fallback to [ollama] url for the ollama kind.
+            let backend_kind = config.backend.kind.clone();
+            let backend_url = if backend_kind == "ollama" {
+                ollama_url.clone()
+            } else {
+                config.backend.resolved_url(&config.ollama)
+            };
+            let backend_key = config.backend.api_key.clone().unwrap_or_default();
+            let backend = build_backend(
+                &backend_kind,
+                &backend_url,
+                &backend_key,
+                config.timeouts.ollama_request_secs,
+            )
+            .await;
+            tracing::info!(kind = backend.kind(), "selected inference backend",);
+
+            // Query the backend for local models
+            let local_models = match backend.list_models().await {
+                Ok(tags) => {
+                    let count = tags.models.len();
+                    tracing::info!(count, kind = backend.kind(), "connected to backend");
+                    let mut caps = Vec::with_capacity(tags.models.len());
+                    for m in &tags.models {
+                        tracing::debug!(model = %m.name, "local model available");
+                        let mut cap = ModelCapability::from_ollama_model(m);
+                        // One /api/show per local model at startup fills the
+                        // context length (and warms the backend cache) so it
+                        // rides the capability exchange to peers.
+                        cap.context_length = backend.context_length(&m.name).await;
+                        caps.push(cap);
+                    }
+                    caps
+                }
+                Err(e) => {
+                    tracing::warn!(kind = backend.kind(), error = %e, "cannot reach backend");
+                    Vec::new()
+                }
+            };
+
+            // Resolve node name: saved name file > friendly fallback derived
+            // from the public key. The friendly fallback avoids leaking the
+            // operator's hostname to peers.
+            let node_name = resolve_node_name(&data_dir, Some(&identity));
+
+            // Start mesh
+            let mesh_bind: SocketAddr = format!("0.0.0.0:{mesh_port}")
+                .parse()
+                .expect("mesh bind address is valid");
+            let accept_any = !no_tofu;
+            let score_weights = infermesh_net::metrics::ScoreWeights {
+                active_request_penalty_ms: config.mesh.routing.active_request_penalty_ms,
+                lifetime_failure_weight: config.mesh.routing.lifetime_failure_weight,
+                recent_failure_penalty_ms: config.mesh.routing.recent_failure_penalty_ms,
+            };
+            // Fail closed on a damaged peer allowlist, the same way a damaged
+            // trust.toml already does.
+            //
+            // `reconnect_saved_peers` treats a load failure as "no saved
+            // peers" and carries on. For an allowlist that is the wrong
+            // default twice over: every explicitly trusted key is dropped, and
+            // because trust-on-first-use is on unless `--no-tofu` is passed,
+            // the node then re-admits whoever dials it. The debounced saver
+            // would go on to write the resulting empty table over the damaged
+            // file, so the only copy of the allowlist is destroyed before
+            // anyone reads the warning.
+            //
+            // An absent file is not an error: that is a fresh node, and
+            // `PeersFile::load` already returns an empty set for it. Only a
+            // file that exists and cannot be read or parsed stops startup. The
+            // value is discarded here; this is a validity check, and the mesh
+            // loads the file again when it reconnects.
+            {
+                let peers_path = PeersFile::default_path(&data_dir);
+                PeersFile::load(&peers_path).await.with_context(|| {
+                    format!(
+                        "failed to load {}. This file is the peer allowlist, so \
+                         starting without it would silently drop every peer this \
+                         node trusts and fall back to admitting unknown peers. \
+                         Repair the file, or delete it to start with no saved \
+                         peers and re-add them by invite.",
+                        peers_path.display()
+                    )
+                })?;
+            }
+
+            let trust_policy = Arc::new(
+                infermesh_core::trust::TrustPolicy::load(&data_dir)
+                    .context("failed to load trust.toml")?,
+            );
+            if !trust_policy.default_allow || !trust_policy.grants.is_empty() {
+                eprintln!(
+                    "Trust policy loaded: default_allow={}, {} grant(s)",
+                    trust_policy.default_allow,
+                    trust_policy.grants.len(),
+                );
+            }
+            // Refused rather than clamped: a silently adjusted keep-alive
+            // looks honoured, and the operator would be tuning a dead number.
+            let transport_timeouts = infermesh_net::transport::TransportTimeouts::from_secs(
+                config.timeouts.peer_keepalive_secs,
+                config.timeouts.peer_idle_timeout_secs,
+            )
+            .context("invalid [timeouts] in infermesh.toml")?;
+
+            let mut mesh = Mesh::new(
+                identity,
+                mesh_bind,
+                node_name.clone(),
+                Arc::clone(&backend),
+                Some(data_dir.clone()),
+                accept_any,
+                score_weights,
+                Some(trust_policy),
+                transport_timeouts,
+            )
+            .await
+            .with_context(|| format!("failed to start mesh on {mesh_bind}"))?;
+            if no_tofu {
+                eprintln!("Trust-on-first-use is DISABLED. Inbound peers must already be trusted.");
+            }
+            if enable_directory {
+                let _registry = mesh.enable_directory();
+                eprintln!(
+                    "Directory mode ENABLED. Peers may REGISTER and LOOKUP through this node."
+                );
+            }
+            mesh.update_capabilities(local_models).await;
+
+            let mesh = Arc::new(mesh);
+
+            // Reconnect to saved peers (parallel, with per-peer timeout)
+            Arc::clone(&mesh).reconnect_saved_peers(peer_timeout).await;
+
+            // Connect to specified peer if --connect provided
+            if let Some(invite_code) = connect {
+                let invite = InviteData::decode(&invite_code).context("invalid invite code")?;
+                let fingerprint = bs58::encode(&invite.public_key[..8]).into_string();
+                match mesh.connect_to_peer(&invite).await {
+                    Ok(()) => {
+                        tracing::info!(addr = %invite.addr, fingerprint = %fingerprint, "connected to peer");
+                        eprintln!(
+                            "Connected to peer at {} (fingerprint {})",
+                            invite.addr, fingerprint,
+                        );
+                        eprintln!("Use `infermesh peers remove {fingerprint}` to forget it.");
+                    }
+                    Err(e) => {
+                        // Surface the failure prominently (not just a buried log
+                        // line) and keep retrying in the background so the node
+                        // self-heals instead of running silently degraded.
+                        eprintln!(
+                            "WARNING: could not connect to --connect peer at {} (fingerprint {}): {e}",
+                            invite.addr, fingerprint,
+                        );
+                        eprintln!(
+                            "  Serving local models and retrying the peer in the background. \
+                             Common causes: the peer is not up yet, its address/port is wrong \
+                             or firewalled, or the invite has expired.",
+                        );
+                        spawn_connect_retry(Arc::clone(&mesh), invite, fingerprint);
+                    }
+                }
+            }
+
+            // Register with a rendezvous if requested, then keep the
+            // registration refreshed in the background.
+            if let Some(rendezvous_code) = rendezvous {
+                let invite = InviteData::decode(&rendezvous_code)
+                    .context("invalid rendezvous invite code")?;
+                if invite.via_rendezvous {
+                    bail!(
+                        "--rendezvous expects a direct invite to the rendezvous, \
+                         not a rendezvous-brokered (mesh3r-) invite"
+                    );
+                }
+                let rendezvous_key = invite.public_key;
+                let fingerprint = bs58::encode(&rendezvous_key[..8]).into_string();
+
+                // Ensure we have an open connection to the rendezvous before
+                // registering over it.
+                if let Err(e) = mesh.connect_to_peer(&invite).await {
+                    tracing::warn!(error = %e, "failed to connect to rendezvous");
+                }
+
+                match mesh
+                    .register_with_rendezvous(
+                        rendezvous_key,
+                        Some(mesh_port),
+                        RENDEZVOUS_TTL_SECONDS,
+                    )
+                    .await
+                {
+                    Ok(ttl) => {
+                        eprintln!(
+                            "Registered with rendezvous at {} (fingerprint {}); \
+                             re-registering every {}s.",
+                            invite.addr,
+                            fingerprint,
+                            rendezvous_refresh_secs(ttl),
+                        );
+                        spawn_rendezvous_refresh(Arc::clone(&mesh), rendezvous_key, mesh_port, ttl);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "initial rendezvous registration failed");
+                        eprintln!(
+                            "Could not register with rendezvous {fingerprint} yet; \
+                             will keep retrying in the background."
+                        );
+                        // Seed the refresh loop with a short retry interval so
+                        // it self-heals once the connection is established.
+                        spawn_rendezvous_refresh(Arc::clone(&mesh), rendezvous_key, mesh_port, 0);
+                    }
+                }
+            }
+
+            // Opt-in LAN discovery. Keep the handle alive for the daemon's
+            // lifetime; dropping it stops advertising and browsing.
+            let _lan_discovery = if lan_discovery {
+                match infermesh_net::lan::start(Arc::clone(&mesh), mesh_port, &node_name) {
+                    Ok(handle) => {
+                        eprintln!(
+                            "LAN discovery ENABLED. Advertising on mDNS and auto-connecting to \
+                             peers found on this network (admitted per the trust model)."
+                        );
+                        Some(handle)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to start LAN discovery");
+                        eprintln!("Warning: could not start LAN discovery: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            // Spawn background tasks and keep their JoinHandles for supervision.
+            let mesh_listener = Arc::clone(&mesh);
+            let listener_handle = tokio::spawn(async move {
+                mesh_listener.accept_connections().await;
+            });
+
+            let mesh_health = Arc::clone(&mesh);
+            let health_handle = tokio::spawn(async move {
+                infermesh_net::health::run_health_monitor(mesh_health, Duration::from_secs(30))
+                    .await;
+            });
+
+            // Keep the advertised model list in step with the backend. Without
+            // this a node reads its models once at startup and never again, so
+            // a model pulled onto it later stays invisible to every peer for
+            // the life of the connection.
+            let mesh_caps = Arc::clone(&mesh);
+            let caps_backend = Arc::clone(&backend);
+            let caps_interval = Duration::from_secs(config.timeouts.capability_refresh_secs);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(caps_interval).await;
+                    let models = match caps_backend.list_models().await {
+                        Ok(tags) => tags
+                            .models
+                            .iter()
+                            .map(ModelCapability::from_ollama_model)
+                            .collect(),
+                        // A backend blip should not retract our advertised
+                        // models; keep the last known list and retry next tick.
+                        Err(e) => {
+                            tracing::debug!(error = %e, "capability refresh: backend unreachable");
+                            continue;
+                        }
+                    };
+                    mesh_caps.update_capabilities(models).await;
+                    // Covers both our own models changing and our reachable
+                    // set changing because the peer set moved underneath us.
+                    if mesh_caps.broadcast_capabilities_if_changed().await {
+                        tracing::info!("advertisement changed; pushed to peers");
+                    }
+                }
+            });
+
+            // Pick up trust.toml edits made outside this process. `infermesh
+            // trust` writes the file and reports success, but the daemon used
+            // to keep the policy it read at startup, so a revoked peer went on
+            // being served while the operator believed it was cut off.
+            let mesh_trust = Arc::clone(&mesh);
+            tokio::spawn(async move {
+                let mut last_seen: Option<SystemTime> = None;
+                // Prime from the current file so the policy loaded at startup
+                // is not immediately re-read and re-logged.
+                mesh_trust.reload_trust_policy_if_changed(&mut last_seen);
+                let mut ticker =
+                    tokio::time::interval(infermesh_net::mesh::TRUST_POLICY_RELOAD_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    if let Some(policy) = mesh_trust.reload_trust_policy_if_changed(&mut last_seen)
+                    {
+                        tracing::info!(
+                            default_allow = policy.default_allow,
+                            grants = policy.grants.len(),
+                            "trust.toml changed on disk; policy reloaded"
+                        );
+                    }
+                }
+            });
+
+            // Periodically reconcile the trusted-key set against peers.json so
+            // `infermesh peers remove` and `--no-tofu` take effect without a
+            // daemon restart, and the set stays bounded over time.
+            mesh.spawn_trusted_keys_reconciler();
+
+            tracing::info!(port = mesh_port, "mesh listening on 0.0.0.0");
+
+            // Start HTTP proxy with mesh-aware state
+            let auth = Arc::new(AuthState::from_config(&config.auth));
+            let auth_enabled = auth.is_enabled();
+            if auth_enabled {
+                tracing::info!(
+                    keys = auth.key_usage().len(),
+                    "HTTP API authentication enabled"
+                );
+            }
+            announce_metrics_exposure(&config.metrics, auth_enabled, &host);
+            let node_name_record = node_name.clone();
+            let state = AppState {
+                backend: Arc::clone(&backend),
+                mesh: Some(Arc::clone(&mesh)),
+                auth,
+                node_name,
+            };
+            let router_config = RouterConfig {
+                allowed_origins: config.cors.allowed_origins.clone(),
+                metrics_require_auth: config.metrics.requires_auth(auth_enabled),
+            };
+            let app = proxy::create_router_with_config(state, router_config);
+            let addr = format!("{host}:{port}");
+
+            tracing::info!(url = %format!("http://{addr}/v1"), "proxy listening");
+            eprintln!("Generate an invite: infermesh invite create");
+
+            let listener = tokio::net::TcpListener::bind(&addr)
+                .await
+                .with_context(|| format!("failed to bind {addr}"))?;
+
+            // Record where we are listening so `infermesh --data-dir <dir>
+            // status` and `models` can find this node instead of guessing at
+            // the default port. Written after the bind succeeds so the record
+            // never names an address nothing is serving. Failing to write it
+            // costs those commands their shortcut but should not stop a daemon
+            // that is otherwise up.
+            if let Err(e) = daemon::DaemonEndpoint::write(
+                &data_dir,
+                &host,
+                port,
+                &node_name_record,
+                &backend_url,
+            ) {
+                tracing::warn!(
+                    error = %e,
+                    "could not record the daemon endpoint; `status` and `models` \
+                     will fall back to the configured proxy address"
+                );
+            }
+
+            let serve_handle = tokio::spawn(async move { axum::serve(listener, app).await });
+
+            // Wait for shutdown signal or for any task to exit unexpectedly.
+            tokio::select! {
+                result = serve_handle => {
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => tracing::error!(error = %e, "server error"),
+                        Err(e) => tracing::error!("Server task panicked: {e}"),
+                    }
+                }
+                _ = shutdown_signal() => {
+                    tracing::info!("received shutdown signal");
+                }
+                result = listener_handle => {
+                    match result {
+                        Ok(()) => tracing::info!("Mesh listener exited"),
+                        Err(e) => tracing::error!("Mesh listener panicked: {e}"),
+                    }
+                }
+                result = health_handle => {
+                    match result {
+                        Ok(()) => tracing::info!("Health monitor exited"),
+                        Err(e) => tracing::error!("Health monitor panicked: {e}"),
+                    }
+                }
+            };
+
+            // Persist peers before exit so they are available on next start.
+            mesh.save_peers().await;
+            // Best effort: a daemon that is killed outright leaves the record
+            // behind, which is why readers treat it as a hint and say so when
+            // the address does not answer.
+            daemon::DaemonEndpoint::remove(&data_dir);
+        }
+
+        Commands::Invite { action } => match action {
+            InviteAction::Create {
+                addr,
+                expires_hours,
+                via_rendezvous,
+            } => {
+                let identity = load_identity(&identity_path)?;
+
+                let advertise_addr = parse_advertise_addr(addr.as_deref())?;
+
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let expires_at = infermesh_crypto::invite::expiry_from_hours(now, expires_hours)
+                    .context("invalid --expires-hours")?;
+                let invite = InviteData {
+                    addr: advertise_addr,
+                    public_key: identity.public_key_bytes(),
+                    expires_at: Some(expires_at),
+                    via_rendezvous,
+                };
+
+                let code = invite.encode().context("failed to encode invite")?;
+                println!("{code}");
+            }
+            InviteAction::Accept { code } => {
+                let identity = load_identity(&identity_path)?;
+
+                let invite = InviteData::decode(&code).context("invalid invite code")?;
+
+                eprintln!("Connecting to peer at {}...", invite.addr);
+
+                // Temporary mesh to do the connection test
+                let mesh_bind: SocketAddr =
+                    "0.0.0.0:0".parse().expect("0.0.0.0:0 is a valid address");
+                let node_name = resolve_node_name(&data_dir, Some(&identity));
+
+                // The accept subcommand is a one-shot connection test;
+                // we won't serve relay requests, so a default Ollama
+                // backend is harmless even if Ollama isn't running.
+                let test_backend: Arc<dyn Backend> =
+                    Arc::new(OllamaBackend::new("http://localhost:11434"));
+                let mesh = Mesh::new(
+                    identity,
+                    mesh_bind,
+                    node_name,
+                    test_backend,
+                    None,
+                    // accept-only-self test client; no inbound peers expected.
+                    false,
+                    infermesh_net::metrics::ScoreWeights::default(),
+                    None,
+                    infermesh_net::transport::TransportTimeouts::default(),
+                )
+                .await
+                .context("failed to create mesh endpoint")?;
+                let mesh = Arc::new(mesh);
+
+                let fingerprint = bs58::encode(&invite.public_key[..8]).into_string();
+                mesh.connect_to_peer(&invite)
+                    .await
+                    .context("failed to connect to peer")?;
+
+                eprintln!("Connected to peer (fingerprint {fingerprint}).");
+                eprintln!("Peer capabilities:");
+                for (name, peer_name) in mesh.all_mesh_models().await {
+                    eprintln!("  {} (from {})", name, peer_name);
+                }
+                eprintln!();
+                eprintln!("Note: This was a one-shot connection test.");
+                eprintln!("To stay connected, use `infermesh start` and connect will persist.");
+            }
+        },
+
+        Commands::Proxy {
+            port,
+            host,
+            ollama_url,
+        } => {
+            let config = Config::load(&data_dir).context("failed to load infermesh.toml")?;
+
+            let port = port.unwrap_or(config.proxy.port);
+            let host = host.unwrap_or(config.proxy.host);
+            let ollama_url = ollama_url.unwrap_or_else(|| config.ollama.url.clone());
+            // Proxy mode has no mesh, but the identity is still consulted for
+            // the friendly fallback name if node_name.txt is absent.
+            let identity_for_name = NodeIdentity::load(&identity_path).ok();
+            let node_name = resolve_node_name(&data_dir, identity_for_name.as_ref());
+
+            let backend_kind = config.backend.kind.clone();
+            let backend_url = if backend_kind == "ollama" {
+                ollama_url.clone()
+            } else {
+                config.backend.resolved_url(&config.ollama)
+            };
+            let backend_key = config.backend.api_key.clone().unwrap_or_default();
+            let backend = build_backend(
+                &backend_kind,
+                &backend_url,
+                &backend_key,
+                config.timeouts.ollama_request_secs,
+            )
+            .await;
+            match backend.list_models().await {
+                Ok(tags) => {
+                    let count = tags.models.len();
+                    eprintln!("Connected to {} backend ({count} models)", backend.kind());
+                }
+                Err(e) => {
+                    tracing::warn!(kind = backend.kind(), error = %e, "cannot reach backend");
+                }
+            }
+
+            let auth = Arc::new(AuthState::from_config(&config.auth));
+            let auth_enabled = auth.is_enabled();
+            if auth_enabled {
+                tracing::info!(
+                    keys = auth.key_usage().len(),
+                    "HTTP API authentication enabled"
+                );
+            }
+            announce_metrics_exposure(&config.metrics, auth_enabled, &host);
+            let node_name_record = node_name.clone();
+            let state = AppState {
+                backend,
+                mesh: None,
+                auth,
+                node_name,
+            };
+            let router_config = RouterConfig {
+                allowed_origins: config.cors.allowed_origins.clone(),
+                metrics_require_auth: config.metrics.requires_auth(auth_enabled),
+            };
+            let app = proxy::create_router_with_config(state, router_config);
+            let addr = format!("{host}:{port}");
+            tracing::info!(url = %format!("http://{addr}/v1"), "proxy listening");
+
+            let listener = tokio::net::TcpListener::bind(&addr)
+                .await
+                .with_context(|| format!("failed to bind {addr}"))?;
+
+            // Recorded for the same reason `start` records it: this serves
+            // `/v1/status` too, so `--data-dir` should find it rather than
+            // whatever holds the default port.
+            if let Err(e) = daemon::DaemonEndpoint::write(
+                &data_dir,
+                &host,
+                port,
+                &node_name_record,
+                &backend_url,
+            ) {
+                tracing::warn!(
+                    error = %e,
+                    "could not record the proxy endpoint; `status` and `models` \
+                     will fall back to the configured proxy address"
+                );
+            }
+
+            let serve_handle = tokio::spawn(async move { axum::serve(listener, app).await });
+
+            tokio::select! {
+                result = serve_handle => {
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => tracing::error!(error = %e, "server error"),
+                        Err(e) => tracing::error!("Server task panicked: {e}"),
+                    }
+                }
+                _ = shutdown_signal() => {
+                    tracing::info!("received shutdown signal");
+                }
+            };
+            daemon::DaemonEndpoint::remove(&data_dir);
+        }
+
+        Commands::Models {
+            action:
+                Some(ModelsAction::Pull {
+                    model,
+                    peer,
+                    anywhere,
+                    host,
+                    port,
+                    api_key,
+                }),
+            ..
+        } => {
+            let config = Config::load(&data_dir).context("failed to load infermesh.toml")?;
+            let target =
+                daemon::resolve(&data_dir, host, port, &config.proxy.host, config.proxy.port);
+            if let Some(note) = target.note() {
+                eprintln!("{note}");
+            }
+            pull_model_on_peer(
+                &model,
+                peer.as_deref(),
+                anywhere,
+                &target,
+                api_key.as_deref(),
+            )
+            .await?;
+        }
+        Commands::Models {
+            ollama_url,
+            json,
+            host,
+            port,
+            api_key,
+            local_only,
+            action: None,
+        } => {
+            let config = Config::load(&data_dir).context("failed to load infermesh.toml")?;
+            let target =
+                daemon::resolve(&data_dir, host, port, &config.proxy.host, config.proxy.port);
+
+            // The daemon is the only component that knows the mesh half of the
+            // catalogue, so it is asked first. The backend is the fallback, not
+            // the primary: it can only ever answer "what does this one machine
+            // serve", which is the answer that used to be presented as the
+            // whole picture.
+            let mut listing = None;
+            if !local_only {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(config.timeouts.status_cli_secs))
+                    .build()
+                    .context("failed to build HTTP client")?;
+                match fetch_daemon_status(&client, &target, api_key.as_deref()).await {
+                    Ok(status) => {
+                        warn_if_a_different_node_answered(&data_dir, &target, &status);
+                        listing = Some(ModelListing::from_status(&status, &target.base_url()))
+                    }
+                    Err(e) => {
+                        // Say why the mesh half is missing before printing a
+                        // local-only answer, so nobody reads the short list as
+                        // the full one.
+                        eprintln!("Note: {e}");
+                        if matches!(e, DaemonQueryError::Unreachable(_)) {
+                            eprintln!("      {}", target.failure_hint());
+                        }
+                        eprintln!("      Showing local backend models only.");
+                    }
+                }
+            }
+
+            // Which backend describes the node this command is about. An
+            // explicit --ollama-url is the operator naming one. Failing that,
+            // the backend the directory's own daemon recorded, which is the
+            // only one guaranteed to belong to the node being asked about; on
+            // a host running several nodes, this command's [ollama] config
+            // points at somebody else's. That last case is a guess, so it is
+            // usable as a listing of last resort but not as a source of detail
+            // to attach to another node's models.
+            let (backend_url, backend_describes_this_node) = match ollama_url {
+                Some(url) => (url, true),
+                None => match target.backend_url.clone() {
+                    Some(url) => (url, true),
+                    None => (config.ollama.url.clone(), false),
+                },
+            };
+
+            let listing = match listing {
+                Some(mut from_daemon) => {
+                    // `/v1/status` reports model names only, so the parameter
+                    // size and quantization the old local-only output printed
+                    // have to be recovered from a backend.
+                    if backend_describes_this_node
+                        && let Ok(tags) = OllamaClient::new(&backend_url).list_models().await
+                    {
+                        from_daemon.enrich_from_backend(&tags);
+                    }
+                    from_daemon
+                }
+                None => {
+                    let client = OllamaClient::new(&backend_url);
+                    match client.list_models().await {
+                        Ok(tags) => ModelListing::from_backend(&tags, &backend_url),
+                        Err(e) => {
+                            eprintln!(
+                                "Error: cannot reach the inference backend at {backend_url}: {e}"
+                            );
+                            if local_only {
+                                bail!("no model source available");
+                            }
+                            bail!(
+                                "no model source available: neither the daemon at {} nor the \
+                                 backend at {backend_url} answered",
+                                target.base_url()
+                            );
+                        }
+                    }
+                }
+            };
+
+            if json {
+                println!("{}", listing.to_json()?);
+            } else {
+                listing.print();
+            }
+        }
+
+        Commands::Status {
+            host,
+            port,
+            api_key,
+        } => {
+            let config = Config::load(&data_dir).context("failed to load infermesh.toml")?;
+            let target =
+                daemon::resolve(&data_dir, host, port, &config.proxy.host, config.proxy.port);
+            if let Some(note) = target.note() {
+                eprintln!("{note}");
+            }
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(config.timeouts.status_cli_secs))
+                .build()
+                .context("failed to build HTTP client")?;
+            let status = fetch_daemon_status(&client, &target, api_key.as_deref())
+                .await
+                .map_err(|e| match e {
+                    DaemonQueryError::Unreachable(source) => anyhow!(source).context(format!(
+                        "cannot reach InferMesh daemon at {}. {}",
+                        target.base_url(),
+                        target.failure_hint()
+                    )),
+                    other => anyhow!(other),
+                })?;
+            warn_if_a_different_node_answered(&data_dir, &target, &status);
+            let s = serde_json::to_string_pretty(&status).context("failed to format response")?;
+            println!("{s}");
+        }
+
+        Commands::Peers { action } => {
+            let peers_path = PeersFile::default_path(&data_dir);
+            match action {
+                PeersAction::List { json } => {
+                    let file = PeersFile::load(&peers_path).await.unwrap_or_default();
+                    if json {
+                        let entries: Vec<_> = file
+                            .peers
+                            .iter()
+                            .map(|peer| {
+                                serde_json::json!({
+                                    "fingerprint": bs58::encode(&peer.public_key[..8]).into_string(),
+                                    "node_name": peer.node_name,
+                                    "addr": peer.addr.to_string(),
+                                })
+                            })
+                            .collect();
+                        let s = serde_json::to_string_pretty(&serde_json::json!({
+                            "peers": entries,
+                        }))
+                        .context("failed to serialize peers")?;
+                        println!("{s}");
+                    } else if file.peers.is_empty() {
+                        println!("No saved peers.");
+                    } else {
+                        println!("Saved peers ({}):", file.peers.len());
+                        for peer in &file.peers {
+                            let fp = bs58::encode(&peer.public_key[..8]).into_string();
+                            println!("  {} -- {} ({})", fp, peer.node_name, peer.addr);
+                        }
+                    }
+                }
+                PeersAction::Add {
+                    invite,
+                    host,
+                    port,
+                    api_key,
+                } => {
+                    let config =
+                        Config::load(&data_dir).context("failed to load infermesh.toml")?;
+                    let target = daemon::resolve(
+                        &data_dir,
+                        host,
+                        port,
+                        &config.proxy.host,
+                        config.proxy.port,
+                    );
+                    if let Some(note) = target.note() {
+                        eprintln!("{note}");
+                    }
+                    add_peer_at_runtime(&invite, &target, api_key.as_deref()).await?;
+                }
+                PeersAction::Remove { fingerprint } => {
+                    let mut file = PeersFile::load(&peers_path).await.unwrap_or_default();
+                    let before = file.peers.len();
+                    file.peers
+                        .retain(|p| bs58::encode(&p.public_key[..8]).into_string() != fingerprint);
+                    if file.peers.len() == before {
+                        bail!("no peer found with fingerprint '{fingerprint}'");
+                    }
+                    file.save(&peers_path)
+                        .await
+                        .context("failed to save peers file")?;
+                    println!("Removed peer with fingerprint '{fingerprint}'.");
+                }
+            }
+        }
+        Commands::Trust { action } => {
+            run_trust(&data_dir, action)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Tell a running daemon to connect to a new peer by invite, without a
+/// restart. Sends the invite to the daemon's `POST /v1/peers`, which dials
+/// and persists the peer.
+/// Why a `/v1/status` query did not produce an answer. Kept separate from a
+/// flat error string because `models` treats the three cases differently: it
+/// falls back to the backend when there is no daemon, but a daemon that
+/// answered 401 is a daemon the operator meant to reach and should be told
+/// about by name.
+#[derive(Debug, thiserror::Error)]
+enum DaemonQueryError {
+    #[error("no daemon answered")]
+    Unreachable(#[source] reqwest::Error),
+    #[error(
+        "the daemon at {url} requires an API key. Pass --api-key, or the key \
+         named in [auth] in infermesh.toml."
+    )]
+    Unauthorized { url: String },
+    #[error("daemon at {url} returned HTTP {status}")]
+    Http {
+        url: String,
+        status: reqwest::StatusCode,
+    },
+    #[error("daemon at {url} returned a response that is not valid status JSON")]
+    Malformed {
+        url: String,
+        #[source]
+        source: reqwest::Error,
+    },
+}
+
+/// Say, once at startup, who can read `/metrics`.
+///
+/// The endpoint labels its counters with configured API-key names, each key's
+/// request and 429 totals, connected peer names and routing scores. That is a
+/// map of who has access to a shared node and of the fleet around it, and none
+/// of it is reachable through the authenticated API without credentials. Which
+/// way the endpoint is set is worth stating plainly rather than leaving to be
+/// discovered with curl.
+fn announce_metrics_exposure(
+    metrics: &infermesh_core::config::MetricsConfig,
+    auth_enabled: bool,
+    host: &str,
+) {
+    if metrics.requires_auth(auth_enabled) {
+        eprintln!("/metrics requires an API key, as /v1/* does.");
+        return;
+    }
+    if metrics.is_explicit_opt_out(auth_enabled) {
+        eprintln!(
+            "WARNING: /metrics is unauthenticated by explicit config while /v1/* requires \
+             a key."
+        );
+        eprintln!(
+            "         It discloses API key names, per-key request and 429 counts, peer \
+             names and routing scores."
+        );
+        eprintln!("         Keep it on a trusted network, or remove [metrics] require_auth.");
+        return;
+    }
+    // No auth anywhere: the whole API is open, so /metrics is not the odd one
+    // out. Still worth flagging when the listener is not loopback-only, since
+    // that is when the disclosure leaves the machine.
+    if !host_is_loopback(host) {
+        eprintln!(
+            "Note: this node binds {host}, and /metrics is unauthenticated (as is the rest \
+             of the API)."
+        );
+        eprintln!("      Configure [auth] to require a key, or firewall the port.");
+    }
+}
+
+/// Whether a bind host keeps traffic on this machine. A hostname is treated as
+/// exposed: guessing that it resolves to loopback would suppress the warning
+/// in exactly the case it is for.
+fn host_is_loopback(host: &str) -> bool {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+/// Warn when the daemon that answered is not the node the data directory
+/// belongs to.
+///
+/// The record resolves this in the normal case, and an explicit `--host`/
+/// `--port` is the operator's own choice. What is left is a directory whose
+/// daemon has never run (or was stopped), where the address falls back to
+/// `[proxy]` config and some other node on the default port answers happily.
+/// That is the original failure: a well-formed answer about the wrong node
+/// with nothing to indicate it. Nothing here can pick the right node, but it
+/// can refuse to let the wrong one pass unremarked.
+fn warn_if_a_different_node_answered(
+    data_dir: &Path,
+    target: &daemon::Target,
+    status: &serde_json::Value,
+) {
+    if target.origin != daemon::Origin::Config {
+        return;
+    }
+    // Without an identity the directory does not name a node, so there is no
+    // claim for the answer to contradict.
+    let Ok(identity) = NodeIdentity::load(&data_dir.join("identity.key")) else {
+        return;
+    };
+    let Some(answered) = status.get("node_name").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let ours = resolve_node_name(data_dir, Some(&identity));
+    if answered == ours {
+        return;
+    }
+    eprintln!(
+        "Warning: this answer is from node \"{answered}\", but {} belongs to node \"{ours}\".",
+        data_dir.display()
+    );
+    eprintln!(
+        "         No daemon has recorded itself there, so the address came from \
+         [proxy] in infermesh.toml."
+    );
+    eprintln!("         Start that node, or pass --host/--port for the one you meant.");
+}
+
+/// Fetch `/v1/status` from a resolved daemon. The single place that knows how
+/// to reach a daemon's status, so `status` and `models` cannot drift apart in
+/// how they authenticate or how they report a failure.
+async fn fetch_daemon_status(
+    client: &reqwest::Client,
+    target: &daemon::Target,
+    api_key: Option<&str>,
+) -> std::result::Result<serde_json::Value, DaemonQueryError> {
+    let url = format!("{}/v1/status", target.base_url());
+    let mut request = client.get(&url);
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+    let resp = request
+        .send()
+        .await
+        .map_err(DaemonQueryError::Unreachable)?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(DaemonQueryError::Unauthorized { url });
+    }
+    if !resp.status().is_success() {
+        return Err(DaemonQueryError::Http {
+            url,
+            status: resp.status(),
+        });
+    }
+    resp.json()
+        .await
+        .map_err(|source| DaemonQueryError::Malformed { url, source })
+}
+
+async fn add_peer_at_runtime(
+    invite: &str,
+    target: &daemon::Target,
+    api_key: Option<&str>,
+) -> Result<()> {
+    let url = format!("{}/v1/peers", target.base_url());
+    let client = reqwest::Client::builder()
+        .build()
+        .context("failed to build HTTP client")?;
+    let mut request = client
+        .post(&url)
+        .json(&serde_json::json!({ "invite": invite }));
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+
+    let resp = request.send().await.with_context(|| {
+        format!(
+            "cannot reach InferMesh daemon at {url}. {}",
+            target.failure_hint()
+        )
+    })?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let msg = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or(body);
+        bail!("could not add peer (HTTP {status}): {msg}");
+    }
+
+    let body: serde_json::Value = resp.json().await.context("failed to parse response")?;
+    let fingerprint = body
+        .get("fingerprint")
+        .and_then(|f| f.as_str())
+        .unwrap_or("?");
+    let addr = body.get("addr").and_then(|a| a.as_str()).unwrap_or("?");
+    println!("Connected to peer at {addr} (fingerprint {fingerprint}).");
+    println!("Use `infermesh peers remove {fingerprint}` to forget it.");
+    Ok(())
+}
+
+/// Drive a `infermesh models pull` request through the local daemon and print
+/// the peer's streamed pull progress. The daemon relays the pull to the peer
+/// over the mesh; we just render the NDJSON it streams back.
+async fn pull_model_on_peer(
+    model: &str,
+    peer: Option<&str>,
+    anywhere: bool,
+    daemon_target: &daemon::Target,
+    api_key: Option<&str>,
+) -> Result<()> {
+    use tokio_stream::StreamExt;
+
+    if peer.is_none() && !anywhere {
+        bail!("specify --peer <node> or --anywhere");
+    }
+
+    let url = format!("{}/v1/models/pull", daemon_target.base_url());
+    let client = reqwest::Client::builder()
+        .build()
+        .context("failed to build HTTP client")?;
+    let mut request = client.post(&url).json(&serde_json::json!({
+        "model": model,
+        "peer": peer,
+        "anywhere": anywhere,
+    }));
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+
+    let resp = request.send().await.with_context(|| {
+        format!(
+            "cannot reach InferMesh daemon at {url}. {}",
+            daemon_target.failure_hint()
+        )
+    })?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let msg = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or(body);
+        bail!("pull failed (HTTP {status}): {msg}");
+    }
+
+    let peer_label = peer
+        .map(str::to_string)
+        .unwrap_or_else(|| "a peer".to_string());
+    println!("Pulling '{model}' on {peer_label} ...");
+
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut in_progress = false;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("error reading pull progress")?;
+        buf.extend_from_slice(&chunk);
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line[..line.len() - 1]);
+            let line = line.trim();
+            if !line.is_empty() {
+                print_pull_line(line, &mut in_progress);
+            }
+        }
+    }
+    if in_progress {
+        println!();
+    }
+    Ok(())
+}
+
+/// Render one NDJSON pull-progress line from Ollama. Download lines
+/// (`total`/`completed`) update in place; status-only lines print on their
+/// own line.
+fn print_pull_line(line: &str, in_progress: &mut bool) {
+    use std::io::Write;
+    let v: serde_json::Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(_) => {
+            println!("{line}");
+            return;
+        }
+    };
+    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+        if *in_progress {
+            println!();
+            *in_progress = false;
+        }
+        eprintln!("error: {err}");
+        return;
+    }
+    let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+    match (
+        v.get("total").and_then(|t| t.as_u64()),
+        v.get("completed").and_then(|c| c.as_u64()),
+    ) {
+        (Some(total), Some(completed)) if total > 0 => {
+            let pct = completed as f64 / total as f64 * 100.0;
+            print!(
+                "\r{status}: {pct:5.1}% ({:.0}/{:.0} MB)   ",
+                completed as f64 / 1e6,
+                total as f64 / 1e6
+            );
+            let _ = std::io::stdout().flush();
+            *in_progress = true;
+        }
+        _ => {
+            if *in_progress {
+                println!();
+                *in_progress = false;
+            }
+            println!("{status}");
+        }
+    }
+}
+
+/// Parse the address an invite advertises, defaulting to the loopback mesh
+/// port when none was given.
+///
+/// Port 0 parses as a socket address and means "any free port" to a listener,
+/// but an invite is a dial target: nothing can connect to it. Rejected here so
+/// it surfaces as a clear error on the node creating the code, rather than as
+/// an unexplained connection failure on whoever redeems it.
+fn parse_advertise_addr(addr: Option<&str>) -> Result<SocketAddr> {
+    let raw = addr.unwrap_or("127.0.0.1:9990");
+    let parsed: SocketAddr = raw.parse().map_err(|_| {
+        anyhow!(
+            "invalid address format. Use ip:port for IPv4 \
+             (`192.168.1.10:9990`) or [ip]:port for IPv6 \
+             (`[2001:db8::1]:9990`)."
+        )
+    })?;
+    if parsed.port() == 0 {
+        bail!(
+            "port 0 is not a reachable address, so an invite advertising it cannot \
+             be redeemed. Pass the port this node's mesh listener is actually bound \
+             to (`--mesh-port` on `infermesh start`, or `[mesh] port` in infermesh.toml)."
+        );
+    }
+    Ok(parsed)
+}
+
+/// Tell the operator when the edit they just made becomes real.
+///
+/// These commands only write the file. A running daemon re-reads it on a short
+/// interval, so the change lands within a few seconds rather than instantly,
+/// and a node that is not running picks it up at startup. Saying so matters
+/// most for `revoke`: an operator cutting off a peer should know whether they
+/// are already protected or still counting seconds.
+fn print_trust_takes_effect() {
+    println!(
+        "A running node applies this within {}s; a stopped one picks it up on next start.",
+        infermesh_net::mesh::TRUST_POLICY_RELOAD_INTERVAL.as_secs()
+    );
+}
+
+fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
+    use infermesh_core::trust::TrustPolicy;
+    let path = TrustPolicy::default_path(data_dir);
+    let mut policy = TrustPolicy::load(data_dir).context("failed to load trust.toml")?;
+
+    match action {
+        TrustAction::Show => {
+            let s = toml::to_string_pretty(&policy).context("failed to serialize trust policy")?;
+            print!("{s}");
+        }
+        TrustAction::List => {
+            println!("default_allow = {}", policy.default_allow);
+            if policy.grants.is_empty() {
+                println!("(no grants)");
+            } else {
+                println!("{} grant(s):", policy.grants.len());
+                for g in &policy.grants {
+                    let short = &g.peer[..g.peer.len().min(16)];
+                    let rate = g
+                        .rate_per_minute
+                        .map(|n| format!("{n}/min"))
+                        .unwrap_or_else(|| "unlimited".into());
+                    let exp = g
+                        .expires_at
+                        .map(|t| format!("expires {t}"))
+                        .unwrap_or_else(|| "no expiry".into());
+                    let note = g.note.as_deref().unwrap_or("");
+                    println!(
+                        "  {short}...  models={:?}  rate={rate}  {exp}  {note}",
+                        g.models
+                    );
+                }
+            }
+        }
+        TrustAction::Add {
+            peer,
+            models,
+            rate,
+            expires_hours,
+            note,
+        } => {
+            let expires_at = expires_hours.map(|h| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                now + h * 3600
+            });
+            policy
+                .upsert_grant(&peer, models, rate, expires_at, note)
+                .map_err(|e| anyhow!(e))?;
+            policy.save(&path).context("failed to write trust.toml")?;
+            println!("Wrote grant to {}.", path.display());
+            print_trust_takes_effect();
+        }
+        TrustAction::Revoke { peer } => {
+            policy.revoke_peer(&peer).map_err(|e| anyhow!(e))?;
+            policy.save(&path).context("failed to write trust.toml")?;
+            println!("Revoked peer in {}.", path.display());
+            print_trust_takes_effect();
+        }
+        TrustAction::Default { allow, deny } => {
+            if !allow && !deny {
+                bail!("specify --allow or --deny");
+            }
+            policy.default_allow = allow;
+            policy.save(&path).context("failed to write trust.toml")?;
+            println!(
+                "default_allow set to {} in {}.",
+                policy.default_allow,
+                path.display()
+            );
+            print_trust_takes_effect();
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod cli_parse_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn start_parses_with_no_tofu() {
+        let cli = Cli::try_parse_from(["infermesh", "start", "--no-tofu"]).unwrap();
+        match cli.command {
+            Commands::Start { no_tofu, .. } => assert!(no_tofu),
+            _ => panic!("expected Start"),
+        }
+    }
+
+    #[test]
+    fn start_parses_default_no_tofu_off() {
+        let cli = Cli::try_parse_from(["infermesh", "start"]).unwrap();
+        match cli.command {
+            Commands::Start { no_tofu, .. } => assert!(!no_tofu),
+            _ => panic!("expected Start"),
+        }
+    }
+
+    #[test]
+    fn init_rotate_requires_yes() {
+        // --rotate without --yes should be a clap error (the `requires` rule).
+        assert!(Cli::try_parse_from(["infermesh", "init", "--rotate"]).is_err());
+    }
+
+    #[test]
+    fn init_rotate_with_yes_parses() {
+        let cli = Cli::try_parse_from(["infermesh", "init", "--rotate", "--yes"]).unwrap();
+        match cli.command {
+            Commands::Init { rotate, yes, .. } => {
+                assert!(rotate);
+                assert!(yes);
+            }
+            _ => panic!("expected Init"),
+        }
+    }
+
+    #[test]
+    fn invite_create_default_expiry_is_one_hour() {
+        let cli = Cli::try_parse_from(["infermesh", "invite", "create"]).unwrap();
+        match cli.command {
+            Commands::Invite {
+                action: InviteAction::Create { expires_hours, .. },
+            } => assert_eq!(expires_hours, 1),
+            _ => panic!("expected Invite::Create"),
+        }
+    }
+
+    #[test]
+    fn models_json_flag_parses() {
+        let cli = Cli::try_parse_from(["infermesh", "models", "--json"]).unwrap();
+        match cli.command {
+            Commands::Models { json, .. } => assert!(json),
+            _ => panic!("expected Models"),
+        }
+    }
+
+    #[test]
+    fn models_takes_a_daemon_address_like_status_does() {
+        let cli = Cli::try_parse_from([
+            "infermesh",
+            "models",
+            "--host",
+            "10.0.0.5",
+            "--port",
+            "8081",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Models { host, port, .. } => {
+                assert_eq!(host.as_deref(), Some("10.0.0.5"));
+                assert_eq!(port, Some(8081));
+            }
+            _ => panic!("expected Models"),
+        }
+    }
+
+    #[test]
+    fn an_unspecified_daemon_address_is_left_for_the_resolver() {
+        // None, not a baked-in 127.0.0.1:8080: the resolver has to be able to
+        // tell "the operator did not say" from "the operator said the default".
+        let cli = Cli::try_parse_from(["infermesh", "status"]).unwrap();
+        match cli.command {
+            Commands::Status { host, port, .. } => {
+                assert_eq!(host, None);
+                assert_eq!(port, None);
+            }
+            _ => panic!("expected Status"),
+        }
+    }
+
+    #[test]
+    fn an_invite_cannot_advertise_port_zero() {
+        let err = parse_advertise_addr(Some("127.0.0.1:0"))
+            .expect_err("port 0 cannot be dialed, so it must not be advertised");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("port 0"),
+            "the error should name the problem: {msg}"
+        );
+        assert!(
+            msg.contains("--mesh-port"),
+            "the error should say where the right port comes from: {msg}"
+        );
+    }
+
+    #[test]
+    fn an_invite_accepts_the_addresses_it_always_did() {
+        assert_eq!(
+            parse_advertise_addr(None).unwrap().to_string(),
+            "127.0.0.1:9990"
+        );
+        assert_eq!(
+            parse_advertise_addr(Some("192.168.1.10:9990"))
+                .unwrap()
+                .to_string(),
+            "192.168.1.10:9990"
+        );
+        assert_eq!(
+            parse_advertise_addr(Some("[2001:db8::1]:9990"))
+                .unwrap()
+                .to_string(),
+            "[2001:db8::1]:9990"
+        );
+        assert!(parse_advertise_addr(Some("not-an-address")).is_err());
+    }
+
+    #[test]
+    fn peers_list_json_flag_parses() {
+        let cli = Cli::try_parse_from(["infermesh", "peers", "list", "--json"]).unwrap();
+        match cli.command {
+            Commands::Peers {
+                action: PeersAction::List { json },
+            } => assert!(json),
+            _ => panic!("expected Peers::List"),
+        }
+    }
+
+    #[test]
+    fn unknown_subcommand_is_rejected() {
+        assert!(Cli::try_parse_from(["infermesh", "blah"]).is_err());
+    }
+
+    #[test]
+    fn start_parses_rendezvous_invite() {
+        let cli = Cli::try_parse_from(["infermesh", "start", "--rendezvous", "mesh3-abc"]).unwrap();
+        match cli.command {
+            Commands::Start { rendezvous, .. } => {
+                assert_eq!(rendezvous.as_deref(), Some("mesh3-abc"));
+            }
+            _ => panic!("expected Start"),
+        }
+    }
+
+    #[test]
+    fn start_rendezvous_defaults_to_none() {
+        let cli = Cli::try_parse_from(["infermesh", "start"]).unwrap();
+        match cli.command {
+            Commands::Start { rendezvous, .. } => assert!(rendezvous.is_none()),
+            _ => panic!("expected Start"),
+        }
+    }
+
+    /// A damaged key and a missing key need different answers. Reporting a
+    /// damaged key as missing points the operator at `init`, and from there at
+    /// `--rotate`, which would end every peer relationship this node has.
+    #[test]
+    fn a_damaged_identity_is_not_reported_as_a_missing_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+
+        let missing = dir.path().join("absent.key");
+        let err = match load_identity(&missing) {
+            Ok(_) => panic!("an absent key must not load"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("no identity found") && err.contains("infermesh init"),
+            "a genuinely absent key should still point at init: {err}"
+        );
+
+        let damaged = dir.path().join("damaged.key");
+        std::fs::write(&damaged, b"not a 32 byte ed25519 key").unwrap();
+        let err = match load_identity(&damaged) {
+            Ok(_) => panic!("a damaged key must not load"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            !err.contains("no identity found"),
+            "a key that is present must not be reported as missing: {err}"
+        );
+        assert!(
+            err.contains("not a valid key"),
+            "the damaged case should say what is actually wrong: {err}"
+        );
+        assert!(
+            err.contains("rotate"),
+            "the damaged case must warn against rotating: {err}"
+        );
+    }
+
+    #[test]
+    fn rendezvous_refresh_interval_is_two_thirds_of_lease_with_a_floor() {
+        // Refresh well before a long lease expires.
+        assert_eq!(rendezvous_refresh_secs(3600), 2400);
+        assert_eq!(rendezvous_refresh_secs(300), 200);
+        // Small or zero leases (e.g. seeded after an initial failure) clamp
+        // to the floor so the loop never busy-spins.
+        assert_eq!(rendezvous_refresh_secs(0), 30);
+        assert_eq!(rendezvous_refresh_secs(30), 30);
+        assert_eq!(rendezvous_refresh_secs(60), 40);
+    }
+}

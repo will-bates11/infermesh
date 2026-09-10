@@ -1,12 +1,12 @@
-# MeshGPU Networking Guide
+# InferMesh Networking Guide
 
-This guide covers the practical details of connecting MeshGPU nodes across different network configurations.
+This guide covers the practical details of connecting InferMesh nodes across different network configurations.
 
 ---
 
 ## Network Requirements
 
-Each MeshGPU node needs two ports:
+Each InferMesh node needs two ports:
 
 | Port | Protocol | Default | Purpose |
 |------|----------|---------|---------|
@@ -23,16 +23,16 @@ Run two nodes on different ports:
 
 ```bash
 # Terminal 1 - Node A
-meshgpu init
-meshgpu start --port 8080 --mesh-port 9990
+infermesh init
+infermesh start --port 8080 --mesh-port 9990
 
 # Terminal 2 - Node B
-meshgpu --data-dir ~/.meshgpu-b init
-meshgpu --data-dir ~/.meshgpu-b start --port 8081 --mesh-port 9991
+infermesh --data-dir ~/.infermesh-b init
+infermesh --data-dir ~/.infermesh-b start --port 8081 --mesh-port 9991
 
 # Create invite from Node A and connect from Node B
-INVITE=$(meshgpu invite create)
-meshgpu --data-dir ~/.meshgpu-b start --port 8081 --mesh-port 9991 --connect "$INVITE"
+INVITE=$(infermesh invite create)
+infermesh --data-dir ~/.infermesh-b start --port 8081 --mesh-port 9991 --connect "$INVITE"
 ```
 
 ---
@@ -57,15 +57,15 @@ ipconfig
 
 ```bash
 # Machine A (e.g., 192.168.1.100)
-meshgpu start --port 8080 --mesh-port 9990
-meshgpu invite create --addr 192.168.1.100:9990
+infermesh start --port 8080 --mesh-port 9990
+infermesh invite create --addr 192.168.1.100:9990
 ```
 
 ### Step 3: Connect from Machine B
 
 ```bash
 # Machine B
-meshgpu start --port 8080 --mesh-port 9990 --connect "mesh3-..."
+infermesh start --port 8080 --mesh-port 9990 --connect "mesh3-..."
 ```
 
 ### Zero-config: LAN auto-discovery (mDNS)
@@ -76,17 +76,17 @@ over mDNS and auto-connect to any peer they find:
 
 ```bash
 # On every machine (no invite needed)
-meshgpu start --lan-discovery
+infermesh start --lan-discovery
 ```
 
-Each node advertises a `_meshgpu._udp.local.` service whose TXT record carries
+Each node advertises a `_infermesh._udp.local.` service whose TXT record carries
 its Ed25519 public key, browses for the same, and dials any peer it finds. A
 discovered peer is admitted through the **normal trust model** (trust-on-first-use
 unless `--no-tofu`), and the dial pins the advertised public key over mTLS, so
 discovery cannot transparently redirect you to an impostor.
 
 Because mDNS records are unauthenticated, any host on the LAN that advertises
-`_meshgpu` while you are in TOFU mode will be auto-connected and admitted, just
+`_infermesh` while you are in TOFU mode will be auto-connected and admitted, just
 as if an invite to it had been auto-redeemed. Use `--lan-discovery` only on
 networks you trust, and switch to `--no-tofu` once the intended mesh is
 established. Discovery needs mDNS multicast (UDP 5353) reachable on the LAN in
@@ -105,14 +105,14 @@ sudo firewall-cmd --add-port=9990/udp --permanent
 sudo firewall-cmd --reload
 
 # Windows
-netsh advfirewall firewall add rule name="MeshGPU" dir=in action=allow protocol=UDP localport=9990
+netsh advfirewall firewall add rule name="InferMesh" dir=in action=allow protocol=UDP localport=9990
 ```
 
 ---
 
 ## NAT Traversal and Port Forwarding
 
-MeshGPU uses QUIC over UDP. QUIC is designed to work through many types of NAT, but depending on your network configuration you may need additional steps.
+InferMesh uses QUIC over UDP. QUIC is designed to work through many types of NAT, but depending on your network configuration you may need additional steps.
 
 ### When NAT traversal works without extra setup
 
@@ -133,14 +133,14 @@ If one node is behind NAT and you want to accept incoming connections from nodes
 3. Find your public IP (`curl ifconfig.me`) and use it when creating an invite:
 
 ```bash
-meshgpu invite create --addr <your-public-ip>:9990
+infermesh invite create --addr <your-public-ip>:9990
 ```
 
 > **Note:** Invite codes encode the address you specify with `--addr`. This is the address remote peers will attempt to connect to. Always use the address reachable from the other machine - LAN IP for local connections, public IP (with port forwarding) for remote connections.
 
 ### Built-in rendezvous and hole punching (no port forwarding)
 
-As an alternative to port forwarding, MeshGPU ships a rendezvous /
+As an alternative to port forwarding, InferMesh ships a rendezvous /
 hole-punch path: run one publicly reachable node with `--enable-directory`,
 register your other nodes against it with `--rendezvous`, and hand out
 `mesh3r-` invites created with `invite create --via-rendezvous`. Peers
@@ -163,27 +163,27 @@ Symmetric NAT (common on corporate networks and some mobile providers) can block
 QUIC uses UDP, which is stateless. Some firewalls and network appliances:
 
 - **Block UDP by default:** Ensure UDP is explicitly allowed on the mesh port.
-- **Apply short idle timeouts to UDP flows:** MeshGPU sends QUIC keep-alive packets every 2 seconds to prevent this.
+- **Apply short idle timeouts to UDP flows:** InferMesh sends QUIC keep-alive packets every 2 seconds to prevent this.
 - **Throttle or QoS UDP traffic:** QUIC is resilient to packet loss and reordering, so throttling typically degrades performance rather than breaking connectivity.
 
-If UDP is completely blocked on your network, MeshGPU currently has no fallback. TCP-based transport is not supported.
+If UDP is completely blocked on your network, InferMesh currently has no fallback. TCP-based transport is not supported.
 
 ---
 
 ## Multiple Peers
 
-MeshGPU supports connecting to multiple peers. Each node can connect to any number of other nodes.
+InferMesh supports connecting to multiple peers. Each node can connect to any number of other nodes.
 
 ```bash
 # Node A starts
-meshgpu start --port 8080 --mesh-port 9990
+infermesh start --port 8080 --mesh-port 9990
 
 # Node B connects to A
-INVITE_A=$(meshgpu invite create --addr 192.168.1.100:9990)
-meshgpu --data-dir ~/.meshgpu-b start --port 8081 --mesh-port 9991 --connect "$INVITE_A"
+INVITE_A=$(infermesh invite create --addr 192.168.1.100:9990)
+infermesh --data-dir ~/.infermesh-b start --port 8081 --mesh-port 9991 --connect "$INVITE_A"
 
 # Node C connects to A (or B, or both)
-meshgpu --data-dir ~/.meshgpu-c start --port 8082 --mesh-port 9992 --connect "$INVITE_A"
+infermesh --data-dir ~/.infermesh-c start --port 8082 --mesh-port 9992 --connect "$INVITE_A"
 ```
 
 > **Note:** Currently, peers are connected point-to-point. If Node B connects to Node A, Node B can access Node A's models, and Node A can access Node B's models. But Node C connecting to Node A does not automatically get access to Node B's models - Node C would need to connect to Node B separately.
@@ -196,10 +196,10 @@ Once two nodes have connected, their addresses are saved to `peers.json`. On res
 
 ```bash
 # First run - connect via invite
-meshgpu start --connect "mesh2-..."
+infermesh start --connect "mesh2-..."
 
 # Subsequent runs - auto-reconnects (no --connect needed)
-meshgpu start
+infermesh start
 ```
 
 If a saved peer is unreachable at startup (e.g., the other machine is off), the node will log a warning and continue starting. The peer can be reconnected later by restarting.
@@ -246,7 +246,7 @@ Legacy `mesh-` prefixed codes (no expiry, no checksum) are still accepted for ba
 
 ### "Connection timed out" on startup
 
-If you see a delay on startup with a warning about reconnecting to a saved peer, the peer is unreachable. The node will still start after the timeout (~10-30 seconds). To skip reconnection, delete `~/.meshgpu/peers.json`.
+If you see a delay on startup with a warning about reconnecting to a saved peer, the peer is unreachable. The node will still start after the timeout (~10-30 seconds). To skip reconnection, delete `~/.infermesh/peers.json`.
 
 ### Peer shows 0 models
 
@@ -264,14 +264,14 @@ The port is still held by a previous process. Wait a few seconds for the OS to r
 
 ### Models not routing through mesh
 
-MeshGPU tries local Ollama first. If the model exists locally, it will always be served locally. Mesh routing only activates when the local Ollama doesn't have the requested model (or is unreachable).
+InferMesh tries local Ollama first. If the model exists locally, it will always be served locally. Mesh routing only activates when the local Ollama doesn't have the requested model (or is unreachable).
 
 ### Invite code rejected as expired
 
-Invite codes expire after 1 hour by default. Generate a new one with `meshgpu invite create`. To create a longer-lived invite, use `--expires-hours`:
+Invite codes expire after 1 hour by default. Generate a new one with `infermesh invite create`. To create a longer-lived invite, use `--expires-hours`:
 
 ```bash
-meshgpu invite create --addr 192.168.1.100:9990 --expires-hours 168
+infermesh invite create --addr 192.168.1.100:9990 --expires-hours 168
 ```
 
 ### Inbound peer rejected with "peer not in trusted set and TOFU bootstrap is disabled"

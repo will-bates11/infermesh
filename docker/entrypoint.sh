@@ -1,11 +1,11 @@
 #!/bin/sh
 set -e
 
-# `meshgpu start` requires an identity key. Generate one on first run so the
-# container is usable with a single command. Persist /home/meshgpu/.meshgpu
+# `infermesh start` requires an identity key. Generate one on first run so the
+# container is usable with a single command. Persist /home/infermesh/.infermesh
 # with a volume to keep the identity (and peers/trust) across restarts.
-if [ "$1" = "start" ] && [ ! -f "$HOME/.meshgpu/identity.key" ]; then
-    meshgpu init
+if [ "$1" = "start" ] && [ ! -f "$HOME/.infermesh/identity.key" ]; then
+    infermesh init
 fi
 
-exec meshgpu "$@"
+exec infermesh "$@"

@@ -9,7 +9,7 @@ RUN apt-get update \
 
 WORKDIR /build
 COPY . .
-RUN cargo build --release --bin meshgpu
+RUN cargo build --release --bin infermesh
 
 # ---- Runtime stage ----
 FROM debian:bookworm-slim AS runtime
@@ -21,20 +21,20 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # Run unprivileged; data lives under the user's home.
-RUN useradd --create-home --user-group --uid 10001 meshgpu
+RUN useradd --create-home --user-group --uid 10001 infermesh
 
-COPY --from=builder /build/target/release/meshgpu /usr/local/bin/meshgpu
-COPY docker/entrypoint.sh /usr/local/bin/meshgpu-entrypoint
-RUN chmod +x /usr/local/bin/meshgpu-entrypoint
+COPY --from=builder /build/target/release/infermesh /usr/local/bin/infermesh
+COPY docker/entrypoint.sh /usr/local/bin/infermesh-entrypoint
+RUN chmod +x /usr/local/bin/infermesh-entrypoint
 
-USER meshgpu
-WORKDIR /home/meshgpu
+USER infermesh
+WORKDIR /home/infermesh
 
 # OpenAI-compatible HTTP API (tcp) and the QUIC mesh listener (udp).
 EXPOSE 8080/tcp 9990/udp
 
 # Persist identity/peers/trust across restarts by mounting a volume here.
-VOLUME ["/home/meshgpu/.meshgpu"]
+VOLUME ["/home/infermesh/.infermesh"]
 
-ENTRYPOINT ["meshgpu-entrypoint"]
+ENTRYPOINT ["infermesh-entrypoint"]
 CMD ["start", "--host", "0.0.0.0"]

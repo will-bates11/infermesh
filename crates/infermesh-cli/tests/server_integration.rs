@@ -1,0 +1,2755 @@
+use axum::Router;
+use axum::routing::{get, post};
+use infermesh::auth::AuthState;
+use infermesh::proxy::{AppState, RouterConfig, create_router_with_config};
+use infermesh_core::backend_ollama::OllamaBackend;
+use infermesh_core::config::{ApiKeyConfig, AuthConfig, MetricsConfig};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+fn init_crypto() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+fn no_mesh_state(ollama_url: &str) -> AppState {
+    AppState {
+        backend: Arc::new(OllamaBackend::new(ollama_url)),
+        mesh: None,
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "test-node".to_string(),
+    }
+}
+
+/// Bind `state`'s router on an ephemeral port and return its address.
+async fn serve(state: AppState) -> SocketAddr {
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+#[tokio::test]
+async fn test_health_endpoint_returns_200_ok() {
+    init_crypto();
+    let state = no_mesh_state("http://localhost:11434");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::get(format!("http://{addr}/health")).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "ok");
+}
+
+#[tokio::test]
+async fn test_chat_completions_ollama_unreachable_returns_openai_error_schema() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "llama3:8b",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert!(!resp.status().is_success());
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        body.get("error").is_some(),
+        "response must have 'error' key"
+    );
+    let error = &body["error"];
+    assert!(error.get("message").is_some(), "error must have 'message'");
+    assert!(error.get("type").is_some(), "error must have 'type'");
+}
+
+#[tokio::test]
+async fn test_completions_ollama_unreachable_returns_openai_error_schema() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/v1/completions"))
+        .json(&serde_json::json!({
+            "model": "codellama",
+            "prompt": "fn main"
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert!(!resp.status().is_success());
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        body.get("error").is_some(),
+        "response must have 'error' key"
+    );
+    let error = &body["error"];
+    assert!(error.get("message").is_some());
+    assert!(error.get("type").is_some());
+}
+
+#[tokio::test]
+async fn test_models_aggregates_from_mock_ollama() {
+    init_crypto();
+
+    // Spin up a mock Ollama server
+    let mock_app = Router::new().route(
+        "/api/tags",
+        get(|| async {
+            axum::Json(serde_json::json!({
+                "models": [{"name": "llama3:8b"}]
+            }))
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr: SocketAddr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let state = no_mesh_state(&format!("http://{mock_addr}"));
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::get(format!("http://{addr}/v1/models"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let data = body["data"].as_array().unwrap();
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[0]["id"], "llama3:8b");
+}
+
+/// Spin up a mock Ollama server that:
+///   - lists `models` on /api/tags
+///   - returns 404 for any /api/chat call whose request model is not in `models`
+///   - otherwise returns a fixed completion containing `reply`
+async fn mock_ollama(models: Vec<&'static str>, reply: &'static str) -> SocketAddr {
+    let allowed: Arc<Vec<&'static str>> = Arc::new(models.clone());
+    let allowed_for_chat = Arc::clone(&allowed);
+    let allowed_for_show = Arc::clone(&allowed);
+
+    let app = Router::new()
+        .route(
+            // /api/show reports model_info with an arch-prefixed context length.
+            "/api/show",
+            post(move |body: axum::Json<serde_json::Value>| {
+                let allowed = Arc::clone(&allowed_for_show);
+                async move {
+                    let model = body
+                        .get("model")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or_default();
+                    if !allowed.contains(&model) {
+                        return (
+                            axum::http::StatusCode::NOT_FOUND,
+                            axum::Json(serde_json::json!({"error": "not found"})),
+                        )
+                            .into_response();
+                    }
+                    use axum::response::IntoResponse;
+                    axum::Json(serde_json::json!({
+                        "model_info": {
+                            "general.architecture": "llama",
+                            "llama.context_length": 4096
+                        }
+                    }))
+                    .into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/tags",
+            get(move || {
+                let allowed = Arc::clone(&allowed);
+                async move {
+                    let m: Vec<_> = allowed
+                        .iter()
+                        .map(|n| serde_json::json!({"name": n}))
+                        .collect();
+                    axum::Json(serde_json::json!({"models": m}))
+                }
+            }),
+        )
+        .route(
+            "/api/chat",
+            post(move |body: axum::Json<serde_json::Value>| {
+                let allowed = Arc::clone(&allowed_for_chat);
+                async move {
+                    let model = body
+                        .get("model")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or_default();
+                    if !allowed.contains(&model) {
+                        return (
+                            axum::http::StatusCode::NOT_FOUND,
+                            axum::Json(serde_json::json!({
+                                "error": format!("model '{model}' not found")
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let resp = serde_json::json!({
+                        "model": model,
+                        "message": {"role": "assistant", "content": reply},
+                        "done": true,
+                        "done_reason": "stop",
+                        "prompt_eval_count": 5,
+                        "eval_count": 3,
+                    });
+                    use axum::response::IntoResponse;
+                    axum::Json(resp).into_response()
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// Spin up a Mesh node bound to an ephemeral port and return it (already
+/// wrapped in Arc) along with its listening socket address.
+async fn make_mesh_node(
+    name: &'static str,
+    ollama_url: String,
+) -> (Arc<infermesh_net::mesh::Mesh>, SocketAddr) {
+    let backend: Arc<dyn infermesh_core::backend::Backend> =
+        Arc::new(OllamaBackend::new(&ollama_url));
+    make_mesh_node_with_backend(name, backend).await
+}
+
+/// Same as `make_mesh_node` but lets the caller inject any Backend impl
+/// (OpenAiBackend, a mock backend, etc.) so tests can prove the relay
+/// works regardless of which inference server the responding peer runs.
+async fn make_mesh_node_with_backend(
+    name: &'static str,
+    backend: Arc<dyn infermesh_core::backend::Backend>,
+) -> (Arc<infermesh_net::mesh::Mesh>, SocketAddr) {
+    make_mesh_node_with_backend_and_trust(name, backend, None).await
+}
+
+/// Variant that also accepts a trust policy so tests can pin the
+/// auth-denied path.
+async fn make_mesh_node_with_backend_and_trust(
+    name: &'static str,
+    backend: Arc<dyn infermesh_core::backend::Backend>,
+    trust_policy: Option<Arc<infermesh_core::trust::TrustPolicy>>,
+) -> (Arc<infermesh_net::mesh::Mesh>, SocketAddr) {
+    let identity = infermesh_crypto::identity::NodeIdentity::generate();
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mesh = infermesh_net::mesh::Mesh::new(
+        identity,
+        bind,
+        name.to_string(),
+        backend,
+        None,
+        true,
+        infermesh_net::metrics::ScoreWeights::default(),
+        trust_policy,
+        infermesh_net::transport::TransportTimeouts::default(),
+    )
+    .await
+    .unwrap();
+    let addr = mesh.local_addr();
+    let mesh = Arc::new(mesh);
+    let mesh_listener = Arc::clone(&mesh);
+    tokio::spawn(async move {
+        mesh_listener.accept_connections().await;
+    });
+    (mesh, addr)
+}
+
+/// End-to-end mesh fallback: A receives a chat request for a model only B
+/// has, A's local Ollama returns 404, A relays through the mesh to B which
+/// completes the request, and the response is returned to the HTTP caller.
+#[tokio::test]
+async fn test_chat_falls_back_to_mesh_peer_when_local_lacks_model() {
+    init_crypto();
+
+    // Mock Ollamas for both nodes.
+    let ollama_a = mock_ollama(vec!["only-on-a"], "from-a").await;
+    let ollama_b = mock_ollama(vec!["only-on-b"], "from-b").await;
+
+    // Mesh nodes.
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{ollama_b}")).await;
+
+    // Tell each node about its local models so the routing logic on the
+    // requesting side knows which peer can serve which model.
+    mesh_a
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "only-on-a".to_string(),
+            parameter_size: None,
+            quantization: None,
+            ..Default::default()
+        }])
+        .await;
+    mesh_b
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            parameter_size: None,
+            quantization: None,
+            ..Default::default()
+        }])
+        .await;
+
+    // A connects to B using B's invite.
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    // Allow capability exchange to complete on both sides.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    // Build A's HTTP server with mesh attached.
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Ask A for a model only B has. A's local Ollama returns 404; the proxy
+    // must route to B via the mesh.
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "only-on-b",
+            "messages": [{"role": "user", "content": "ping"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "mesh fallback request should succeed");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let content = body["choices"][0]["message"]["content"].as_str().unwrap();
+    assert_eq!(
+        content, "from-b",
+        "response content must come from peer B's Ollama",
+    );
+}
+
+/// When the local Ollama is unreachable entirely (502) the proxy should
+/// also fall back to mesh peers, not just on 404.
+#[tokio::test]
+async fn test_chat_falls_back_to_mesh_when_local_ollama_down() {
+    init_crypto();
+
+    // Only B has a working Ollama.
+    let ollama_b = mock_ollama(vec!["shared-model"], "from-b").await;
+
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{ollama_b}")).await;
+
+    mesh_b
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "shared-model".to_string(),
+            parameter_size: None,
+            quantization: None,
+            ..Default::default()
+        }])
+        .await;
+
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "shared-model",
+            "messages": [{"role": "user", "content": "ping"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "downed local Ollama must trigger mesh fallback"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let content = body["choices"][0]["message"]["content"].as_str().unwrap();
+    assert_eq!(content, "from-b");
+}
+
+#[tokio::test]
+async fn test_chat_n_greater_than_one_rejected_with_400() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "anything",
+            "messages": [{"role": "user", "content": "hi"}],
+            "n": 3
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["code"], "unsupported_parameter");
+}
+
+#[tokio::test]
+async fn test_chat_empty_messages_rejected_with_400() {
+    init_crypto();
+    // Backend points nowhere reachable: a 400 here proves validation happens
+    // up front, before any dispatch to the backend or the mesh.
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "anything",
+            "messages": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["code"], "missing_required_parameter");
+}
+
+#[tokio::test]
+async fn test_completion_empty_prompt_rejected_with_400() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/v1/completions"))
+        .json(&serde_json::json!({
+            "model": "anything",
+            "prompt": ""
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["code"], "missing_required_parameter");
+}
+
+/// #107: a request that names no model is a malformed request, not a missing
+/// model. It used to fall through to routing and return 404 model_not_found,
+/// which sends the caller looking at the catalog instead of at their request.
+#[tokio::test]
+async fn test_blank_model_is_400_not_404() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let addr = serve(state).await;
+    let client = reqwest::Client::new();
+    let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+
+    for model in ["", "   ", "\t"] {
+        let resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&serde_json::json!({"model": model, "messages": msgs}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "chat model={model:?}");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+
+        let resp = client
+            .post(format!("http://{addr}/v1/completions"))
+            .json(&serde_json::json!({"model": model, "prompt": "hi"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "completions model={model:?}");
+
+        let resp = client
+            .post(format!("http://{addr}/v1/embeddings"))
+            .json(&serde_json::json!({"model": model, "input": "hi"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "embeddings model={model:?}");
+    }
+}
+
+/// #107: out-of-range sampling parameters were forwarded to the backend, so a
+/// negative temperature reached real inference rather than being refused.
+#[tokio::test]
+async fn test_out_of_range_sampling_is_rejected() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let addr = serve(state).await;
+    let client = reqwest::Client::new();
+    let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+
+    for (field, value) in [
+        ("temperature", -100.0),
+        ("temperature", 2.5),
+        ("top_p", -0.1),
+        ("top_p", 1.5),
+    ] {
+        let mut body = serde_json::json!({"model": "m", "messages": msgs});
+        body[field] = serde_json::json!(value);
+        let resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{field}={value}");
+        let got: serde_json::Value = resp.json().await.unwrap();
+        assert!(
+            got["error"]["message"].as_str().unwrap().contains(field),
+            "message should name the offending field: {got}"
+        );
+    }
+
+    // In-range values are untouched: these reach routing and fail on the
+    // unreachable backend rather than being refused as invalid.
+    let resp = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "m", "messages": msgs, "temperature": 0.7, "top_p": 0.9
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), 400, "valid sampling must not be refused");
+}
+
+/// #107: whitespace-only input is the same client bug as empty input and
+/// should not reach inference. An image-only or tool-call-only message is
+/// legitimate content and must still be accepted.
+#[tokio::test]
+async fn test_blank_content_rejected_but_image_and_tool_calls_accepted() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let addr = serve(state).await;
+    let client = reqwest::Client::new();
+
+    for content in ["   ", "\t\n"] {
+        let resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "m", "messages": [{"role": "user", "content": content}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "blank chat content {content:?}");
+    }
+
+    let resp = client
+        .post(format!("http://{addr}/v1/completions"))
+        .json(&serde_json::json!({"model": "m", "prompt": "   "}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "blank prompt");
+
+    // An image with no text is a normal vision request.
+    let resp = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+            ]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), 400, "image-only message must be accepted");
+
+    // An assistant message carrying only tool_calls has null content by
+    // design; refusing it would break tool calling.
+    let resp = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "m",
+            "messages": [{
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "f", "arguments": "{}"}
+                }]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        resp.status(),
+        400,
+        "tool_calls-only message must be accepted"
+    );
+}
+
+/// #107: roles are deliberately passed through rather than checked against a
+/// fixed list. The set of valid roles has grown over time and backends accept
+/// custom ones, so a hardcoded allowlist here would reject requests the
+/// backend would have served.
+#[tokio::test]
+async fn test_unknown_roles_are_passed_through() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let addr = serve(state).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "m", "messages": [{"role": "developer", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        resp.status(),
+        400,
+        "an unrecognized role must not be refused by the proxy"
+    );
+}
+
+#[tokio::test]
+async fn test_request_id_is_generated_when_absent() {
+    init_crypto();
+    let state = no_mesh_state("http://localhost:11434");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::get(format!("http://{addr}/health")).await.unwrap();
+    let header = resp.headers().get("x-request-id");
+    let header = header.expect("x-request-id should be echoed on every response");
+    let value = header.to_str().unwrap();
+    assert!(
+        value.starts_with("req_"),
+        "auto-generated id must use the req_ prefix; got {value}",
+    );
+    assert!(
+        value.len() > 4,
+        "auto-generated id must contain a uuid suffix",
+    );
+}
+
+#[tokio::test]
+async fn test_request_id_is_honored_when_caller_provides_safe_value() {
+    init_crypto();
+    let state = no_mesh_state("http://localhost:11434");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("http://{addr}/health"))
+        .header("x-request-id", "caller-trace-abc")
+        .send()
+        .await
+        .unwrap();
+    let echoed = resp
+        .headers()
+        .get("x-request-id")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(echoed, "caller-trace-abc");
+}
+
+#[tokio::test]
+async fn test_request_id_unsafe_input_replaced_with_generated_id() {
+    init_crypto();
+    let state = no_mesh_state("http://localhost:11434");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Spaces are not in the safe charset; the middleware should ignore the
+    // header and generate its own id instead of echoing the unsafe value.
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("http://{addr}/health"))
+        .header("x-request-id", "has spaces")
+        .send()
+        .await
+        .unwrap();
+    let echoed = resp
+        .headers()
+        .get("x-request-id")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_ne!(echoed, "has spaces");
+    assert!(echoed.starts_with("req_"));
+}
+
+/// Spin up a mock Ollama that always returns 500 on /api/chat (but lists
+/// the model on /api/tags so it still becomes a candidate peer). Used to
+/// simulate a peer whose local Ollama is broken so mesh routing has to
+/// fail over to a healthy peer.
+async fn broken_ollama(models: Vec<&'static str>) -> SocketAddr {
+    let allowed: Arc<Vec<&'static str>> = Arc::new(models);
+
+    let app = Router::new()
+        .route(
+            "/api/tags",
+            get(move || {
+                let allowed = Arc::clone(&allowed);
+                async move {
+                    let m: Vec<_> = allowed
+                        .iter()
+                        .map(|n| serde_json::json!({"name": n}))
+                        .collect();
+                    axum::Json(serde_json::json!({"models": m}))
+                }
+            }),
+        )
+        .route(
+            "/api/chat",
+            post(|_body: axum::Json<serde_json::Value>| async {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({"error": "ollama crashed"})),
+                )
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// Chaos coverage for the multi-peer fallback path: two mesh peers both
+/// advertise the same model; the first one's Ollama always 500s. The
+/// originator must retry against the second peer transparently. This is
+/// the cheapest stand-in for "real packet loss" we can build without
+/// netem: it forces the routing loop to actually consume its error path
+/// and move on to the next candidate.
+#[tokio::test]
+async fn test_chat_fails_over_to_second_peer_when_first_is_broken() {
+    init_crypto();
+
+    let broken_ollama = broken_ollama(vec!["shared-model"]).await;
+    let healthy_ollama = mock_ollama(vec!["shared-model"], "from-healthy").await;
+
+    let (mesh_origin, _) = make_mesh_node("origin", "http://127.0.0.1:1".to_string()).await;
+    let (mesh_broken, broken_addr) =
+        make_mesh_node("broken", format!("http://{broken_ollama}")).await;
+    let (mesh_healthy, healthy_addr) =
+        make_mesh_node("healthy", format!("http://{healthy_ollama}")).await;
+
+    // Both peers advertise the same model.
+    for m in [&mesh_broken, &mesh_healthy] {
+        m.update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "shared-model".to_string(),
+            parameter_size: None,
+            quantization: None,
+            ..Default::default()
+        }])
+        .await;
+    }
+
+    // Originator connects to both peers.
+    let invite_broken = infermesh_crypto::invite::InviteData::new(
+        broken_addr,
+        mesh_broken.identity().public_key_bytes(),
+    );
+    let invite_healthy = infermesh_crypto::invite::InviteData::new(
+        healthy_addr,
+        mesh_healthy.identity().public_key_bytes(),
+    );
+    mesh_origin.connect_to_peer(&invite_broken).await.unwrap();
+    mesh_origin.connect_to_peer(&invite_healthy).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(mesh_origin.peer_count().await, 2);
+
+    // Build origin's HTTP proxy.
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        mesh: Some(Arc::clone(&mesh_origin)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "origin".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Make the request several times. The first peer that's tried is the
+    // one with the lowest routing score, which is randomized for ties.
+    // After enough trials, both broken-first and healthy-first are likely;
+    // either way, the response should come from the healthy peer because
+    // routing fails over on the 500.
+    let client = reqwest::Client::new();
+    let mut successes = 0;
+    for _ in 0..3 {
+        let resp = client
+            .post(format!("http://{proxy_addr}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "shared-model",
+                "messages": [{"role": "user", "content": "ping"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        if resp.status() == 200 {
+            let body: serde_json::Value = resp.json().await.unwrap();
+            let content = body["choices"][0]["message"]["content"].as_str().unwrap();
+            assert_eq!(
+                content, "from-healthy",
+                "fallback must reach the healthy peer",
+            );
+            successes += 1;
+        }
+    }
+    assert_eq!(
+        successes, 3,
+        "every request should succeed via the healthy peer regardless of routing order",
+    );
+}
+
+/// Spin up a mock OpenAI-compatible server that answers /v1/chat/completions
+/// (non-streaming) with a fixed `content` string and /v1/models with the
+/// allowed list. The same shape vLLM, llama.cpp, MLX and friends speak.
+async fn mock_openai(models: Vec<&'static str>, reply: &'static str) -> SocketAddr {
+    use axum::response::IntoResponse;
+    let allowed: Arc<Vec<&'static str>> = Arc::new(models);
+    let allowed_for_chat = Arc::clone(&allowed);
+
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(move || {
+                let allowed = Arc::clone(&allowed);
+                async move {
+                    let data: Vec<_> = allowed
+                        .iter()
+                        .map(|n| serde_json::json!({"id": n, "object": "model"}))
+                        .collect();
+                    axum::Json(serde_json::json!({"object": "list", "data": data}))
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |body: axum::Json<serde_json::Value>| {
+                let allowed = Arc::clone(&allowed_for_chat);
+                async move {
+                    let model = body
+                        .get("model")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or_default();
+                    if !allowed.contains(&model) {
+                        return (
+                            axum::http::StatusCode::NOT_FOUND,
+                            axum::Json(serde_json::json!({
+                                "error": {"message": format!("model '{model}' not found")}
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let resp = serde_json::json!({
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion",
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": reply},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+                    });
+                    axum::Json(resp).into_response()
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// Cross-backend relay: peer A runs an OllamaBackend (and asks for a model
+/// only B has) while peer B runs an OpenAiBackend pointed at a mock
+/// OpenAI-compatible server. A's HTTP proxy must relay the Ollama-shaped
+/// chat request over QUIC to B, B's relay handler must translate it to
+/// OpenAI's /v1/chat/completions, and the response must round-trip back
+/// to the original HTTP caller as a valid OpenAI chat completion.
+#[tokio::test]
+async fn test_relay_works_across_heterogeneous_backends() {
+    init_crypto();
+
+    // Mock servers: A speaks Ollama, B speaks OpenAI. A's local server
+    // does not know the requested model so the proxy will fall back to
+    // the mesh peer that does (B).
+    let ollama_a = mock_ollama(vec!["only-on-a"], "from-a").await;
+    let openai_b = mock_openai(vec!["only-on-b"], "from-openai-b").await;
+
+    // Mesh nodes. B explicitly uses OpenAiBackend so its relay handler
+    // dispatches Ollama-shaped requests through the OpenAI translation
+    // path rather than re-issuing them against /api/chat.
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+    let openai_backend: Arc<dyn infermesh_core::backend::Backend> = Arc::new(
+        infermesh_core::backend_openai::OpenAiBackend::new(&format!("http://{openai_b}")),
+    );
+    let (mesh_b, addr_b) = make_mesh_node_with_backend("node-b", openai_backend).await;
+
+    mesh_a
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "only-on-a".to_string(),
+            parameter_size: None,
+            quantization: None,
+            ..Default::default()
+        }])
+        .await;
+    mesh_b
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            parameter_size: None,
+            quantization: None,
+            ..Default::default()
+        }])
+        .await;
+
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "only-on-b",
+            "messages": [{"role": "user", "content": "ping"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "cross-backend relay request should succeed",
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let content = body["choices"][0]["message"]["content"].as_str().unwrap();
+    assert_eq!(
+        content, "from-openai-b",
+        "response must come from peer B's OpenAI-compatible backend",
+    );
+}
+
+/// Trust policy: peer B locks down (default_allow=false) with no grants
+/// for peer A's pubkey, so when A asks B (via mesh relay) for a model
+/// only B has, B's relay handler must refuse the request rather than
+/// dispatching it to the local backend. The proxy on A surfaces a 5xx
+/// because the QUIC stream was reset by the responder.
+#[tokio::test]
+async fn test_relay_denied_by_responder_trust_policy() {
+    init_crypto();
+
+    let ollama_a = mock_ollama(vec!["only-on-a"], "from-a").await;
+    let ollama_b = mock_ollama(vec!["only-on-b"], "from-b").await;
+
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+
+    // B uses a deny-all policy with no grants. Peer A's pubkey is not
+    // listed, so every relay attempt from A is refused.
+    let deny_policy = Arc::new(infermesh_core::trust::TrustPolicy::deny_all());
+    let backend_b: Arc<dyn infermesh_core::backend::Backend> =
+        Arc::new(OllamaBackend::new(&format!("http://{ollama_b}")));
+    let (mesh_b, addr_b) =
+        make_mesh_node_with_backend_and_trust("node-b", backend_b, Some(deny_policy)).await;
+
+    mesh_a
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "only-on-a".to_string(),
+            parameter_size: None,
+            quantization: None,
+            ..Default::default()
+        }])
+        .await;
+    mesh_b
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            parameter_size: None,
+            quantization: None,
+            ..Default::default()
+        }])
+        .await;
+
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{proxy_addr}/v1/embeddings"))
+        .json(&serde_json::json!({
+            "model": "only-on-b",
+            "input": "denied please"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "deny should surface as 403, not the generic 502",
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"].as_str().unwrap(), "permission_denied",);
+}
+
+/// Rate-limited relay: peer B grants peer A access to `only-on-b` but
+/// caps the rate at 1 request per minute. The first relay succeeds;
+/// the second hits the bucket and returns 429.
+#[tokio::test]
+async fn test_relay_rate_limit_returns_429_after_quota() {
+    init_crypto();
+
+    let ollama_b = mock_ollama(vec!["only-on-b"], "from-b").await;
+
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".into()).await;
+    let a_key = mesh_a.identity().public_key_bytes();
+
+    let policy = infermesh_core::trust::TrustPolicy {
+        default_allow: false,
+        grants: vec![infermesh_core::trust::TrustGrant {
+            peer: infermesh_core::trust::hex_encode_32(&a_key),
+            models: vec!["only-on-b".into()],
+            rate_per_minute: Some(1),
+            expires_at: None,
+            note: None,
+        }],
+    };
+    let backend_b: Arc<dyn infermesh_core::backend::Backend> =
+        Arc::new(OllamaBackend::new(&format!("http://{ollama_b}")));
+    let (mesh_b, addr_b) =
+        make_mesh_node_with_backend_and_trust("node-b", backend_b, Some(Arc::new(policy))).await;
+
+    mesh_b
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            parameter_size: None,
+            quantization: None,
+            ..Default::default()
+        }])
+        .await;
+
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({
+        "model": "only-on-b",
+        "messages": [{"role": "user", "content": "ping"}]
+    });
+
+    let first = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200, "first request must succeed");
+
+    let second = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        second.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "second request inside the 1/min window must 429",
+    );
+    let err: serde_json::Value = second.json().await.unwrap();
+    assert_eq!(
+        err["error"]["type"].as_str().unwrap(),
+        "rate_limit_exceeded"
+    );
+}
+
+/// Same as the deny test but with an explicit grant for peer A. The
+/// request must succeed.
+#[tokio::test]
+async fn test_relay_allowed_by_explicit_grant() {
+    init_crypto();
+
+    let ollama_a = mock_ollama(vec!["only-on-a"], "from-a").await;
+    let ollama_b = mock_ollama(vec!["only-on-b"], "from-b").await;
+
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+    let a_key = mesh_a.identity().public_key_bytes();
+
+    // B's policy is locked-down BUT contains an explicit grant for A
+    // covering the requested model.
+    let policy = infermesh_core::trust::TrustPolicy {
+        default_allow: false,
+        grants: vec![infermesh_core::trust::TrustGrant {
+            peer: infermesh_core::trust::hex_encode_32(&a_key),
+            models: vec!["only-on-b".into()],
+            rate_per_minute: None,
+            expires_at: None,
+            note: Some("test grant".into()),
+        }],
+    };
+    let backend_b: Arc<dyn infermesh_core::backend::Backend> =
+        Arc::new(OllamaBackend::new(&format!("http://{ollama_b}")));
+    let (mesh_b, addr_b) =
+        make_mesh_node_with_backend_and_trust("node-b", backend_b, Some(Arc::new(policy))).await;
+
+    mesh_b
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            parameter_size: None,
+            quantization: None,
+            ..Default::default()
+        }])
+        .await;
+
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "only-on-b",
+            "messages": [{"role": "user", "content": "ping"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "grant should let the relay request succeed",
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"].as_str().unwrap(),
+        "from-b",
+    );
+}
+
+#[tokio::test]
+async fn test_models_catalog_exposes_mesh_providers_and_capabilities() {
+    init_crypto();
+
+    // A serves one local model; peer B advertises a vision model.
+    let ollama_a = mock_ollama(vec!["llama3:8b"], "x").await;
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{ollama_a}")).await;
+
+    mesh_b
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "llava:7b".to_string(),
+            family: Some("llava".to_string()),
+            capabilities: vec![infermesh_core::capability::CAP_VISION.to_string()],
+            ..Default::default()
+        }])
+        .await;
+
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let body: serde_json::Value = reqwest::get(format!("http://{addr}/v1/models"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let data = body["data"].as_array().unwrap();
+
+    let local = data
+        .iter()
+        .find(|m| m["id"] == "llama3:8b")
+        .expect("local model listed");
+    assert_eq!(local["infermesh"]["providers"][0], "local");
+
+    let vision = data
+        .iter()
+        .find(|m| m["id"] == "llava:7b")
+        .expect("peer's vision model listed in the catalog");
+    let providers: Vec<&str> = vision["infermesh"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert!(
+        providers.contains(&"mesh:node-b"),
+        "vision model should advertise node-b as a provider, got {providers:?}"
+    );
+    assert_eq!(vision["infermesh"]["capabilities"][0], "vision");
+    assert_eq!(vision["infermesh"]["family"], "llava");
+}
+
+#[tokio::test]
+async fn test_capability_routing_prefers_vision_peer() {
+    init_crypto();
+
+    let ollama = mock_ollama(vec!["shared"], "x").await;
+    let (mesh_a, _a) = make_mesh_node("node-a", format!("http://{ollama}")).await;
+    let (mesh_vision, addr_v) = make_mesh_node("node-vision", format!("http://{ollama}")).await;
+    let (mesh_text, addr_t) = make_mesh_node("node-text", format!("http://{ollama}")).await;
+
+    // Both peers advertise the same model name; only one is vision-capable.
+    mesh_vision
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "shared".to_string(),
+            capabilities: vec![infermesh_core::capability::CAP_VISION.to_string()],
+            ..Default::default()
+        }])
+        .await;
+    mesh_text
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "shared".to_string(),
+            ..Default::default()
+        }])
+        .await;
+
+    for (addr, mesh) in [(addr_v, &mesh_vision), (addr_t, &mesh_text)] {
+        let invite =
+            infermesh_crypto::invite::InviteData::new(addr, mesh.identity().public_key_bytes());
+        mesh_a.connect_to_peer(&invite).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    // A request needing vision must resolve to the vision peer only.
+    let vision_only = mesh_a
+        .find_peers_for_model_with_caps("shared", &[infermesh_core::capability::CAP_VISION])
+        .await;
+    assert_eq!(vision_only.len(), 1, "only the vision peer should match");
+    assert_eq!(vision_only[0].capabilities.node_name, "node-vision");
+
+    // With no capability requirement, both peers are candidates.
+    let all = mesh_a.find_peers_for_model_with_caps("shared", &[]).await;
+    assert_eq!(all.len(), 2, "both peers serve the model by name");
+}
+
+#[tokio::test]
+async fn test_status_records_mesh_routing_decision() {
+    init_crypto();
+
+    let ollama_a = mock_ollama(vec!["only-on-a"], "from-a").await;
+    let ollama_b = mock_ollama(vec!["only-on-b"], "from-b").await;
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{ollama_b}")).await;
+
+    mesh_b
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            ..Default::default()
+        }])
+        .await;
+
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    // Route a request that only B can serve.
+    let chat = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "only-on-b",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat.status(), 200);
+
+    // The routing decision must now show up in /v1/status.
+    let status: serde_json::Value = client
+        .get(format!("http://{proxy_addr}/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let routes = status["recent_routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 1, "one routing decision recorded");
+    assert_eq!(routes[0]["model"], "only-on-b");
+    assert_eq!(routes[0]["peer"], "node-b");
+    assert_eq!(routes[0]["ok"], true);
+}
+
+/// Spin up an auth-enabled proxy (no mesh) against a mock Ollama and return
+/// its address.
+async fn auth_server(ollama_url: &str, auth: AuthConfig) -> SocketAddr {
+    auth_server_with_metrics(ollama_url, auth, MetricsConfig::default()).await
+}
+
+/// As `auth_server`, but with an explicit `[metrics]` section. The router is
+/// built through `MetricsConfig::requires_auth` exactly as the daemon does, so
+/// these tests exercise the real resolution rather than a hand-set flag.
+async fn auth_server_with_metrics(
+    ollama_url: &str,
+    auth: AuthConfig,
+    metrics: MetricsConfig,
+) -> SocketAddr {
+    let auth_state = Arc::new(AuthState::from_config(&auth));
+    let metrics_require_auth = metrics.requires_auth(auth_state.is_enabled());
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(ollama_url)),
+        mesh: None,
+        auth: auth_state,
+        node_name: "test-node".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            metrics_require_auth,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+fn key(name: &str, secret: &str, rate: Option<u32>) -> ApiKeyConfig {
+    ApiKeyConfig {
+        name: name.to_string(),
+        key: secret.to_string(),
+        rate_per_minute: rate,
+    }
+}
+
+/// Multiple named keys each authenticate, a wrong/absent token is rejected,
+/// and per-key request counts are attributed on /v1/status.
+#[tokio::test]
+async fn test_multi_key_auth_and_per_key_attribution() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: None,
+        keys: vec![key("alice", "sk-alice", None), key("bob", "sk-bob", None)],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+    let models = format!("http://{addr}/v1/models");
+
+    // No token and wrong token are both rejected.
+    let r = client.get(&models).send().await.unwrap();
+    assert_eq!(r.status(), 401, "missing token must be 401");
+    let r = client
+        .get(&models)
+        .bearer_auth("nope")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401, "wrong token must be 401");
+
+    // Both configured keys authenticate.
+    let r = client
+        .get(&models)
+        .bearer_auth("sk-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "alice authenticates");
+    for _ in 0..2 {
+        let r = client
+            .get(&models)
+            .bearer_auth("sk-bob")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "bob authenticates");
+    }
+
+    // /v1/status (itself behind auth) surfaces per-key attribution. The
+    // in-flight status call is recorded after its body is built, so the body
+    // reflects the earlier calls: alice >= 1 (the models call), bob == 2.
+    let r = client
+        .get(format!("http://{addr}/v1/status"))
+        .bearer_auth("sk-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: serde_json::Value = r.json().await.unwrap();
+    let keys = body["auth_keys"].as_array().expect("auth_keys present");
+    let count = |name: &str| -> u64 {
+        keys.iter()
+            .find(|k| k["name"] == name)
+            .unwrap_or_else(|| panic!("key {name} missing"))["requests"]
+            .as_u64()
+            .unwrap()
+    };
+    assert!(
+        count("alice") >= 1,
+        "alice attributed at least the models call"
+    );
+    assert_eq!(count("bob"), 2, "bob attributed exactly two calls");
+}
+
+/// The legacy single `api_key` form still works and is attributed as
+/// "default".
+#[tokio::test]
+async fn test_legacy_single_api_key_still_authenticates() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: Some("legacy-secret".to_string()),
+        keys: vec![],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+    let models = format!("http://{addr}/v1/models");
+
+    assert_eq!(
+        client.get(&models).send().await.unwrap().status(),
+        401,
+        "no token rejected"
+    );
+    assert_eq!(
+        client
+            .get(&models)
+            .bearer_auth("legacy-secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "legacy key accepted"
+    );
+}
+
+/// A per-key quota returns 429 once the bucket is drained.
+#[tokio::test]
+async fn test_per_key_quota_returns_429() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: None,
+        keys: vec![key("capped", "sk-capped", Some(2))],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+    let models = format!("http://{addr}/v1/models");
+
+    // Bucket starts full at cap=2: two admitted, the third over quota.
+    let mut statuses = Vec::new();
+    for _ in 0..3 {
+        let s = client
+            .get(&models)
+            .bearer_auth("sk-capped")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16();
+        statuses.push(s);
+    }
+    assert_eq!(
+        statuses,
+        vec![200, 200, 429],
+        "third request over quota is 429"
+    );
+}
+
+/// A completed chat request attributes its prompt/completion token counts to
+/// the calling key, visible on /v1/status.
+#[tokio::test]
+async fn test_token_usage_attributed_per_key() {
+    init_crypto();
+    // mock_ollama's /api/chat reports prompt_eval_count=5, eval_count=3.
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: None,
+        keys: vec![key("alice", "sk-alice", None)],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+
+    let r = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .bearer_auth("sk-alice")
+        .json(&serde_json::json!({
+            "model": "m1",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "chat request succeeds");
+
+    let r = client
+        .get(format!("http://{addr}/v1/status"))
+        .bearer_auth("sk-alice")
+        .send()
+        .await
+        .unwrap();
+    let body: serde_json::Value = r.json().await.unwrap();
+    let k = body["auth_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["name"] == "alice")
+        .expect("alice present");
+    assert_eq!(
+        k["prompt_tokens"].as_u64().unwrap(),
+        5,
+        "prompt tokens attributed"
+    );
+    assert_eq!(
+        k["completion_tokens"].as_u64().unwrap(),
+        3,
+        "completion tokens attributed"
+    );
+}
+
+/// /v1/models surfaces the model's context length (from /api/show) in the
+/// infermesh catalog extension.
+#[tokio::test]
+async fn test_models_catalog_exposes_context_length() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let state = no_mesh_state(&format!("http://{ollama}"));
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let body: serde_json::Value = reqwest::get(format!("http://{addr}/v1/models"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "m1")
+        .expect("m1 present");
+    assert_eq!(
+        entry["infermesh"]["context_length"].as_u64().unwrap(),
+        4096,
+        "context length surfaced in the infermesh extension"
+    );
+}
+
+/// Regression for #87: a node must be able to relay to a peer that dialed IT,
+/// not only to peers it dialed. Here B connects to A (A is the acceptor), and
+/// a request to A for a model only B has must relay to B. Before the fix the
+/// acceptor's outbound-stream loop dropped Relay streams, so this returned
+/// EOF/502.
+#[tokio::test]
+async fn test_hub_relays_to_spoke_that_dialed_it() {
+    init_crypto();
+
+    let ollama_a = mock_ollama(vec!["only-on-a"], "from-a").await;
+    let ollama_b = mock_ollama(vec!["only-on-b"], "from-b").await;
+
+    let (mesh_a, addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+    let (mesh_b, _addr_b) = make_mesh_node("node-b", format!("http://{ollama_b}")).await;
+
+    mesh_a
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "only-on-a".to_string(),
+            ..Default::default()
+        }])
+        .await;
+    mesh_b
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            ..Default::default()
+        }])
+        .await;
+
+    // B dials A: A is the acceptor of this connection.
+    let invite_a =
+        infermesh_crypto::invite::InviteData::new(addr_a, mesh_a.identity().public_key_bytes());
+    mesh_b.connect_to_peer(&invite_a).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    // A's HTTP server.
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Ask A for a model only B has. A must relay to B (the peer that dialed A).
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "only-on-b",
+            "messages": [{"role": "user", "content": "ping"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "hub must relay to the spoke that dialed it (regression #87)"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"], "from-b",
+        "response must come from peer B via acceptor->dialer relay"
+    );
+}
+
+/// A mock Ollama whose /api/chat returns an empty 200 body: the peer opens the
+/// relay stream but yields no tokens (models it via an empty response).
+async fn mock_ollama_empty_chat(model: &'static str) -> SocketAddr {
+    let app = Router::new()
+        .route(
+            "/api/tags",
+            get(
+                move || async move { axum::Json(serde_json::json!({"models": [{"name": model}]})) },
+            ),
+        )
+        .route(
+            "/api/chat",
+            post(move || async move {
+                // 200 with an empty body: stream opens, no NDJSON ever arrives.
+                axum::http::Response::builder()
+                    .status(200)
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// Regression for #89: a streaming request to a mesh peer that opens the relay
+/// stream but yields nothing must surface a failover-able error, not a 200 SSE
+/// stream with no tokens. Here the only peer yields nothing, so the request
+/// fails (502) instead of handing the client a broken stream.
+#[tokio::test]
+async fn test_streaming_relay_empty_peer_is_error_not_broken_stream() {
+    init_crypto();
+
+    let ollama_a = mock_ollama(vec!["only-on-a"], "from-a").await;
+    let empty_b = mock_ollama_empty_chat("shared").await;
+
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{empty_b}")).await;
+
+    mesh_b
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "shared".to_string(),
+            ..Default::default()
+        }])
+        .await;
+
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "shared",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        resp.status(),
+        200,
+        "a peer that yields nothing must be a failover-able error, not a 200 broken stream (#89)"
+    );
+}
+
+/// A mock Ollama exposing /api/pull that streams two NDJSON progress lines,
+/// modeling `ollama pull`'s manifest-then-success sequence.
+async fn mock_ollama_with_pull() -> SocketAddr {
+    let app = Router::new().route(
+        "/api/pull",
+        post(|_body: axum::Json<serde_json::Value>| async {
+            use axum::response::IntoResponse;
+            (
+                [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+                "{\"status\":\"pulling manifest\"}\n{\"status\":\"success\"}\n",
+            )
+                .into_response()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// #95: `POST /v1/models/pull` with a target peer relays the pull to that
+/// peer's backend and streams its progress NDJSON back to the caller.
+#[tokio::test]
+async fn test_models_pull_relays_progress_from_peer() {
+    init_crypto();
+
+    let ollama_b = mock_ollama_with_pull().await;
+    // A's own backend is unreachable; the pull must run on B, not locally.
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{ollama_b}")).await;
+
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_addr}/v1/models/pull"))
+        .json(&serde_json::json!({ "model": "qwen2.5-coder", "peer": "node-b" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "pull request should succeed");
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("pulling manifest"),
+        "progress from peer B must be relayed through: {body}"
+    );
+    assert!(
+        body.contains("success"),
+        "final status from peer B must be relayed through: {body}"
+    );
+}
+
+/// A pull request to a node with no mesh has no peer to pull on and is
+/// rejected up front rather than attempted locally.
+#[tokio::test]
+async fn test_models_pull_without_mesh_is_rejected() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/models/pull"))
+        .json(&serde_json::json!({ "model": "qwen2.5-coder", "anywhere": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+}
+
+/// A pull naming a peer that is not connected is a 404, not a hang or a
+/// generic 502.
+#[tokio::test]
+async fn test_models_pull_unknown_peer_is_404() {
+    init_crypto();
+
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/models/pull"))
+        .json(&serde_json::json!({ "model": "qwen2.5-coder", "peer": "ghost-node" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+}
+
+/// #92: `POST /v1/peers` connects a running daemon to a new peer at runtime.
+/// Node A, already up with an empty mesh, is handed B's invite over HTTP and
+/// must dial B without a restart, growing its peer count to 1.
+#[tokio::test]
+async fn test_add_peer_at_runtime_connects_without_restart() {
+    init_crypto();
+
+    let ollama_b = mock_ollama(vec!["only-on-b"], "from-b").await;
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{ollama_b}")).await;
+
+    // A starts with no peers.
+    assert_eq!(mesh_a.peer_count().await, 0);
+
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Hand A the invite B would print from `infermesh invite create`.
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    let code = invite.encode().unwrap();
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_addr}/v1/peers"))
+        .json(&serde_json::json!({ "invite": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "runtime peer add should succeed");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["connected"], true);
+
+    // The daemon is now connected to B without ever restarting.
+    assert_eq!(
+        mesh_a.peer_count().await,
+        1,
+        "the running node must have dialed the new peer"
+    );
+}
+
+/// A runtime peer add on a node with no mesh is rejected, not silently
+/// swallowed.
+#[tokio::test]
+async fn test_add_peer_without_mesh_is_rejected() {
+    init_crypto();
+    let state = no_mesh_state("http://127.0.0.1:1");
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/peers"))
+        .json(&serde_json::json!({ "invite": "mesh3-whatever" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
+
+/// A malformed invite is a clean 400, not a 500 or a hang.
+#[tokio::test]
+async fn test_add_peer_rejects_garbage_invite() {
+    init_crypto();
+
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/peers"))
+        .json(&serde_json::json!({ "invite": "not-a-real-invite" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+}
+
+/// Spin up node A's HTTP proxy with its mesh attached, returning the proxy
+/// address. Shared by the console-endpoint tests below.
+async fn serve_node_proxy(mesh: Arc<infermesh_net::mesh::Mesh>, name: &'static str) -> SocketAddr {
+    let state = AppState {
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        mesh: Some(mesh),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: name.to_string(),
+    };
+    let app = create_router_with_config(
+        state,
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// #93: `POST /v1/invite` mints a code that decodes back to this node's key.
+#[tokio::test]
+async fn test_create_invite_returns_this_nodes_key() {
+    init_crypto();
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let expected = mesh_a.identity().public_key_bytes();
+    let proxy = serve_node_proxy(Arc::clone(&mesh_a), "node-a").await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy}/v1/invite"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let code = body["invite"].as_str().unwrap();
+    let invite = infermesh_crypto::invite::InviteData::decode(code).unwrap();
+    assert_eq!(
+        invite.public_key, expected,
+        "the invite must carry this node's public key"
+    );
+}
+
+/// #101: an `expires_hours` that would overflow the expiry computation must be
+/// refused, not wrapped into a timestamp in the past. The wrapped value used to
+/// come back as a 200 carrying an invite dated 2023 that no peer would redeem.
+#[tokio::test]
+async fn test_create_invite_rejects_overflowing_expiry() {
+    init_crypto();
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let proxy = serve_node_proxy(Arc::clone(&mesh_a), "node-a").await;
+    let client = reqwest::Client::new();
+
+    for hours in [5_124_095_576_000_000_u64, u64::MAX] {
+        let resp = client
+            .post(format!("http://{proxy}/v1/invite"))
+            .json(&serde_json::json!({ "expires_hours": hours }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "expires_hours={hours} must be refused");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+    }
+
+    // A sane lifetime still works, and lands in the future.
+    let resp = client
+        .post(format!("http://{proxy}/v1/invite"))
+        .json(&serde_json::json!({ "expires_hours": 24 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expires_at = body["expires_at"].as_u64().unwrap();
+    assert!(
+        expires_at > now,
+        "a 24h invite must expire in the future, got {expires_at} vs now {now}"
+    );
+    // And it must actually decode, which is what the wrapped value failed.
+    let code = body["invite"].as_str().unwrap();
+    infermesh_crypto::invite::InviteData::decode(code).expect("invite must be redeemable");
+}
+
+/// #103: when the only peer that serves a model has a broken backend, the
+/// caller must be told the peer's backend failed, not handed a JSON parse
+/// error. Before the reset codes, the responder dropped the stream and this
+/// surfaced as "Invalid peer response: EOF while parsing a value at line 1
+/// column 0", which points at the wire rather than at the failing machine.
+#[tokio::test]
+async fn test_peer_backend_failure_is_reported_as_such() {
+    init_crypto();
+
+    // A has no local backend; B advertises "only-on-b" but 500s on every chat.
+    let broken_b = broken_ollama(vec!["only-on-b"]).await;
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{broken_b}")).await;
+
+    mesh_b
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            ..Default::default()
+        }])
+        .await;
+
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    let proxy = serve_node_proxy(Arc::clone(&mesh_a), "node-a").await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "only-on-b",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 502);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let msg = body["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("backend failed"),
+        "error must say the peer's backend failed, got: {msg}"
+    );
+    assert!(
+        msg.contains("node-b"),
+        "error must name the failing peer, got: {msg}"
+    );
+    assert!(
+        !msg.contains("EOF while parsing"),
+        "the misleading parse error must be gone, got: {msg}"
+    );
+}
+
+/// #93: `DELETE /v1/peers/{fingerprint}` disconnects a peer at runtime.
+#[tokio::test]
+async fn test_remove_peer_disconnects_at_runtime() {
+    init_crypto();
+    let ollama_b = mock_ollama(vec!["m"], "x").await;
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{ollama_b}")).await;
+
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert_eq!(mesh_a.peer_count().await, 1);
+
+    let proxy = serve_node_proxy(Arc::clone(&mesh_a), "node-a").await;
+    let client = reqwest::Client::new();
+
+    // Read the peer's fingerprint from status, then remove by it.
+    let status: serde_json::Value = client
+        .get(format!("http://{proxy}/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fp = status["peers"][0]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp = client
+        .delete(format!("http://{proxy}/v1/peers/{fp}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        mesh_a.peer_count().await,
+        0,
+        "removed peer must be dropped from the live connection table"
+    );
+
+    // Removing an unknown fingerprint is a 404.
+    let resp = client
+        .delete(format!("http://{proxy}/v1/peers/nonexistent"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+}
+
+/// #93: `GET`/`POST /v1/trust` view and edit the live policy, and the edit
+/// takes effect on the running mesh (hot-reload) without a restart.
+#[tokio::test]
+async fn test_trust_view_and_edit_hot_reloads() {
+    init_crypto();
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let proxy = serve_node_proxy(Arc::clone(&mesh_a), "node-a").await;
+    let client = reqwest::Client::new();
+
+    // Default policy is allow-all.
+    let p: serde_json::Value = client
+        .get(format!("http://{proxy}/v1/trust"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p["default_allow"], true);
+
+    // Flip the default to deny.
+    let p: serde_json::Value = client
+        .post(format!("http://{proxy}/v1/trust"))
+        .json(&serde_json::json!({ "action": "set_default", "allow": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p["default_allow"], false);
+
+    // Add a grant for a peer.
+    let peer_hex = "aa".repeat(32);
+    let p: serde_json::Value = client
+        .post(format!("http://{proxy}/v1/trust"))
+        .json(&serde_json::json!({
+            "action": "add", "peer": peer_hex, "models": ["llama*"], "rate": 60
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let grants = p["grants"].as_array().unwrap();
+    assert!(
+        grants
+            .iter()
+            .any(|g| g["peer"] == peer_hex && g["rate_per_minute"] == 60),
+        "the new grant must appear in the returned policy"
+    );
+
+    // The change hot-reloaded into the mesh's live policy, no restart.
+    assert!(!mesh_a.trust_policy().default_allow);
+
+    // A malformed peer key is a clean 400.
+    let resp = client
+        .post(format!("http://{proxy}/v1/trust"))
+        .json(&serde_json::json!({ "action": "add", "peer": "nothex", "models": ["*"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
+
+/// #106: two spokes of a hub-and-spoke mesh must be able to use each other's
+/// models. Routing used to consider only directly connected peers, so B and C
+/// were cut off from each other even though the hub reached both.
+#[tokio::test]
+async fn test_spoke_can_reach_another_spokes_model_through_the_hub() {
+    init_crypto();
+
+    let ollama_hub = mock_ollama(vec!["on-hub"], "from-hub").await;
+    let ollama_b = mock_ollama(vec!["on-b"], "from-b").await;
+    let ollama_c = mock_ollama(vec!["on-c"], "from-c").await;
+
+    let (hub, hub_addr) = make_mesh_node("hub", format!("http://{ollama_hub}")).await;
+    let (spoke_b, _) = make_mesh_node("spoke-b", format!("http://{ollama_b}")).await;
+    let (spoke_c, _) = make_mesh_node("spoke-c", format!("http://{ollama_c}")).await;
+
+    for (mesh, model) in [(&hub, "on-hub"), (&spoke_b, "on-b"), (&spoke_c, "on-c")] {
+        mesh.update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: model.to_string(),
+            ..Default::default()
+        }])
+        .await;
+    }
+
+    // Both spokes dial the hub. Neither ever learns of the other directly.
+    let invite =
+        infermesh_crypto::invite::InviteData::new(hub_addr, hub.identity().public_key_bytes());
+    spoke_b.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    spoke_c.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    // The hub re-advertises as the peer set grows, so B should now see C's
+    // model as reachable even though it has no connection to C.
+    hub.broadcast_capabilities_if_changed().await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    assert_eq!(
+        spoke_b.peer_count().await,
+        1,
+        "B is only connected to the hub"
+    );
+
+    let proxy_b = serve_node_proxy(Arc::clone(&spoke_b), "spoke-b").await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_b}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "on-c",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        resp.status(),
+        200,
+        "a spoke must reach the other spoke's model through the hub"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"].as_str().unwrap(),
+        "from-c",
+        "and the answer must come from the node that actually serves it"
+    );
+}
+
+/// #106: a model nothing in the mesh serves must still fail, rather than being
+/// forwarded around until the hop budget runs out.
+#[tokio::test]
+async fn test_unknown_model_still_fails_with_forwarding_enabled() {
+    init_crypto();
+
+    let ollama_hub = mock_ollama(vec!["on-hub"], "from-hub").await;
+    let ollama_b = mock_ollama(vec!["on-b"], "from-b").await;
+    let (hub, hub_addr) = make_mesh_node("hub", format!("http://{ollama_hub}")).await;
+    let (spoke_b, _) = make_mesh_node("spoke-b", format!("http://{ollama_b}")).await;
+
+    hub.update_capabilities(vec![infermesh_core::capability::ModelCapability {
+        name: "on-hub".to_string(),
+        ..Default::default()
+    }])
+    .await;
+
+    let invite =
+        infermesh_crypto::invite::InviteData::new(hub_addr, hub.identity().public_key_bytes());
+    spoke_b.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let proxy_b = serve_node_proxy(Arc::clone(&spoke_b), "spoke-b").await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_b}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "nobody-has-this",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "an unroutable model must still 404");
+}
+
+/// `/metrics` labels its counters with configured API-key names, each key's
+/// request and 429 totals, connected peer names and routing scores. On a node
+/// that requires a key for `/v1/status`, serving that unauthenticated was the
+/// one hole in an otherwise consistent perimeter.
+#[tokio::test]
+async fn metrics_is_behind_the_key_when_the_api_is() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: None,
+        keys: vec![key("alice", "sk-alice", None)],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+    let metrics = format!("http://{addr}/metrics");
+
+    let r = client.get(&metrics).send().await.unwrap();
+    assert_eq!(
+        r.status(),
+        401,
+        "an authenticated node must not disclose key names to an anonymous caller"
+    );
+
+    let r = client
+        .get(&metrics)
+        .bearer_auth("sk-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "a valid key still scrapes");
+    assert!(
+        r.text().await.unwrap().contains("infermesh_"),
+        "the authenticated scrape returns real metrics, not an empty body"
+    );
+
+    // /health stays open: it carries nothing and is what a load balancer polls.
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "protecting /metrics must not drag /health behind a key"
+    );
+}
+
+/// Scraping over a trusted network is a normal deployment, so the operator can
+/// opt back out. What they could not do before is choose at all.
+#[tokio::test]
+async fn metrics_can_be_left_open_on_an_authenticated_node() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: None,
+        keys: vec![key("alice", "sk-alice", None)],
+    };
+    let addr = auth_server_with_metrics(
+        &format!("http://{ollama}"),
+        auth,
+        MetricsConfig {
+            require_auth: Some(false),
+        },
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "an explicit opt-out must keep an existing scraper working"
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401,
+        "opting metrics out must not open the rest of the API"
+    );
+}
+
+/// An unauthenticated node is unchanged: nothing on it requires a key, so
+/// `/metrics` is not the odd one out and scrapers keep working.
+#[tokio::test]
+async fn metrics_stays_open_when_nothing_else_is_protected() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let addr = auth_server(&format!("http://{ollama}"), AuthConfig::default()).await;
+    assert_eq!(
+        reqwest::get(format!("http://{addr}/metrics"))
+            .await
+            .unwrap()
+            .status(),
+        200,
+    );
+}

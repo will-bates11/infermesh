@@ -1193,6 +1193,114 @@ dependencies = [
 ]
 
 [[package]]
+name = "infermesh"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "axum",
+ "bs58",
+ "bytes",
+ "clap",
+ "clap_complete",
+ "criterion",
+ "ed25519-dalek",
+ "futures-core",
+ "home",
+ "hostname",
+ "infermesh-core",
+ "infermesh-crypto",
+ "infermesh-net",
+ "prometheus",
+ "reqwest",
+ "rustls",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "infermesh-core"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "bytes",
+ "futures-core",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "infermesh-crypto"
+version = "0.1.0"
+dependencies = [
+ "bs58",
+ "criterion",
+ "ed25519-dalek",
+ "rand",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+ "x509-parser",
+]
+
+[[package]]
+name = "infermesh-net"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "bs58",
+ "criterion",
+ "ed25519-dalek",
+ "futures-core",
+ "infermesh-core",
+ "infermesh-crypto",
+ "mdns-sd",
+ "parking_lot",
+ "prometheus",
+ "quinn",
+ "rand",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1382,114 +1490,6 @@ name = "memchr"
 version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
-
-[[package]]
-name = "meshgpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-stream",
- "axum",
- "bs58",
- "bytes",
- "clap",
- "clap_complete",
- "criterion",
- "ed25519-dalek",
- "futures-core",
- "home",
- "hostname",
- "meshgpu-core",
- "meshgpu-crypto",
- "meshgpu-net",
- "prometheus",
- "reqwest",
- "rustls",
- "semver",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-stream",
- "toml",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "meshgpu-core"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "bytes",
- "futures-core",
- "parking_lot",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-stream",
- "toml",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "meshgpu-crypto"
-version = "0.1.0"
-dependencies = [
- "bs58",
- "criterion",
- "ed25519-dalek",
- "rand",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "windows-sys 0.61.2",
- "x509-parser",
-]
-
-[[package]]
-name = "meshgpu-net"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "bs58",
- "criterion",
- "ed25519-dalek",
- "futures-core",
- "mdns-sd",
- "meshgpu-core",
- "meshgpu-crypto",
- "parking_lot",
- "prometheus",
- "quinn",
- "rand",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-stream",
- "tracing",
-]
 
 [[package]]
 name = "mime"

@@ -1,8 +1,8 @@
-# MeshGPU Deployment Guide
+# InferMesh Deployment Guide
 
-How to run MeshGPU across three (or more) machines that are not on the
+How to run InferMesh across three (or more) machines that are not on the
 same LAN. The fastest path is to run WireGuard between the nodes and
-bind MeshGPU to the WireGuard addresses. This gives you a flat IPv4
+bind InferMesh to the WireGuard addresses. This gives you a flat IPv4
 network on top of whatever real-world routing exists, makes invite codes
 behave the same way they do on a LAN, and avoids opening the mesh port
 on any public-facing router.
@@ -16,7 +16,7 @@ resolves to one).
 
 ## Why WireGuard
 
-MeshGPU's QUIC transport is already authenticated and encrypted by mTLS
+InferMesh's QUIC transport is already authenticated and encrypted by mTLS
 with Ed25519 keys, so WireGuard is **not** providing the cryptographic
 guarantees here. It's solving three operational problems:
 
@@ -28,9 +28,9 @@ guarantees here. It's solving three operational problems:
    ISP-assigned WAN address happens to be today. Your `peers.json` does
    not break when your home IP changes.
 3. **No public exposure.** UDP/9990 only listens inside the tunnel.
-   Nothing on the public internet sees a MeshGPU port.
+   Nothing on the public internet sees a InferMesh port.
 
-MeshGPU also ships a built-in rendezvous / hole-punch path that connects
+InferMesh also ships a built-in rendezvous / hole-punch path that connects
 peers through common (cone) NATs without port forwarding or WireGuard
 (see [Hole punching for two-NAT connections](#hole-punching-for-two-nat-connections)
 below). WireGuard remains the recommended option when you need to
@@ -51,7 +51,7 @@ A talks to C, B talks to C.
   ┌───────────────┐                         ┌───────────────┐
   │ workstation   │                         │ laptop        │
   │ wg: 10.42.0.2 │                         │ wg: 10.42.0.3 │
-  │ meshgpu :9990 │                         │ meshgpu :9990 │
+  │ infermesh :9990 │                         │ infermesh :9990 │
   └───────┬───────┘                         └───────┬───────┘
           │  WireGuard tunnel                       │
           │                                         │
@@ -60,7 +60,7 @@ A talks to C, B talks to C.
                   │ server (public IP)      │
                   │ wg: 10.42.0.1           │
                   │ wg listen: udp/51820    │
-                  │ meshgpu :9990           │
+                  │ infermesh :9990           │
                   └─────────────────────────┘
 ```
 
@@ -167,16 +167,16 @@ ping 10.42.0.3   # laptop
 ```
 
 All three should respond. If a ping fails, the WireGuard side is wrong;
-fix that before adding MeshGPU.
+fix that before adding InferMesh.
 
 ---
 
-## Step 4: Run MeshGPU on the WireGuard addresses
+## Step 4: Run InferMesh on the WireGuard addresses
 
-On every machine, initialize MeshGPU once:
+On every machine, initialize InferMesh once:
 
 ```bash
-meshgpu init --name "<machine name>"
+infermesh init --name "<machine name>"
 ```
 
 ### On the server
@@ -186,7 +186,7 @@ WireGuard is the only network the server should be accepting QUIC on,
 but we leave the OS firewall responsible for that (covered below):
 
 ```bash
-meshgpu start --mesh-port 9990
+infermesh start --mesh-port 9990
 ```
 
 In a second terminal, generate one invite per client. Each invite is
@@ -196,24 +196,24 @@ not the public one:
 
 ```bash
 # one per client
-meshgpu invite create --addr 10.42.0.1:9990 --expires-hours 1
-meshgpu invite create --addr 10.42.0.1:9990 --expires-hours 1
+infermesh invite create --addr 10.42.0.1:9990 --expires-hours 1
+infermesh invite create --addr 10.42.0.1:9990 --expires-hours 1
 ```
 
 ### On each client
 
 ```bash
-meshgpu start --connect "mesh3-..."   # the invite issued for this client
+infermesh start --connect "mesh3-..."   # the invite issued for this client
 ```
 
 After the first successful connect, the peer is saved in
-`~/.meshgpu/peers.json` with its WireGuard address. Future restarts
+`~/.infermesh/peers.json` with its WireGuard address. Future restarts
 reconnect automatically.
 
 ### Verify
 
 ```bash
-meshgpu status
+infermesh status
 ```
 
 Should show all the other nodes as connected peers. `local_models` is
@@ -226,7 +226,7 @@ other peers have.
 
 ### Firewall the mesh port to WireGuard only
 
-The MeshGPU port (`udp/9990`) should not be reachable on any public
+The InferMesh port (`udp/9990`) should not be reachable on any public
 interface. Concretely, on the server:
 
 ```bash
@@ -245,10 +245,10 @@ public interface, since the desktops dial in to it.
 ### Disable trust-on-first-use
 
 Once all three nodes have exchanged invites and you can see them in
-`meshgpu status`, restart each daemon with `--no-tofu`:
+`infermesh status`, restart each daemon with `--no-tofu`:
 
 ```bash
-meshgpu start --no-tofu
+infermesh start --no-tofu
 ```
 
 After that, no new node can join without you removing `--no-tofu` and
@@ -260,29 +260,29 @@ which a network attacker who reaches the mesh port could try to join.
 `--no-tofu` controls *who can connect*. The trust policy controls *what
 a connected peer can do*. By default any connected peer can invoke any
 model on you. For mesh-with-strangers (or just to scope what your
-brother's workstation can call on the server), edit `~/.meshgpu/trust.toml`
-or use the `meshgpu trust` subcommand:
+brother's workstation can call on the server), edit `~/.infermesh/trust.toml`
+or use the `infermesh trust` subcommand:
 
 ```bash
 # Find a peer's 64-hex public key from peers list --json.
-meshgpu peers list --json
+infermesh peers list --json
 
 # Grant that peer access to llama* models, capped at 60 requests/min:
-meshgpu trust add <64-hex-key> --model 'llama*' --rate 60
+infermesh trust add <64-hex-key> --model 'llama*' --rate 60
 
 # Multiple model patterns, with a 30-day expiry and a note:
-meshgpu trust add <key> --model qwen3:8b --model 'mistral*' \
+infermesh trust add <key> --model qwen3:8b --model 'mistral*' \
   --expires-hours 720 --note "workstation"
 
 # Switch to deny-by-default (only listed peers may invoke anything):
-meshgpu trust default --deny
+infermesh trust default --deny
 
 # Inspect what's loaded:
-meshgpu trust list
-meshgpu trust show     # full TOML
+infermesh trust list
+infermesh trust show     # full TOML
 
 # Revoke a peer (rewrites their entry to deny-all):
-meshgpu trust revoke <key>
+infermesh trust revoke <key>
 ```
 
 Policy changes are picked up on daemon restart. The file format is:
@@ -304,7 +304,7 @@ revoke" shape produced by `trust revoke`.
 
 The rate limiter is per-peer (one token bucket per pubkey, shared
 across concurrent streams). State is snapshotted to
-`~/.meshgpu/rate_limiter.json` every ~10 seconds when buckets change,
+`~/.infermesh/rate_limiter.json` every ~10 seconds when buckets change,
 so a daemon restart preserves consumed-token state instead of giving
 attackers a free reset. Buckets idle for more than 24 hours are
 discarded on reload (they'd be fully refilled anyway).
@@ -330,7 +330,7 @@ type tag.
 
 ## Operational notes
 
-- **Restarting WireGuard does not break MeshGPU.** Sessions are over
+- **Restarting WireGuard does not break InferMesh.** Sessions are over
   QUIC, which has connection migration; brief tunnel hiccups are
   transparent.
 - **Persistent keep-alive** (`PersistentKeepalive = 25`) on the dialing
@@ -338,7 +338,7 @@ type tag.
   in a few minutes and the tunnel goes one-way until either side sends
   fresh traffic.
 - **The server doesn't need a GPU.** It only needs to be reachable. You
-  can still run MeshGPU on it (it'll show zero local models) and it'll
+  can still run InferMesh on it (it'll show zero local models) and it'll
   act as the hub for the clients to discover each other. If you don't
   want it to ever serve inference, leave Ollama off and the daemon will
   report zero local models; routing will skip it.
@@ -388,17 +388,17 @@ deny service, not impersonate the target.
 1. Start the directory node:
 
     ```bash
-    meshgpu start --enable-directory --mesh-port 9990
+    infermesh start --enable-directory --mesh-port 9990
     ```
 
-   This is a normal `meshgpu start` plus directory acceptance. The
+   This is a normal `infermesh start` plus directory acceptance. The
    directory node can also serve inference normally.
 
 2. From the directory node, hand each other peer a direct invite to
    the directory:
 
     ```bash
-    meshgpu invite create --addr <server-public-ip>:9990
+    infermesh invite create --addr <server-public-ip>:9990
     # workstation gets one, laptop gets one
     ```
 
@@ -406,7 +406,7 @@ deny service, not impersonate the target.
    invite:
 
     ```bash
-    meshgpu start --connect "mesh3-..."
+    infermesh start --connect "mesh3-..."
     ```
 
    This puts them in the trust set on both sides.
@@ -421,7 +421,7 @@ deny service, not impersonate the target.
 
     ```bash
     # on workstation, after it has registered with the server:
-    meshgpu invite create --addr <server-public-ip>:9990 --via-rendezvous
+    infermesh invite create --addr <server-public-ip>:9990 --via-rendezvous
     ```
 
    The resulting `mesh3r-...` invite tells the redeemer "ask the
@@ -477,7 +477,7 @@ behavior.
 
 | Situation | Recommended |
 |-----------|-------------|
-| All nodes on one LAN | Neither; plain `meshgpu start` works |
+| All nodes on one LAN | Neither; plain `infermesh start` works |
 | Mix of LAN and one public node | Directory mode on the public node |
 | All nodes behind NAT, no public node | WireGuard |
 | You want everything encrypted at the network layer too | WireGuard |

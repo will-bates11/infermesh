@@ -1,6 +1,6 @@
-# MeshGPU API Reference
+# InferMesh API Reference
 
-MeshGPU exposes an OpenAI-compatible REST API. Any client library or tool that works with the OpenAI API can be used with MeshGPU by changing the base URL.
+InferMesh exposes an OpenAI-compatible REST API. Any client library or tool that works with the OpenAI API can be used with InferMesh by changing the base URL.
 
 **Base URL:** `http://localhost:8080` (default)
 
@@ -17,7 +17,7 @@ correlating a slow or failing request across log files is one grep.
 
 ## Authentication
 
-By default no authentication is required. To require a Bearer token, set `api_key` in your `meshgpu.toml`:
+By default no authentication is required. To require a Bearer token, set `api_key` in your `infermesh.toml`:
 
 ```toml
 [auth]
@@ -63,72 +63,72 @@ Prometheus metrics endpoint. Exposes HTTP request counters, latency histograms, 
 
 **Authentication.** This endpoint labels counters with configured API-key names, each key's admitted-request and `429` totals, connected peer names, and routing scores, so it requires the same Bearer token as `/v1/*` whenever any key is configured. On a node with no keys the whole API is open and this endpoint is too, unchanged.
 
-Override with `[metrics] require_auth` in `meshgpu.toml`: `false` keeps an existing scraper working against an authenticated node on a trusted network. `true` without any configured key is rejected at startup, since with no keys nothing could present one.
+Override with `[metrics] require_auth` in `infermesh.toml`: `false` keeps an existing scraper working against an authenticated node on a trusted network. `true` without any configured key is rejected at startup, since with no keys nothing could present one.
 
 An authenticated scrape is attributed to the presenting key and counts against that key's `rate_per_minute`, so give a scraper a key with no quota rather than sharing a rate-limited one.
 
 **Response:** `200 OK` with `Content-Type: text/plain; version=0.0.4; charset=utf-8`
 
 ```
-# HELP meshgpu_http_requests_total Total HTTP requests by path and status code
-# TYPE meshgpu_http_requests_total counter
-meshgpu_http_requests_total{path="/v1/chat/completions",status="200"} 42
-meshgpu_http_requests_total{path="/v1/models",status="200"} 7
+# HELP infermesh_http_requests_total Total HTTP requests by path and status code
+# TYPE infermesh_http_requests_total counter
+infermesh_http_requests_total{path="/v1/chat/completions",status="200"} 42
+infermesh_http_requests_total{path="/v1/models",status="200"} 7
 
-# HELP meshgpu_http_request_duration_seconds HTTP request duration in seconds
-# TYPE meshgpu_http_request_duration_seconds histogram
-meshgpu_http_request_duration_seconds_bucket{path="/v1/chat/completions",le="0.5"} 38
+# HELP infermesh_http_request_duration_seconds HTTP request duration in seconds
+# TYPE infermesh_http_request_duration_seconds histogram
+infermesh_http_request_duration_seconds_bucket{path="/v1/chat/completions",le="0.5"} 38
 ...
 
-# HELP meshgpu_peers_connected Number of currently connected peers
-# TYPE meshgpu_peers_connected gauge
-meshgpu_peers_connected 2
+# HELP infermesh_peers_connected Number of currently connected peers
+# TYPE infermesh_peers_connected gauge
+infermesh_peers_connected 2
 
-# HELP meshgpu_mesh_relay_requests_total Mesh relay requests served by this node
-# TYPE meshgpu_mesh_relay_requests_total counter
-meshgpu_mesh_relay_requests_total{method="chat",outcome="success"} 18
+# HELP infermesh_mesh_relay_requests_total Mesh relay requests served by this node
+# TYPE infermesh_mesh_relay_requests_total counter
+infermesh_mesh_relay_requests_total{method="chat",outcome="success"} 18
 
-# HELP meshgpu_mesh_relay_duration_seconds Time spent forwarding a relay request
-# TYPE meshgpu_mesh_relay_duration_seconds histogram
-meshgpu_mesh_relay_duration_seconds_bucket{method="chat",le="1"} 12
+# HELP infermesh_mesh_relay_duration_seconds Time spent forwarding a relay request
+# TYPE infermesh_mesh_relay_duration_seconds histogram
+infermesh_mesh_relay_duration_seconds_bucket{method="chat",le="1"} 12
 
-# HELP meshgpu_mesh_capability_exchange_failures_total Capability exchange failures
-# TYPE meshgpu_mesh_capability_exchange_failures_total counter
-meshgpu_mesh_capability_exchange_failures_total 0
+# HELP infermesh_mesh_capability_exchange_failures_total Capability exchange failures
+# TYPE infermesh_mesh_capability_exchange_failures_total counter
+infermesh_mesh_capability_exchange_failures_total 0
 
-# HELP meshgpu_mesh_reconnect_attempts_total Reconnect attempts to known peers
-# TYPE meshgpu_mesh_reconnect_attempts_total counter
-meshgpu_mesh_reconnect_attempts_total{outcome="success"} 4
-meshgpu_mesh_reconnect_attempts_total{outcome="failure"} 1
+# HELP infermesh_mesh_reconnect_attempts_total Reconnect attempts to known peers
+# TYPE infermesh_mesh_reconnect_attempts_total counter
+infermesh_mesh_reconnect_attempts_total{outcome="success"} 4
+infermesh_mesh_reconnect_attempts_total{outcome="failure"} 1
 
 # Caller-side view: what happened when this node dialed OUT to a peer to serve
 # a model it lacked (the metrics above are the responder side of a relay).
 
-# HELP meshgpu_mesh_peer_relay_total Relay requests this node sent to a peer, by peer and outcome
-# TYPE meshgpu_mesh_peer_relay_total counter
-meshgpu_mesh_peer_relay_total{peer="node-b",outcome="success"} 15
-meshgpu_mesh_peer_relay_total{peer="node-b",outcome="failure"} 2
-meshgpu_mesh_peer_relay_total{peer="node-c",outcome="rate_limited"} 1
+# HELP infermesh_mesh_peer_relay_total Relay requests this node sent to a peer, by peer and outcome
+# TYPE infermesh_mesh_peer_relay_total counter
+infermesh_mesh_peer_relay_total{peer="node-b",outcome="success"} 15
+infermesh_mesh_peer_relay_total{peer="node-b",outcome="failure"} 2
+infermesh_mesh_peer_relay_total{peer="node-c",outcome="rate_limited"} 1
 
-# HELP meshgpu_mesh_peer_relay_duration_seconds Round-trip duration of a relay request sent to a peer
-# TYPE meshgpu_mesh_peer_relay_duration_seconds histogram
-meshgpu_mesh_peer_relay_duration_seconds_bucket{peer="node-b",le="1"} 11
+# HELP infermesh_mesh_peer_relay_duration_seconds Round-trip duration of a relay request sent to a peer
+# TYPE infermesh_mesh_peer_relay_duration_seconds histogram
+infermesh_mesh_peer_relay_duration_seconds_bucket{peer="node-b",le="1"} 11
 
-# HELP meshgpu_mesh_relay_failover_total Relay attempts against a fallback peer after an earlier peer failed
-# TYPE meshgpu_mesh_relay_failover_total counter
-meshgpu_mesh_relay_failover_total 3
+# HELP infermesh_mesh_relay_failover_total Relay attempts against a fallback peer after an earlier peer failed
+# TYPE infermesh_mesh_relay_failover_total counter
+infermesh_mesh_relay_failover_total 3
 
-# HELP meshgpu_mesh_peer_routing_score Current routing score for a peer (lower is better)
-# TYPE meshgpu_mesh_peer_routing_score gauge
-meshgpu_mesh_peer_routing_score{peer="node-b"} 120
-meshgpu_mesh_peer_routing_score{peer="node-c"} 640
+# HELP infermesh_mesh_peer_routing_score Current routing score for a peer (lower is better)
+# TYPE infermesh_mesh_peer_routing_score gauge
+infermesh_mesh_peer_routing_score{peer="node-b"} 120
+infermesh_mesh_peer_routing_score{peer="node-c"} 640
 ```
 
-Outcome labels on `meshgpu_mesh_peer_relay_total` are `success`, `failure`,
+Outcome labels on `infermesh_mesh_peer_relay_total` are `success`, `failure`,
 `timeout`, `denied` (peer trust policy rejected the request), and
 `rate_limited` (peer quota exhausted).
 
-`meshgpu_mesh_peer_routing_score` is read from the live peer table when
+`infermesh_mesh_peer_routing_score` is read from the live peer table when
 `/metrics` is scraped, so it reflects each peer's standing at that moment and
 a peer that has disconnected drops out rather than leaving a stale score
 behind. It is deliberately not sampled per request: a score includes the
@@ -301,7 +301,7 @@ instead of (or alongside) `content`. The finish reason is `"tool_calls"`.
 
 In streaming mode, the chunk that carries `tool_calls` arrives in
 `choices[0].delta.tool_calls`. Ollama emits the calls as a single message,
-so MeshGPU forwards them in one chunk rather than splitting them across
+so InferMesh forwards them in one chunk rather than splitting them across
 multiple deltas.
 
 ### Non-streaming response
@@ -493,13 +493,13 @@ Ask a mesh peer to provision (download or warm) a model and stream the peer's pu
 
 Errors: `400` (empty model, no target, or mesh disabled), `404` (named peer not connected / no peers), `403`/`429` (peer trust policy denied or rate-limited), `502` (peer unreachable or closed the stream).
 
-CLI: `meshgpu models pull <model> --peer <node>` or `--anywhere` drives this endpoint and renders the progress.
+CLI: `infermesh models pull <model> --peer <node>` or `--anywhere` drives this endpoint and renders the progress.
 
 ---
 
 ## POST /v1/peers
 
-Connect a running daemon to a new peer at runtime, without a restart. The daemon decodes the invite, dials and mTLS-verifies the peer, and persists it to `peers.json` (so it is reconnected on the next restart), exactly as `meshgpu start --connect <invite>` does at startup. The peer is admitted through the node's existing trust model. Subject to the same optional API-key auth as the rest of `/v1/*`.
+Connect a running daemon to a new peer at runtime, without a restart. The daemon decodes the invite, dials and mTLS-verifies the peer, and persists it to `peers.json` (so it is reconnected on the next restart), exactly as `infermesh start --connect <invite>` does at startup. The peer is admitted through the node's existing trust model. Subject to the same optional API-key auth as the rest of `/v1/*`.
 
 ### Request
 
@@ -511,7 +511,7 @@ Connect a running daemon to a new peer at runtime, without a restart. The daemon
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `invite` | string | Yes | Invite code from the peer (`meshgpu invite create`) |
+| `invite` | string | Yes | Invite code from the peer (`infermesh invite create`) |
 
 ### Response
 
@@ -525,9 +525,9 @@ Connect a running daemon to a new peer at runtime, without a restart. The daemon
 }
 ```
 
-Errors: `400` (mesh disabled or malformed invite), `502` (peer unreachable / dial failed). The `fingerprint` is the handle for `meshgpu peers remove`.
+Errors: `400` (mesh disabled or malformed invite), `502` (peer unreachable / dial failed). The `fingerprint` is the handle for `infermesh peers remove`.
 
-CLI: `meshgpu peers add <invite>` drives this endpoint.
+CLI: `infermesh peers add <invite>` drives this endpoint.
 
 ---
 
@@ -543,7 +543,7 @@ Forget a peer at runtime: close its connection and drop it from `peers.json` so 
 
 ## POST /v1/invite
 
-Mint a fresh invite code for this node so an operator can hand it to a peer (the console equivalent of `meshgpu invite create`). Both fields are optional; `POST` with `{}` for a one-hour invite advertising this node's mesh endpoint.
+Mint a fresh invite code for this node so an operator can hand it to a peer (the console equivalent of `infermesh invite create`). Both fields are optional; `POST` with `{}` for a one-hour invite advertising this node's mesh endpoint.
 
 ### Request
 
@@ -561,13 +561,13 @@ Mint a fresh invite code for this node so an operator can hand it to a peer (the
 
 ### Response
 
-`200 OK` `{ "invite": "mesh3-...", "addr": "192.168.1.42:9990", "expires_at": 1765400000 }`. A peer redeems the code with `meshgpu peers add` (or `POST /v1/peers`).
+`200 OK` `{ "invite": "mesh3-...", "addr": "192.168.1.42:9990", "expires_at": 1765400000 }`. A peer redeems the code with `infermesh peers add` (or `POST /v1/peers`).
 
 ---
 
 ## GET / POST /v1/trust
 
-View and edit the node's per-peer authorization policy, the same policy the relay enforces on inbound relay requests. Edits are persisted to `trust.toml` and take effect on the next relay without a restart. Edits made outside this endpoint, with `meshgpu trust` or by editing `trust.toml` directly, are picked up by a running node within a few seconds. Behind the same optional API-key auth as the rest of `/v1/*`.
+View and edit the node's per-peer authorization policy, the same policy the relay enforces on inbound relay requests. Edits are persisted to `trust.toml` and take effect on the next relay without a restart. Edits made outside this endpoint, with `infermesh trust` or by editing `trust.toml` directly, are picked up by a running node within a few seconds. Behind the same optional API-key auth as the rest of `/v1/*`.
 
 **`GET`** returns the current policy: `{ "default_allow": true, "grants": [ ... ] }`.
 
@@ -585,13 +585,13 @@ View and edit the node's per-peer authorization policy, the same policy the rela
 | `revoke` | `peer` | Replace a peer's entry with deny-all |
 | `add` | `peer`, `models`, optional `rate`/`expires_hours`/`note` | Grant a peer access to model globs |
 
-Errors: `400` (mesh disabled, malformed peer key, or empty `models` on `add`). These mirror the `meshgpu trust` subcommands.
+Errors: `400` (mesh disabled, malformed peer key, or empty `models` on `add`). These mirror the `infermesh trust` subcommands.
 
 ---
 
 ## GET /v1/status
 
-MeshGPU-specific endpoint that returns the current mesh state, peer list, and routing metrics. Requires authentication if an API key is configured.
+InferMesh-specific endpoint that returns the current mesh state, peer list, and routing metrics. Requires authentication if an API key is configured.
 
 ### Response
 

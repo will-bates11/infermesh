@@ -1,0 +1,129 @@
+[proxy]
+host = "127.0.0.1"
+port = 8080
+
+[ollama]
+url = "http://localhost:11434"
+
+# Inference backend the proxy serves /v1/* requests from. Optional;
+# omit the whole section to keep the historical "talk Ollama at the
+# [ollama].url" behavior. Set kind to "openai" to point at any
+# OpenAI-compatible server (vLLM, llama.cpp's llama-server,
+# mlx-lm.server, LiteLLM, LM Studio, ...). kind = "auto" probes known
+# local ports in order (11434 Ollama, 8000 vLLM, 8081 llama-server)
+# and picks the first one that answers.
+#
+# [backend]
+# kind = "openai"
+# url  = "http://localhost:8000"
+# api_key = ""
+
+[mesh]
+# QUIC listener port for peer-to-peer connections.
+port = 9990
+
+# Routing-score weights. Smaller values keep the historical formula; raise
+# them to push load away from a peer faster.
+[mesh.routing]
+# Milliseconds added per in-flight request. Higher = spread load more aggressively.
+active_request_penalty_ms = 200
+# Weight for the lifetime failure ratio (failures / total).
+lifetime_failure_weight = 1000
+# Milliseconds per consecutive failure since the last success. Resets on success.
+recent_failure_penalty_ms = 500
+
+[auth]
+# Optional Bearer token authentication for /v1/* endpoints.
+# If set, clients must include: Authorization: Bearer <api_key>
+# Leave commented out (or omit the [auth] section) to allow unauthenticated access.
+# api_key = "your-secret-key-here"
+#
+# For a node shared by several people, define multiple named keys instead of
+# (or alongside) the single api_key above. Each key identifies a caller so
+# usage is attributed per key (see /v1/status and the
+# infermesh_http_requests_by_key_total metric), and an optional rate_per_minute
+# applies a per-key request quota (callers over quota get HTTP 429).
+# [[auth.keys]]
+# name = "alice"
+# key = "sk-alice-your-secret"
+# rate_per_minute = 60
+#
+# [[auth.keys]]
+# name = "bob"
+# key = "sk-bob-your-secret"
+
+[metrics]
+# Whether /metrics requires the same Bearer token as /v1/*.
+#
+# The endpoint is not just throughput numbers: it labels counters with the API
+# key names configured above, each key's request and 429 totals, the names of
+# connected peers, and current routing scores. On a node that requires a key
+# for /v1/status, serving that to anonymous callers is the one hole in an
+# otherwise consistent perimeter.
+#
+# Unset (the default) means "follow [auth]": protected once any key is
+# configured, open when the API itself is open. Uncomment to override.
+#
+# Scraping unauthenticated is normal when the endpoint is on a private
+# interface, so this keeps an existing scraper working:
+# require_auth = false
+#
+# Setting require_auth = true with no key configured is rejected at startup:
+# with no keys the auth layer admits every caller, so it would read as
+# protection and provide none.
+#
+# An authenticated scrape counts against the presenting key's rate_per_minute,
+# so give a scraper its own key with no quota rather than sharing a limited one.
+
+[cors]
+# Origins allowed to make cross-origin requests to the proxy.
+# Defaults to common localhost origins when the [cors] section is omitted.
+# Use ["*"] to allow any origin (permissive).
+# An explicit empty list ([]) blocks all browser cross-origin requests.
+allowed_origins = [
+    "http://localhost",
+    "http://127.0.0.1",
+    "http://localhost:3000",
+    "http://localhost:8080",
+]
+
+[timeouts]
+# How often a node re-reads its backend's model list and pushes any change to
+# connected peers. Bounds how long a model pulled onto this node stays
+# invisible to the rest of the mesh.
+# capability_refresh_secs = 30
+
+# Timeout in seconds for Ollama API inference requests (default: 300).
+ollama_request_secs = 300
+# Per-peer connection timeout during startup reconnect in seconds (default: 10).
+peer_connect_secs = 10
+# Timeout for `infermesh status` CLI requests in seconds (default: 5).
+status_cli_secs = 5
+
+# Mesh connection liveness. Together these decide how quickly a peer that died
+# without closing is noticed, and that is also what caps how long a request
+# already routed to it will stall before failing over to another peer.
+#
+# Raise both for a mesh over a flaky or high-latency link, where a brief
+# outage should not tear the connection down. Lower them for machines on one
+# LAN, where a faster failover is worth more than that tolerance.
+#
+# peer_keepalive_secs must be at most half of peer_idle_timeout_secs, or a
+# connection would expire before it could be kept alive. A combination that
+# cannot work is refused at startup rather than quietly adjusted.
+# peer_keepalive_secs = 2
+# peer_idle_timeout_secs = 10
+
+# Per-peer authorization lives in trust.toml (sibling of this file),
+# not here. Use the `infermesh trust` subcommand to manage it. Example
+# trust.toml that locks down inbound relays:
+#
+#   default_allow = false
+#
+#   [[grants]]
+#   peer = "<64-hex public key>"
+#   models = ["llama*", "qwen3:8b"]
+#   rate_per_minute = 60
+#   note = "workstation"
+#
+# See docs/DEPLOYMENT.md for the full reference.
