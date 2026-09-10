@@ -107,7 +107,7 @@ windows-sys = { version = "0.61", features = [
 prometheus = { version = "0.14", default-features = false }
 
 # mDNS / DNS-SD for opt-in LAN peer discovery
-mdns-sd = "0.20"
+mdns-sd = "0.21"
 
 # Test utilities
 tempfile = "3"
