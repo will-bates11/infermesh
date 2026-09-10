@@ -359,6 +359,19 @@ pub struct RoutingConfig {
     /// broken peer from being chosen even if its lifetime stats look fine.
     #[serde(default = "default_recent_failure_penalty")]
     pub recent_failure_penalty_ms: u64,
+    /// Milliseconds added when a peer reports which models it currently holds
+    /// in memory and the requested one is not among them, so serving it means
+    /// loading from disk first. Peers that do not report residency at all are
+    /// never charged this. Set to 0 to ignore residency when routing.
+    #[serde(default = "default_cold_model_penalty")]
+    pub cold_model_penalty_ms: u64,
+    /// Milliseconds added when a peer reports resident models and none of them
+    /// have any bytes on an accelerator. A peer with nothing loaded is not
+    /// charged this: an idle GPU node reports no VRAM in use, which says
+    /// nothing about whether it has one. Set to 0 to ignore accelerators when
+    /// routing.
+    #[serde(default = "default_cpu_only_penalty")]
+    pub cpu_only_penalty_ms: u64,
 }
 
 fn default_active_request_penalty() -> u64 {
@@ -370,6 +383,12 @@ fn default_lifetime_failure_weight() -> u64 {
 fn default_recent_failure_penalty() -> u64 {
     500
 }
+fn default_cold_model_penalty() -> u64 {
+    5_000
+}
+fn default_cpu_only_penalty() -> u64 {
+    2_000
+}
 
 impl Default for RoutingConfig {
     fn default() -> Self {
@@ -377,6 +396,8 @@ impl Default for RoutingConfig {
             active_request_penalty_ms: default_active_request_penalty(),
             lifetime_failure_weight: default_lifetime_failure_weight(),
             recent_failure_penalty_ms: default_recent_failure_penalty(),
+            cold_model_penalty_ms: default_cold_model_penalty(),
+            cpu_only_penalty_ms: default_cpu_only_penalty(),
         }
     }
 }

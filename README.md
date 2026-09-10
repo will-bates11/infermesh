@@ -33,7 +33,7 @@ If your goal is "share the models my machines can each already run, across all o
 - **OpenAI-compatible API** - Drop-in replacement. Works with any client that speaks `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, or `/v1/models`.
 - **Peer-to-peer mesh** - No central server. Nodes discover each other via invite codes and communicate directly over QUIC.
 - **End-to-end encrypted** - Mutual TLS with Ed25519 identity keys. Each connection is cryptographically pinned to the peer's public key.
-- **Smart routing** - Requests are scored and routed to the best peer by latency, current load, and failure rate. Failed requests automatically retry on alternative peers.
+- **Smart routing** - Requests are scored and routed to the best peer by latency, current load, failure rate, and what each peer currently holds in memory: a peer with the model already resident, on an accelerator, is preferred over one that would have to load it from disk. Failed requests automatically retry on alternative peers.
 - **True streaming** - Token-by-token SSE streaming works through mesh relay, not buffered.
 - **Persistent mesh** - Peers are saved to disk and automatically reconnected on restart.
 - **Local-first** - Always tries local Ollama first. Routes to the mesh only when local can't serve the request: the model is not pulled locally, or the local backend is unreachable.

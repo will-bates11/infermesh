@@ -3,7 +3,9 @@ use crate::peer;
 use crate::peers_file::{PeersFile, SavedPeer};
 use crate::relay;
 use crate::transport;
-use infermesh_core::capability::{CapabilityMessage, ModelCapability, ReachableModel};
+use infermesh_core::capability::{
+    CapabilityMessage, ModelCapability, PeerResources, ReachableModel,
+};
 use infermesh_core::translate::models_match;
 use infermesh_crypto::certs::NodeCert;
 use infermesh_crypto::identity::NodeIdentity;
@@ -32,6 +34,55 @@ pub struct ConnectedPeer {
     pub public_key: [u8; 32],
     pub addr: SocketAddr,
     pub metrics: Arc<PeerMetrics>,
+}
+
+/// One connected peer as the status endpoints present it.
+///
+/// A struct rather than the tuple this used to be: it had reached six fields
+/// positionally, and residency adds two more that mean nothing without names.
+pub struct PeerStatus {
+    pub node_name: String,
+    pub addr: SocketAddr,
+    pub models: Vec<String>,
+    pub metrics: MetricsSnapshot,
+    /// The peer's measured score. Model-independent, so it carries no residency
+    /// penalty: whether a peer is warm is a fact about a particular model, not
+    /// about the peer.
+    pub routing_score: u64,
+    pub fingerprint: String,
+    /// Whether the peer reports an accelerator. `None` when it cannot say,
+    /// which includes a peer with nothing currently loaded.
+    pub accelerator: Option<bool>,
+    /// Models the peer currently holds in memory. Empty when it reports no
+    /// residency at all, which is not the same as reporting nothing loaded;
+    /// `accelerator` being `None` alongside an empty list is the tell.
+    pub loaded_models: Vec<String>,
+}
+
+/// Routing score for each peer, with peers that have never completed a request
+/// ranked at the median of those that have rather than at zero. See
+/// [`crate::metrics::effective_scores`].
+fn effective_scores(peers: &[ConnectedPeer], w: &ScoreWeights) -> Vec<u64> {
+    let metrics: Vec<Arc<PeerMetrics>> = peers.iter().map(|p| Arc::clone(&p.metrics)).collect();
+    crate::metrics::effective_scores(&metrics, w)
+}
+
+/// Order candidates best-first by effective score plus what we know about each
+/// peer's residency. The sort is stable, so the caller's shuffle still decides
+/// the order among equal scores.
+fn rank_by_score(peers: Vec<ConnectedPeer>, w: &ScoreWeights, model: &str) -> Vec<ConnectedPeer> {
+    let scores = effective_scores(&peers, w);
+    let mut paired: Vec<(u64, ConnectedPeer)> = scores
+        .into_iter()
+        .zip(peers)
+        .map(|(score, peer)| {
+            let penalty =
+                crate::metrics::residency_penalty(peer.capabilities.resources.as_ref(), model, w);
+            (score.saturating_add(penalty), peer)
+        })
+        .collect();
+    paired.sort_by_key(|(score, _)| *score);
+    paired.into_iter().map(|(_, peer)| peer).collect()
 }
 
 /// The mesh manager tracks peers and routes requests.
@@ -549,6 +600,10 @@ impl Mesh {
             // Filled in per send by `outbound_capabilities`, since what we can
             // reach depends on who is connected at that moment.
             reachable: Vec::new(),
+            // Populated by the capability refresh once the backend has been
+            // asked what it holds. None until then, which peers read as no
+            // information rather than as an empty backend.
+            resources: None,
         };
 
         let peers: Arc<RwLock<PeerTable>> = Arc::new(RwLock::new(Arc::new(HashMap::new())));
@@ -697,6 +752,25 @@ impl Mesh {
         let mut caps = self.our_capabilities.write().await;
         let changed = caps.models != models;
         caps.models = models;
+        changed
+    }
+
+    /// Update what we advertise about our backend's resident models.
+    ///
+    /// Returns true when it changed, on the same contract as
+    /// [`update_capabilities`](Self::update_capabilities). Residency moves on
+    /// its own as models load on demand and expire, so this changes more often
+    /// than the model list does, and each change costs one advertisement to
+    /// each peer. That is bounded by the capability refresh interval rather
+    /// than by request rate, so the traffic stays proportional to time, not to
+    /// load.
+    ///
+    /// `None` means the backend could not tell us, and is stored as such: it
+    /// must stay distinguishable from a backend that reported nothing loaded.
+    pub async fn update_resources(&self, resources: Option<PeerResources>) -> bool {
+        let mut caps = self.our_capabilities.write().await;
+        let changed = caps.resources != resources;
+        caps.resources = resources;
         changed
     }
 
@@ -1473,7 +1547,7 @@ impl Mesh {
         // Shuffle before stable-sort so equal scores are ordered randomly.
         candidates.shuffle(&mut rand::rng());
         let weights = &self.score_weights;
-        candidates.sort_by_key(|p| p.metrics.score_with_weights(weights));
+        candidates = rank_by_score(candidates, weights, model);
 
         // Fall back to peers that cannot serve the model themselves but can
         // reach it, appended after every direct candidate. Ordering matters:
@@ -1493,20 +1567,35 @@ impl Mesh {
             .cloned()
             .collect();
         indirect.shuffle(&mut rand::rng());
-        indirect.sort_by_key(|p| {
-            // Nearest first, then by score, so a two-hop route is not chosen
-            // over a one-hop one just because the far peer looks faster.
-            let hops = p
-                .capabilities
-                .reachable
-                .iter()
-                .filter(|r| models_match(&r.name, model))
-                .map(|r| r.hops)
-                .min()
-                .unwrap_or(u8::MAX);
-            (hops, p.metrics.score_with_weights(weights))
-        });
-        candidates.extend(indirect);
+        // Neutral score for unmeasured peers is taken within the indirect set
+        // rather than across both: indirect routes are appended after every
+        // direct one regardless, so the two sets never compete on score.
+        //
+        // No residency penalty here. What an intermediate peer holds in memory
+        // says nothing about the node further along that actually serves the
+        // model, so charging it for being cold would penalize the wrong
+        // machine.
+        let indirect_scores = effective_scores(&indirect, weights);
+        let mut ranked: Vec<((u8, u64), ConnectedPeer)> = indirect
+            .into_iter()
+            .zip(indirect_scores)
+            .map(|(p, score)| {
+                // Nearest first, then by score, so a two-hop route is not
+                // chosen over a one-hop one just because the far peer looks
+                // faster.
+                let hops = p
+                    .capabilities
+                    .reachable
+                    .iter()
+                    .filter(|r| models_match(&r.name, model))
+                    .map(|r| r.hops)
+                    .min()
+                    .unwrap_or(u8::MAX);
+                ((hops, score), p)
+            })
+            .collect();
+        ranked.sort_by_key(|(key, _)| *key);
+        candidates.extend(ranked.into_iter().map(|(_, p)| p));
         candidates
     }
 
@@ -1588,34 +1677,29 @@ impl Mesh {
     /// Get a snapshot of connected peers for status display. The trailing
     /// `String` is the peer's fingerprint (first 8 bytes of the public key,
     /// base58) so callers can address it for `remove_peer_by_fingerprint`.
-    pub async fn connected_peers(
-        &self,
-    ) -> Vec<(
-        String,
-        SocketAddr,
-        Vec<String>,
-        MetricsSnapshot,
-        u64,
-        String,
-    )> {
+    pub async fn connected_peers(&self) -> Vec<PeerStatus> {
         let peers = self.peers.read().await;
         peers
             .iter()
             .map(|(key, p)| {
-                let models: Vec<String> = p
-                    .capabilities
-                    .models
-                    .iter()
-                    .map(|m| m.name.clone())
-                    .collect();
-                (
-                    p.capabilities.node_name.clone(),
-                    p.addr,
-                    models,
-                    p.metrics.snapshot(),
-                    p.metrics.score_with_weights(&self.score_weights),
-                    bs58::encode(&key[..8]).into_string(),
-                )
+                let resources = p.capabilities.resources.as_ref();
+                PeerStatus {
+                    node_name: p.capabilities.node_name.clone(),
+                    addr: p.addr,
+                    models: p
+                        .capabilities
+                        .models
+                        .iter()
+                        .map(|m| m.name.clone())
+                        .collect(),
+                    metrics: p.metrics.snapshot(),
+                    routing_score: p.metrics.score_with_weights(&self.score_weights),
+                    fingerprint: bs58::encode(&key[..8]).into_string(),
+                    accelerator: resources.and_then(|r| r.accelerator()),
+                    loaded_models: resources
+                        .map(|r| r.loaded.iter().map(|m| m.name.clone()).collect())
+                        .unwrap_or_default(),
+                }
             })
             .collect()
     }

@@ -92,6 +92,18 @@ pub trait Backend: Send + Sync + 'static {
         None
     }
 
+    /// Models the backend currently holds in memory, and how much of each is
+    /// on an accelerator. Ollama exposes this via `/api/ps`; OpenAI-compatible
+    /// servers have no equivalent, so the default returns `None`.
+    ///
+    /// `None` means "cannot tell", which routing must not confuse with "nothing
+    /// loaded". Called on the capability refresh tick rather than per request:
+    /// residency changes on its own as models expire, so it is polled, but not
+    /// often enough to sit on the request path.
+    async fn loaded_models(&self) -> Option<crate::capability::PeerResources> {
+        None
+    }
+
     /// Provision a model on this backend, downloading it if necessary. Ollama
     /// supports this via `POST /api/pull`, which streams NDJSON progress
     /// lines (`{"status": ...}`, `{"total": ..., "completed": ...}`); the

@@ -35,6 +35,14 @@ pub struct PeerStatusEntry {
     pub model_count: usize,
     pub routing_score: u64,
     pub metrics: MetricsSnapshot,
+    /// Whether the peer reports an accelerator. Null when it cannot say: an
+    /// older peer, a backend with no such notion, or a node with nothing
+    /// currently loaded. Null is not "no GPU".
+    pub accelerator: Option<bool>,
+    /// Models the peer currently holds in memory, so a request for one of them
+    /// starts generating instead of waiting on a load. Empty when the peer
+    /// reports no residency at all.
+    pub loaded_models: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -55,20 +63,20 @@ pub async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
             let peer_count = connected.len();
             let total_mesh_requests: u64 = connected
                 .iter()
-                .map(|(_, _, _, m, _, _)| m.successes + m.failures)
+                .map(|p| p.metrics.successes + p.metrics.failures)
                 .sum();
             let peers: Vec<PeerStatusEntry> = connected
                 .iter()
-                .map(
-                    |(name, addr, models, metrics, score, fingerprint)| PeerStatusEntry {
-                        node_name: name.clone(),
-                        addr: addr.to_string(),
-                        fingerprint: fingerprint.clone(),
-                        model_count: models.len(),
-                        routing_score: *score,
-                        metrics: metrics.clone(),
-                    },
-                )
+                .map(|p| PeerStatusEntry {
+                    node_name: p.node_name.clone(),
+                    addr: p.addr.to_string(),
+                    fingerprint: p.fingerprint.clone(),
+                    model_count: p.models.len(),
+                    routing_score: p.routing_score,
+                    metrics: p.metrics.clone(),
+                    accelerator: p.accelerator,
+                    loaded_models: p.loaded_models.clone(),
+                })
                 .collect();
 
             let mesh_models: Vec<MeshModelEntry> = mesh

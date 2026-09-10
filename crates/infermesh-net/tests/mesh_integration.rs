@@ -74,7 +74,7 @@ async fn test_two_node_capability_exchange() {
     assert_eq!(mesh1.peer_count().await, 1);
 
     let peers = mesh2.connected_peers().await;
-    assert_eq!(peers[0].0, "node1");
+    assert_eq!(peers[0].node_name, "node1");
 }
 
 #[tokio::test]
@@ -309,7 +309,7 @@ async fn test_mesh3r_invite_redeems_via_rendezvous() {
         .connected_peers()
         .await
         .into_iter()
-        .map(|(name, _, _, _, _, _)| name)
+        .map(|p| p.node_name)
         .collect();
     assert!(names.iter().any(|n| n == "target"));
 }

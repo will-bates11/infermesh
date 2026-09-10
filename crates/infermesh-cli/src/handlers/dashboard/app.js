@@ -706,6 +706,20 @@
         } },
       { label: 'Models', num: true, hide: true, skip: manage,
         cell: function (p) { return num(p.model_count); } },
+      // Residency and accelerator are only known for peers whose backend
+      // reports them. A peer that cannot say is shown as unknown rather than
+      // as CPU-only, matching how routing reads it.
+      { label: 'Loaded', hide: true, skip: manage, cell: function (p) {
+          var loaded = p.loaded_models || [];
+          var acc = p.accelerator === true ? '<span class="tag ok" title="Some model is resident on an accelerator">GPU</span>'
+            : (p.accelerator === false ? '<span class="tag warn" title="Models are resident, none on an accelerator">CPU</span>'
+            : '<span class="tag" title="This peer does not report residency">unknown</span>');
+          if (!loaded.length) {
+            return acc + ' <span style="color:var(--muted)">nothing loaded</span>';
+          }
+          return acc + ' <span class="mono" title="' + esc(loaded.join(', ')) +
+            '">' + esc(loaded.length === 1 ? loaded[0] : loaded.length + ' resident') + '</span>';
+        } },
       { label: 'Routing', hide: true, skip: manage, cell: function (p) {
           var w = worst === best ? 100 : Math.max(8, 100 * (1 - (p.routing_score - best) / (worst - best)));
           return '<div class="meter-wrap" title="Lower score routes first">' +
