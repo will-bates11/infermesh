@@ -1,17 +1,17 @@
-# MeshGPU
+# InferMesh
 
-[![CI](https://github.com/will-bates11/meshgpu/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/will-bates11/meshgpu/actions/workflows/ci.yml)
-[![MSRV](https://img.shields.io/badge/MSRV-1.88-orange.svg)](https://github.com/will-bates11/meshgpu/blob/main/Cargo.toml)
+[![CI](https://github.com/will-bates11/infermesh/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/will-bates11/infermesh/actions/workflows/ci.yml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.88-orange.svg)](https://github.com/will-bates11/infermesh/blob/main/Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **Peer-to-peer mesh that routes LLM requests across your machines behind one OpenAI-compatible API.**
 
-MeshGPU puts the models running on all your machines behind a single OpenAI-compatible endpoint. Any application that speaks the OpenAI API can point at MeshGPU and reach a model on whichever machine in the mesh can serve it; each request is routed as a whole to the best available peer - no central server, no cloud, no external API keys. It routes whole requests to one machine at a time; it does not combine several machines' compute on a single request (see [What MeshGPU is (and isn't)](#what-meshgpu-is-and-isnt)).
+InferMesh puts the models running on all your machines behind a single OpenAI-compatible endpoint. Any application that speaks the OpenAI API can point at InferMesh and reach a model on whichever machine in the mesh can serve it; each request is routed as a whole to the best available peer - no central server, no cloud, no external API keys. It routes whole requests to one machine at a time; it does not combine several machines' compute on a single request (see [What InferMesh is (and isn't)](#what-infermesh-is-and-isnt)).
 
 ```
 +-----------------------+         QUIC/mTLS          +-----------------------+
 |  Machine A            |<-------------------------->|  Machine B            |
-|  meshgpu :8080        |   Ed25519 peer identity    |  meshgpu :8081        |
+|  infermesh :8080        |   Ed25519 peer identity    |  infermesh :8081        |
 |  Ollama -> llama3.2   |   encrypted + pinned       |  Ollama -> mistral    |
 +-----------------------+                            +-----------------------+
         ^                                                     ^
@@ -20,13 +20,13 @@ MeshGPU puts the models running on all your machines behind a single OpenAI-comp
    Open WebUI, Continue, etc.
 ```
 
-## What MeshGPU is (and isn't)
+## What InferMesh is (and isn't)
 
-MeshGPU is a **request-level router across your own machines**. It sends each whole request to the best peer that can serve the requested model, behind a single OpenAI-compatible endpoint, over a secure peer-to-peer transport. It can traverse common (cone) NATs without port forwarding via a built-in rendezvous / hole-punch path; symmetric NAT still needs WireGuard (see [Cross-network deployment](#cross-network-deployment)).
+InferMesh is a **request-level router across your own machines**. It sends each whole request to the best peer that can serve the requested model, behind a single OpenAI-compatible endpoint, over a secure peer-to-peer transport. It can traverse common (cone) NATs without port forwarding via a built-in rendezvous / hole-punch path; symmetric NAT still needs WireGuard (see [Cross-network deployment](#cross-network-deployment)).
 
 It is **not** a model-sharding system. It does not split one model's tensors across several machines (the approach of exo, llama.cpp RPC, or Petals). The practical consequence: the mesh can serve any model that fits on at least one peer and routes each request to the best such peer, but it cannot run a model larger than your single biggest machine.
 
-If your goal is "share the models my machines can each already run, across all of them, securely," that is the sweet spot. If your goal is "combine several small GPUs to run one model none of them can hold alone," MeshGPU is not that tool.
+If your goal is "share the models my machines can each already run, across all of them, securely," that is the sweet spot. If your goal is "combine several small GPUs to run one model none of them can hold alone," InferMesh is not that tool.
 
 ## Features
 
@@ -53,17 +53,17 @@ If your goal is "share the models my machines can each already run, across all o
 cargo build --release
 ```
 
-The binary is at `target/release/meshgpu` (or `meshgpu.exe` on Windows).
+The binary is at `target/release/infermesh` (or `infermesh.exe` on Windows).
 
 ### Install
 
-To put `meshgpu` on your `PATH`:
+To put `infermesh` on your `PATH`:
 
 ```bash
-cargo install --path crates/meshgpu-cli
+cargo install --path crates/infermesh-cli
 ```
 
-This builds the release binary and copies it to `~/.cargo/bin/meshgpu`.
+This builds the release binary and copies it to `~/.cargo/bin/infermesh`.
 
 ### Docker
 
@@ -71,27 +71,27 @@ Build and run a node in a container. The image auto-generates a node identity
 on first start, so a single command gets you a running proxy:
 
 ```bash
-docker build -t meshgpu .
+docker build -t infermesh .
 docker run --rm -p 8080:8080 -p 9990:9990/udp \
-  -v meshgpu-data:/home/meshgpu/.meshgpu \
-  meshgpu start --host 0.0.0.0 --ollama-url http://host.docker.internal:11434
+  -v infermesh-data:/home/infermesh/.infermesh \
+  infermesh start --host 0.0.0.0 --ollama-url http://host.docker.internal:11434
 ```
 
 Or with Compose (`docker compose up --build`), which wires the ports, a
-persistent volume for `~/.meshgpu`, and `host.docker.internal` for reaching an
+persistent volume for `~/.infermesh`, and `host.docker.internal` for reaching an
 Ollama backend on the host. See [`docker-compose.yml`](docker-compose.yml).
 
-Mount a volume at `/home/meshgpu/.meshgpu` to persist the identity, saved
+Mount a volume at `/home/infermesh/.infermesh` to persist the identity, saved
 peers, and trust policy across restarts. The QUIC mesh port (`9990`) is UDP.
 
 ### Single node (local proxy only)
 
 ```bash
 # Initialize node identity
-meshgpu init
+infermesh init
 
 # Start the proxy
-meshgpu start
+infermesh start
 
 # Use it
 curl http://localhost:8080/v1/models
@@ -104,16 +104,16 @@ curl http://localhost:8080/v1/chat/completions \
 
 ```bash
 # === Machine A ===
-meshgpu init --name "machine-a"
-meshgpu start --port 8080 --mesh-port 9990
+infermesh init --name "machine-a"
+infermesh start --port 8080 --mesh-port 9990
 
 # Create an invite code (valid for 1 hour by default; use --expires-hours to extend)
-meshgpu invite create --addr <machine-a-ip>:9990
+infermesh invite create --addr <machine-a-ip>:9990
 # Output: mesh3-Kne5ccS5LdR5FT...
 
 # === Machine B ===
-meshgpu init --name "machine-b"
-meshgpu start --port 8081 --mesh-port 9991 --connect "mesh3-Kne5ccS5LdR5FT..."
+infermesh init --name "machine-b"
+infermesh start --port 8081 --mesh-port 9991 --connect "mesh3-Kne5ccS5LdR5FT..."
 
 # Now Machine B can access Machine A's models (and vice versa)
 curl http://localhost:8081/v1/models
@@ -123,7 +123,7 @@ curl http://localhost:8081/v1/models
 ### Check mesh status
 
 ```bash
-meshgpu status --port 8080
+infermesh status --port 8080
 ```
 
 ```json
@@ -160,10 +160,10 @@ Global flags available on all subcommands:
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--data-dir` | `~/.meshgpu` | Directory for identity and peer data |
+| `--data-dir` | `~/.infermesh` | Directory for identity and peer data |
 | `--debug` | off | Enable debug-level log output |
 
-### `meshgpu init`
+### `infermesh init`
 
 Generate a node identity (Ed25519 keypair). Run once before starting.
 
@@ -173,7 +173,7 @@ Generate a node identity (Ed25519 keypair). Run once before starting.
 | `--rotate` | Replace the existing identity with a new one. The previous key is renamed to `identity.key.bak`. Requires `--yes`. Every peer that already trusts this node will need to re-add the new fingerprint. |
 | `--yes` | Confirms a destructive operation. Required with `--rotate`. |
 
-### `meshgpu start`
+### `infermesh start`
 
 Start the full daemon: HTTP proxy + mesh listener.
 
@@ -189,7 +189,7 @@ Start the full daemon: HTTP proxy + mesh listener.
 | `--rendezvous` | *(none)* | Register this node with a rendezvous (a direct invite code) so other peers can discover it by public key. The node connects, registers, and re-registers in the background to stay findable. The rendezvous must run with `--enable-directory`. |
 | `--lan-discovery` | off | Discover and auto-connect to peers on the local network via mDNS (zero-config same-LAN onboarding). Peers are admitted through the normal trust model (TOFU unless `--no-tofu`). See [docs/NETWORKING.md](docs/NETWORKING.md#zero-config-lan-auto-discovery-mdns). |
 
-### `meshgpu proxy`
+### `infermesh proxy`
 
 Start HTTP proxy only (no mesh networking).
 
@@ -199,7 +199,7 @@ Start HTTP proxy only (no mesh networking).
 | `--host` | `127.0.0.1` | HTTP proxy bind address |
 | `--ollama-url` | `http://localhost:11434` | Ollama server URL |
 
-### `meshgpu invite create`
+### `infermesh invite create`
 
 Generate an invite code for other nodes to connect.
 
@@ -212,14 +212,14 @@ Generate an invite code for other nodes to connect.
 For LAN use, set `--addr` to your machine's LAN IP:
 
 ```bash
-meshgpu invite create --addr 192.168.1.100:9990
+infermesh invite create --addr 192.168.1.100:9990
 ```
 
-### `meshgpu invite accept <CODE>`
+### `infermesh invite accept <CODE>`
 
 Test-connect to a peer using an invite code (one-shot, not persistent).
 
-### `meshgpu models`
+### `infermesh models`
 
 List the models you can actually use: the ones this node serves, plus the ones
 reachable through mesh peers.
@@ -255,13 +255,13 @@ than presenting a local subset as the whole picture.
 mesh at all, and `[]` when a daemon answered and no mesh models are reachable.
 `source` is `"daemon"` or `"backend"`.
 
-### `meshgpu models pull <MODEL>`
+### `infermesh models pull <MODEL>`
 
-Ask a mesh peer to download/warm a model, streaming its pull progress. Runs through a local daemon (`meshgpu start`), which relays the pull to the peer over the mesh. The peer gates the request through its trust policy.
+Ask a mesh peer to download/warm a model, streaming its pull progress. Runs through a local daemon (`infermesh start`), which relays the pull to the peer over the mesh. The peer gates the request through its trust policy.
 
 ```bash
-meshgpu models pull qwen2.5-coder --peer workshop-box
-meshgpu models pull llama3.1:8b --anywhere
+infermesh models pull qwen2.5-coder --peer workshop-box
+infermesh models pull llama3.1:8b --anywhere
 ```
 
 | Flag | Default | Description |
@@ -272,7 +272,7 @@ meshgpu models pull llama3.1:8b --anywhere
 | `--port` | `8080` | Local daemon port |
 | `--api-key` | (none) | API key to present if the daemon has auth configured |
 
-### `meshgpu status`
+### `infermesh status`
 
 Query a running daemon's mesh state.
 
@@ -289,21 +289,21 @@ alone did not use to select one: they queried `127.0.0.1:8080` whatever
 directory you named, which on a host running several nodes meant a well-formed
 answer about the wrong node.
 
-`meshgpu start` (and `meshgpu proxy`) now record their listening address in
+`infermesh start` (and `infermesh proxy`) now record their listening address in
 `daemon.json` inside the data directory, and these commands read it back:
 
 ```bash
-meshgpu --data-dir ./node-b status     # queries node-b, wherever it is listening
-meshgpu --data-dir ./node-b models     # node-b's local models, and its mesh
+infermesh --data-dir ./node-b status     # queries node-b, wherever it is listening
+infermesh --data-dir ./node-b models     # node-b's local models, and its mesh
 ```
 
 Resolution order is the explicit flag, then the record, then `[proxy]` in
-`meshgpu.toml`. Passing `--host` or `--port` still pins the address exactly as
+`infermesh.toml`. Passing `--host` or `--port` still pins the address exactly as
 before. If a command falls back to config and the node that answers is not the
 one the data directory belongs to, it says so instead of letting the answer
 pass as correct.
 
-### `meshgpu peers list`
+### `infermesh peers list`
 
 List saved peers from `peers.json`.
 
@@ -311,12 +311,12 @@ List saved peers from `peers.json`.
 |------|-------------|
 | `--json` | Emit machine-readable JSON instead of a human-formatted list |
 
-### `meshgpu peers add <INVITE>`
+### `infermesh peers add <INVITE>`
 
 Connect a running daemon to a new peer by invite, without a restart. The daemon dials and persists the peer just like `start --connect`, so there is no need to bounce a live node to grow the mesh.
 
 ```bash
-meshgpu peers add mesh3-...
+infermesh peers add mesh3-...
 ```
 
 | Flag | Default | Description |
@@ -325,11 +325,11 @@ meshgpu peers add mesh3-...
 | `--port` | `8080` | Local daemon port |
 | `--api-key` | (none) | API key to present if the daemon has auth configured |
 
-### `meshgpu peers remove <FINGERPRINT>`
+### `infermesh peers remove <FINGERPRINT>`
 
 Remove a saved peer by fingerprint.
 
-### `meshgpu trust`
+### `infermesh trust`
 
 Manage per-peer authorization for inbound relay requests, persisted to
 `trust.toml` in the data directory. By default any connected peer may use any
@@ -347,31 +347,31 @@ for the full model.
 
 ```bash
 # Allow one peer to use only llama models, capped at 60 requests/minute
-meshgpu trust add <peer-hex> --model "llama*" --rate 60
+infermesh trust add <peer-hex> --model "llama*" --rate 60
 
 # Refuse everyone without an explicit grant
-meshgpu trust default --deny
+infermesh trust default --deny
 ```
 
-### `meshgpu completions <SHELL>`
+### `infermesh completions <SHELL>`
 
 Print shell completions to stdout. Supported shells: `bash`, `zsh`, `fish`, `powershell`, `elvish`.
 
 ```bash
 # Bash
-meshgpu completions bash > /etc/bash_completion.d/meshgpu
+infermesh completions bash > /etc/bash_completion.d/infermesh
 
 # Zsh
-meshgpu completions zsh > "${fpath[1]}/_meshgpu"
+infermesh completions zsh > "${fpath[1]}/_infermesh"
 
 # Fish
-meshgpu completions fish > ~/.config/fish/completions/meshgpu.fish
+infermesh completions fish > ~/.config/fish/completions/infermesh.fish
 ```
 
-### `meshgpu self-update`
+### `infermesh self-update`
 
 Download the latest released binary for this platform from the
-[Releases page](https://github.com/will-bates11/meshgpu/releases),
+[Releases page](https://github.com/will-bates11/infermesh/releases),
 verify its sha256 (transit integrity) **and its Ed25519 signature against
 the public key embedded in the binary** (authenticity), then replace the
 running executable in place.
@@ -381,7 +381,7 @@ running executable in place.
 | `--check` | Report whether an update is available without installing it. |
 
 The release workflow publishes human-friendly archives (`.tar.gz` /
-`.zip`), raw binaries (`meshgpu-linux-x86_64` etc.), and a detached
+`.zip`), raw binaries (`infermesh-linux-x86_64` etc.), and a detached
 `.sig` signature for each raw binary. Self-update uses the raw binaries so
 it never has to unpack archives. Restart any running daemon after updating
 to pick up the new code.
@@ -389,16 +389,16 @@ to pick up the new code.
 Self-update **fails closed**: a build with no embedded release public key
 (the default for source builds) refuses to install rather than trust an
 unverifiable download. See `RELEASE_PUBLIC_KEY_HEX` in
-`crates/meshgpu-cli/src/self_update.rs` for how to provision release
+`crates/infermesh-cli/src/self_update.rs` for how to provision release
 signing.
 
-### `meshgpu --version`
+### `infermesh --version`
 
 Print the version and exit.
 
 ## API Reference
 
-MeshGPU exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for the full reference.
+InferMesh exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for the full reference.
 
 ### Endpoints
 
@@ -407,7 +407,7 @@ MeshGPU exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for the
 | `GET` | `/health` | Health check (returns `"ok"`) |
 | `GET` | `/metrics` | Prometheus metrics (needs the API key when one is configured; see `[metrics] require_auth`) |
 | `GET` | `/dashboard` | Self-contained web console (chat, mesh health, settings) |
-| `GET` | `/v1/models` | List available models (local + mesh), each with a `meshgpu` catalog extension |
+| `GET` | `/v1/models` | List available models (local + mesh), each with a `infermesh` catalog extension |
 | `POST` | `/v1/chat/completions` | Chat completion (streaming and non-streaming) |
 | `POST` | `/v1/completions` | Text completion (streaming and non-streaming) |
 | `POST` | `/v1/embeddings` | Generate embeddings (served locally; falls back to mesh peers when the model is not available locally or the local backend is unreachable) |
@@ -418,11 +418,11 @@ MeshGPU exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for the
 | `GET` / `POST` | `/v1/trust` | View or edit the per-peer trust policy (hot-reloaded) |
 | `GET` | `/v1/status` | Mesh status, peer list, routing metrics |
 
-Each `/v1/models` entry carries a `meshgpu` extension (ignored by plain OpenAI clients) describing which nodes can serve the model and its aggregated metadata, so a client can see the whole fleet's coverage and pick by capability:
+Each `/v1/models` entry carries a `infermesh` extension (ignored by plain OpenAI clients) describing which nodes can serve the model and its aggregated metadata, so a client can see the whole fleet's coverage and pick by capability:
 
 ```json
 { "id": "llava:7b", "object": "model", "owned_by": "ollama",
-  "meshgpu": { "providers": ["local", "mesh:studio-box"],
+  "infermesh": { "providers": ["local", "mesh:studio-box"],
                "parameter_size": "7B", "family": "llava", "capabilities": ["vision"],
                "context_length": 4096 } }
 ```
@@ -471,7 +471,7 @@ and a colocated server, two offices), you have two options.
   STUN/ICE-free fix.
 - **WireGuard.** For symmetric NAT, stable addressing across changing
   ISP-assigned IPs, or keeping the mesh port off the public internet
-  entirely, run WireGuard between the nodes and bind MeshGPU to the
+  entirely, run WireGuard between the nodes and bind InferMesh to the
   WireGuard addresses.
 
 The full recipe for both, with example configs, is in
@@ -485,15 +485,15 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a detailed system design do
 
 ```
 crates/
-  meshgpu-cli/      CLI binary, HTTP server, request handlers
-  meshgpu-core/     Shared types, Ollama client, API translation
-  meshgpu-crypto/   Ed25519 identity, TLS certificates, invite codes
-  meshgpu-net/      QUIC transport, mesh management, relay protocol
+  infermesh-cli/      CLI binary, HTTP server, request handlers
+  infermesh-core/     Shared types, Ollama client, API translation
+  infermesh-crypto/   Ed25519 identity, TLS certificates, invite codes
+  infermesh-net/      QUIC transport, mesh management, relay protocol
 ```
 
 ### How routing works
 
-1. Client sends a request to the local MeshGPU proxy.
+1. Client sends a request to the local InferMesh proxy.
 2. Proxy tries the local Ollama instance first.
 3. If local can't serve it (model not pulled, or the local backend is unreachable), it queries the mesh for peers that have the model.
 4. Peers are ranked by routing score: `latency + (active_load * 200) + lifetime_failure_penalty + (consecutive_failures * 500)` (weights configurable in `[mesh]`).
@@ -503,7 +503,7 @@ crates/
 
 ## Configuration
 
-MeshGPU can be configured via CLI flags (recommended) or a TOML config file at `~/.meshgpu/meshgpu.toml`. See `meshgpu.toml.example` for all options.
+InferMesh can be configured via CLI flags (recommended) or a TOML config file at `~/.infermesh/infermesh.toml`. See `infermesh.toml.example` for all options.
 
 ```toml
 [proxy]
@@ -522,14 +522,14 @@ port = 9990
 
 ### Data directory
 
-All persistent state is stored in `~/.meshgpu/` (configurable with `--data-dir`):
+All persistent state is stored in `~/.infermesh/` (configurable with `--data-dir`):
 
 ```
-~/.meshgpu/
+~/.infermesh/
   identity.key     # 32-byte Ed25519 secret key (mode 0o600 on Unix)
-  node_name.txt    # Display name (written by meshgpu init --name)
+  node_name.txt    # Display name (written by infermesh init --name)
   peers.json       # Saved peer connections for auto-reconnect
-  meshgpu.toml     # Optional config file
+  infermesh.toml     # Optional config file
 ```
 
 ## Security
@@ -577,18 +577,18 @@ cargo build --release
 
 ## Prebuilt Binaries
 
-Each tagged release produces binaries for Linux (x86_64), macOS (x86_64 and aarch64), and Windows (x86_64). The raw binaries are signed with the project's Ed25519 release key, which `meshgpu self-update` verifies. Pull the latest from the [Releases page](https://github.com/will-bates11/meshgpu/releases) or grab a specific version:
+Each tagged release produces binaries for Linux (x86_64), macOS (x86_64 and aarch64), and Windows (x86_64). The raw binaries are signed with the project's Ed25519 release key, which `infermesh self-update` verifies. Pull the latest from the [Releases page](https://github.com/will-bates11/infermesh/releases) or grab a specific version:
 
 ```bash
-curl -L -o meshgpu.tar.gz \
-  https://github.com/will-bates11/meshgpu/releases/latest/download/meshgpu-linux-x86_64.tar.gz
-tar -xzf meshgpu.tar.gz
-./meshgpu --version
+curl -L -o infermesh.tar.gz \
+  https://github.com/will-bates11/infermesh/releases/latest/download/infermesh-linux-x86_64.tar.gz
+tar -xzf infermesh.tar.gz
+./infermesh --version
 ```
 
-A `.sha256` companion file is uploaded alongside each archive for integrity checking, and each raw binary additionally ships a detached `.sig` Ed25519 signature for authenticity (used by `meshgpu self-update`).
+A `.sha256` companion file is uploaded alongside each archive for integrity checking, and each raw binary additionally ships a detached `.sig` Ed25519 signature for authenticity (used by `infermesh self-update`).
 
-To cut a new release, push a `v*.*.*` tag and the `release.yml` workflow does the rest. Signing requires the `MESHGPU_RELEASE_SIGNING_KEY` repository secret; the release fails closed if it is unset.
+To cut a new release, push a `v*.*.*` tag and the `release.yml` workflow does the rest. Signing requires the `INFERMESH_RELEASE_SIGNING_KEY` repository secret; the release fails closed if it is unset.
 
 ## Benchmarks
 
@@ -596,13 +596,13 @@ The repo carries `criterion` benchmarks for the hot paths the recent perf work t
 
 ```bash
 # Routing scorer (called per-peer per-request)
-cargo bench -p meshgpu-net --bench routing_score
+cargo bench -p infermesh-net --bench routing_score
 
 # NDJSON line splitter (4x duplicated streaming inner loop)
-cargo bench -p meshgpu --bench ndjson_lines
+cargo bench -p infermesh --bench ndjson_lines
 
 # Self-signed cert reconstruction (per-connection cost before the cache)
-cargo bench -p meshgpu-crypto --bench node_cert
+cargo bench -p infermesh-crypto --bench node_cert
 ```
 
 The `node_cert` bench specifically demonstrates the gap between regenerating the cert via rcgen (the old per-connection cost) and reading it from the cached DER bytes (the current path).

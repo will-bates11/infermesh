@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-MeshGPU is currently in early development (v0.x). Security fixes are applied to the latest release only.
+InferMesh is currently in early development (v0.x). Security fixes are applied to the latest release only.
 
 | Version | Supported |
 |---------|-----------|
@@ -29,4 +29,4 @@ You will receive an acknowledgment within 72 hours. If you do not hear back with
 
 ## Scope
 
-Please review [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for a description of what is and is not in scope for MeshGPU's security model before reporting.
+Please review [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for a description of what is and is not in scope for InferMesh's security model before reporting.

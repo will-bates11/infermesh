@@ -1,6 +1,6 @@
 name: Release
 
-# Builds the meshgpu CLI for Linux, macOS, and Windows whenever a tag of
+# Builds the infermesh CLI for Linux, macOS, and Windows whenever a tag of
 # the form vX.Y.Z is pushed, signs the raw binaries with the project's
 # Ed25519 release key, then attaches everything to the GitHub Release. To
 # cut a release:
@@ -8,10 +8,10 @@ name: Release
 #   git tag v0.1.0
 #   git push origin v0.1.0
 #
-# Signing requires the `MESHGPU_RELEASE_SIGNING_KEY` repository secret (an
+# Signing requires the `INFERMESH_RELEASE_SIGNING_KEY` repository secret (an
 # Ed25519 private key in PEM form). The matching public key must be embedded
-# in the binary via RELEASE_PUBLIC_KEY_HEX in crates/meshgpu-cli/src/self_update.rs
-# so `meshgpu self-update` can verify downloads. Without the secret the
+# in the binary via RELEASE_PUBLIC_KEY_HEX in crates/infermesh-cli/src/self_update.rs
+# so `infermesh self-update` can verify downloads. Without the secret the
 # release job fails closed rather than publishing unsigned binaries.
 #
 # Third-party actions are pinned to commit SHAs (with a version comment);
@@ -36,24 +36,24 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact: meshgpu
-            raw_asset: meshgpu-linux-x86_64
-            archive_asset: meshgpu-linux-x86_64.tar.gz
+            artifact: infermesh
+            raw_asset: infermesh-linux-x86_64
+            archive_asset: infermesh-linux-x86_64.tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
-            artifact: meshgpu
-            raw_asset: meshgpu-macos-aarch64
-            archive_asset: meshgpu-macos-aarch64.tar.gz
+            artifact: infermesh
+            raw_asset: infermesh-macos-aarch64
+            archive_asset: infermesh-macos-aarch64.tar.gz
           - os: macos-13
             target: x86_64-apple-darwin
-            artifact: meshgpu
-            raw_asset: meshgpu-macos-x86_64
-            archive_asset: meshgpu-macos-x86_64.tar.gz
+            artifact: infermesh
+            raw_asset: infermesh-macos-x86_64
+            archive_asset: infermesh-macos-x86_64.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: meshgpu.exe
-            raw_asset: meshgpu-windows-x86_64.exe
-            archive_asset: meshgpu-windows-x86_64.zip
+            artifact: infermesh.exe
+            raw_asset: infermesh-windows-x86_64.exe
+            archive_asset: infermesh-windows-x86_64.zip
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,20 +74,20 @@ jobs:
           key: ${{ runner.os }}-release-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }} --bin meshgpu
+        run: cargo build --release --target ${{ matrix.target }} --bin infermesh
 
       - name: Package (Unix)
         if: matrix.os != 'windows-latest'
         shell: bash
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/${{ matrix.artifact }} dist/meshgpu
+          cp target/${{ matrix.target }}/release/${{ matrix.artifact }} dist/infermesh
           cp README.md LICENSE dist/
           # Archive form: convenient for humans (binary + docs).
           tar -czf ${{ matrix.archive_asset }} -C dist .
           shasum -a 256 ${{ matrix.archive_asset }} > ${{ matrix.archive_asset }}.sha256
-          # Raw binary form: what `meshgpu self-update` downloads.
-          cp dist/meshgpu ${{ matrix.raw_asset }}
+          # Raw binary form: what `infermesh self-update` downloads.
+          cp dist/infermesh ${{ matrix.raw_asset }}
           shasum -a 256 ${{ matrix.raw_asset }} > ${{ matrix.raw_asset }}.sha256
 
       - name: Package (Windows)
@@ -95,12 +95,12 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/${{ matrix.artifact }} dist/meshgpu.exe
+          Copy-Item target/${{ matrix.target }}/release/${{ matrix.artifact }} dist/infermesh.exe
           Copy-Item README.md, LICENSE dist/
           Compress-Archive -Path dist/* -DestinationPath ${{ matrix.archive_asset }}
           (Get-FileHash -Algorithm SHA256 ${{ matrix.archive_asset }}).Hash + "  " + "${{ matrix.archive_asset }}" `
             | Out-File -Encoding ascii ${{ matrix.archive_asset }}.sha256
-          Copy-Item dist/meshgpu.exe ${{ matrix.raw_asset }}
+          Copy-Item dist/infermesh.exe ${{ matrix.raw_asset }}
           (Get-FileHash -Algorithm SHA256 ${{ matrix.raw_asset }}).Hash + "  " + "${{ matrix.raw_asset }}" `
             | Out-File -Encoding ascii ${{ matrix.raw_asset }}.sha256
 
@@ -130,22 +130,22 @@ jobs:
 
       - name: Sign raw binaries (Ed25519)
         env:
-          SIGNING_KEY: ${{ secrets.MESHGPU_RELEASE_SIGNING_KEY }}
+          SIGNING_KEY: ${{ secrets.INFERMESH_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           if [ -z "${SIGNING_KEY:-}" ]; then
-            echo "::error::MESHGPU_RELEASE_SIGNING_KEY is not set; refusing to publish an unsigned release."
+            echo "::error::INFERMESH_RELEASE_SIGNING_KEY is not set; refusing to publish an unsigned release."
             exit 1
           fi
           # Keep the private key out of the artifacts dir so it can never be
           # published with the release.
-          key="${RUNNER_TEMP}/meshgpu-release.pem"
+          key="${RUNNER_TEMP}/infermesh-release.pem"
           printf '%s\n' "${SIGNING_KEY}" > "$key"
-          for raw in meshgpu-linux-x86_64 meshgpu-macos-aarch64 meshgpu-macos-x86_64 meshgpu-windows-x86_64.exe; do
+          for raw in infermesh-linux-x86_64 infermesh-macos-aarch64 infermesh-macos-x86_64 infermesh-windows-x86_64.exe; do
             f="artifacts/${raw}"
             [ -f "$f" ] || { echo "::error::missing artifact ${f}"; exit 1; }
             # Ed25519 is PureEdDSA: -rawin signs the whole file, producing a
-            # detached 64-byte signature that `meshgpu self-update` verifies.
+            # detached 64-byte signature that `infermesh self-update` verifies.
             openssl pkeyutl -sign -inkey "$key" -rawin -in "$f" -out "${f}.sig"
             sz=$(wc -c < "${f}.sig")
             [ "$sz" -eq 64 ] || { echo "::error::unexpected signature size ${sz} for ${raw}"; exit 1; }
@@ -155,11 +155,11 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         with:
-          files: artifacts/meshgpu-*
+          files: artifacts/infermesh-*
           generate_release_notes: true
           draft: false
           # A suffixed tag (e.g. v0.2.0-rc1) is a pre-release. GitHub excludes
-          # pre-releases from /releases/latest, which is what `meshgpu
+          # pre-releases from /releases/latest, which is what `infermesh
           # self-update` queries, so an rc is published but never auto-installed
           # onto users tracking stable releases.
           prerelease: ${{ contains(github.ref_name, '-') }}

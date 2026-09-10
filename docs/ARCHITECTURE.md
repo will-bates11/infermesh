@@ -1,12 +1,12 @@
-# MeshGPU Architecture
+# InferMesh Architecture
 
-This document describes the internal architecture of MeshGPU for contributors and anyone interested in how the system works.
+This document describes the internal architecture of InferMesh for contributors and anyone interested in how the system works.
 
 ---
 
 ## System Overview
 
-MeshGPU is a peer-to-peer system where each node runs:
+InferMesh is a peer-to-peer system where each node runs:
 
 1. **HTTP Proxy**: An axum web server exposing the OpenAI-compatible API
 2. **QUIC Mesh Listener**: A Quinn QUIC endpoint for peer-to-peer communication
@@ -14,7 +14,7 @@ MeshGPU is a peer-to-peer system where each node runs:
 
 ```
                     ┌──────────────────────────────────────────────┐
-                    │                 MeshGPU Node                 │
+                    │                 InferMesh Node                 │
                     │                                              │
    HTTP Clients ──► │  ┌──────────┐    ┌───────────┐              │
                     │  │  axum    │───►│  Ollama   │ (local)      │
@@ -43,7 +43,7 @@ MeshGPU is a peer-to-peer system where each node runs:
 
 The project is a Cargo workspace with four crates, each with a clear responsibility:
 
-### `meshgpu-core`
+### `infermesh-core`
 
 Shared types and client code with no networking logic.
 
@@ -57,7 +57,7 @@ Shared types and client code with no networking logic.
 | `peer_types.rs` | `PeerInfo`, `PeerStatus` enums |
 | `config.rs` | TOML configuration structures |
 
-### `meshgpu-crypto`
+### `infermesh-crypto`
 
 Cryptographic primitives. No network I/O.
 
@@ -67,7 +67,7 @@ Cryptographic primitives. No network I/O.
 | `certs.rs` | Self-signed X.509 certificate generation from Ed25519 keys |
 | `invite.rs` | Invite code encoding/decoding (base58 over IP + port + pubkey) |
 
-### `meshgpu-net`
+### `infermesh-net`
 
 All peer-to-peer networking logic.
 
@@ -81,7 +81,7 @@ All peer-to-peer networking logic.
 | `peers_file.rs` | Persistent peer storage (`peers.json`) |
 | `health.rs` | Background health monitor loop |
 
-### `meshgpu-cli`
+### `infermesh-cli`
 
 The binary crate: CLI commands and HTTP handlers.
 
@@ -98,22 +98,22 @@ The binary crate: CLI commands and HTTP handlers.
 
 ## Connection Lifecycle
 
-### 1. Identity Creation (`meshgpu init`)
+### 1. Identity Creation (`infermesh init`)
 
 ```
 Generate Ed25519 keypair (ed25519-dalek)
-  → Save 32-byte secret key to ~/.meshgpu/identity.key
+  → Save 32-byte secret key to ~/.infermesh/identity.key
   → Derive public key and base58 fingerprint
 ```
 
-### 2. Node Startup (`meshgpu start`)
+### 2. Node Startup (`infermesh start`)
 
 ```
 Load identity from disk
 Create self-signed TLS certificate from Ed25519 key (rcgen)
 Configure QUIC server with:
   - Mutual TLS (TrustedClientsVerifier: admits trusted keys, or any key while TOFU is on)
-  - ALPN: "meshgpu/1"
+  - ALPN: "infermesh/1"
   - Keep-alive: 2s pings, 10s idle timeout
 Bind QUIC endpoint on mesh-port
 Load saved peers from peers.json
@@ -312,13 +312,13 @@ This means:
 
 ### Threat model
 
-MeshGPU is designed for **trusted networks**: machines that you own or trust. The current security model protects against:
+InferMesh is designed for **trusted networks**: machines that you own or trust. The current security model protects against:
 
 - **Eavesdropping**: All mesh traffic is encrypted (QUIC/TLS 1.3)
 - **MITM**: Invite codes pin the peer's public key; connections are rejected if the key doesn't match
 - **Impersonation**: Mutual TLS ensures both sides authenticate with their Ed25519 identity
-- **Unauthorized HTTP API access**: Optional Bearer API-key auth (`[auth] api_key` in `meshgpu.toml`, enforced by the proxy's auth middleware) gates all `/v1/*` requests when configured
-- **Peer authorization / DoS from mesh peers**: A per-peer trust policy (`trust.toml`, `meshgpu trust`) restricts which models a peer may relay, and a per-peer token-bucket rate limiter caps request rate; both are enforced on the relay path and the limiter's consumed-token state is snapshotted across restarts
+- **Unauthorized HTTP API access**: Optional Bearer API-key auth (`[auth] api_key` in `infermesh.toml`, enforced by the proxy's auth middleware) gates all `/v1/*` requests when configured
+- **Peer authorization / DoS from mesh peers**: A per-peer trust policy (`trust.toml`, `infermesh trust`) restricts which models a peer may relay, and a per-peer token-bucket rate limiter caps request rate; both are enforced on the relay path and the limiter's consumed-token state is snapshotted across restarts
 
 Not currently protected against:
 - Malicious peers sending harmful responses (content is relayed verbatim; no response validation)
@@ -332,8 +332,8 @@ Ed25519 SigningKey
     │
     ▼
 rcgen generates X.509 cert:
-  - Subject CN: "meshgpu-{fingerprint}"
-  - SAN: "meshgpu.local"
+  - Subject CN: "infermesh-{fingerprint}"
+  - SAN: "infermesh.local"
   - Key: Ed25519 (PKCS8 v2, RFC 8410)
   - Self-signed
     │
@@ -350,17 +350,17 @@ The server extracts the peer's Ed25519 public key from its certificate and check
 
 ## Data Storage
 
-All persistent state lives in the data directory (`~/.meshgpu/` by default):
+All persistent state lives in the data directory (`~/.infermesh/` by default):
 
 ```
-~/.meshgpu/
+~/.infermesh/
 ├── identity.key       # Raw 32-byte Ed25519 secret key (owner-only permissions)
 ├── peers.json         # Saved peer connections
-├── meshgpu.toml       # Optional daemon config ([proxy], [ollama], [backend], [auth], [cors], [mesh])
-├── trust.toml         # Optional per-peer authorization policy (meshgpu trust)
+├── infermesh.toml       # Optional daemon config ([proxy], [ollama], [backend], [auth], [cors], [mesh])
+├── trust.toml         # Optional per-peer authorization policy (infermesh trust)
 ├── rate_limiter.json  # Snapshotted per-peer rate-limiter state (survives restart)
 ├── daemon.json        # Where the running daemon is listening (written by start/proxy)
-└── node_name.txt      # Display name set via `meshgpu init --name`
+└── node_name.txt      # Display name set via `infermesh init --name`
 ```
 
 ### `identity.key`
@@ -395,10 +395,10 @@ Updated after every peer connect/disconnect. Loaded at startup for auto-reconnec
 }
 ```
 
-Written by `meshgpu start` and `meshgpu proxy` once the HTTP listener has
+Written by `infermesh start` and `infermesh proxy` once the HTTP listener has
 bound, and removed on clean shutdown. It exists so the read-only commands can
-resolve *which* daemon a data directory belongs to: `meshgpu --data-dir <dir>
-status` and `meshgpu --data-dir <dir> models` query the address recorded here
+resolve *which* daemon a data directory belongs to: `infermesh --data-dir <dir>
+status` and `infermesh --data-dir <dir> models` query the address recorded here
 rather than assuming `127.0.0.1:8080`. Without it, running several nodes on one
 host meant those commands answered about whichever node held the default port.
 
