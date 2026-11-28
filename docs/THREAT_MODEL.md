@@ -118,6 +118,45 @@ adopting a new one:
 Both are logged at ERROR/WARN, and the reload is retried on the next tick, so a
 file saved in a broken state is picked up as soon as it parses.
 
+### What a peer is told
+
+The policy decides what a peer is told as well as what it is served. A node's
+advertisement to a peer lists only the models the policy lets that peer use,
+and the same filter applies to the models it reports as reachable through it
+and to the list of models it currently holds in memory. A peer the policy
+allows nothing is told nothing: no models, no residency or accelerator
+information, and that the node is not accepting requests. This holds for the
+first exchange on a new connection as well as for every later refresh.
+
+Before this, a node that had locked a peer out still sent it the whole
+catalogue, with each model's size, quantization and context length, which of
+them were loaded and whether an accelerator was in use. The peer listed them
+as available, re-advertised them to its own neighbours as reachable, and
+routed requests that could only be refused.
+
+What this does and does not give you:
+
+- **Request-time enforcement is still the control.** The advertisement is
+  what a well-behaved peer acts on; a peer can ask for any model name it
+  likes, and the answer for one it may not use is a refusal. Filtering the
+  advertisement removes the disclosure and the wasted attempts, not the need
+  for the check.
+- **A denied peer cannot tell a denial from an empty node.** That is
+  intended. It does mean such a peer gets "model not found" from its own
+  node, not "permission denied", for a model it was never told about.
+- **A change takes effect at the next advertisement.** An edit through the
+  API re-advertises at once; an edit to `trust.toml` does so when the file is
+  re-read, within a few seconds; an expiring grant is noticed at the next
+  capability refresh (`capability_refresh_secs`, 30 by default). In that
+  window the peer holds an advertisement older than the policy, and a request
+  it sends is refused at request time.
+- **It hides the catalogue, not the node.** A denied peer that is connected
+  still knows this node exists, its name and its address. Keeping a peer from
+  connecting at all is the allowlist's job (`--no-tofu`).
+- **Models reachable through this node are filtered by this node's policy
+  only.** A model two hops away is also subject to the policy of the node
+  that serves it, which sees the request as coming from the node in between.
+
 ---
 
 ## Relay Provenance

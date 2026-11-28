@@ -1195,6 +1195,9 @@ async fn run() -> Result<()> {
                             grants = policy.grants.len(),
                             "trust.toml changed on disk; policy reloaded"
                         );
+                        // A peer is only told about models it may use, so a
+                        // changed policy changes what peers should hear.
+                        mesh_trust.broadcast_capabilities_if_changed().await;
                     }
                 }
             });

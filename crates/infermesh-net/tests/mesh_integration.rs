@@ -988,3 +988,94 @@ async fn a_peer_is_not_told_about_routes_it_taught_us() {
         to_c.reachable
     );
 }
+
+/// What a node advertises to a peer is cut down to what the trust policy lets
+/// that peer use: the model list, the resident-model list, and whether the
+/// node is worth asking at all. Checked on the advertisement itself, so it
+/// covers what a peer is told on first contact as well as on every refresh.
+#[tokio::test]
+async fn advertisement_withholds_what_the_recipient_may_not_use() {
+    use infermesh_core::capability::{LoadedModel, ModelCapability, PeerResources};
+    use infermesh_core::trust::{TrustGrant, TrustPolicy, hex_encode_32};
+
+    init_crypto();
+    let node = make_mesh("node").await;
+    node.update_capabilities(
+        ["alpha", "llama-small", "llama-big"]
+            .into_iter()
+            .map(|name| ModelCapability {
+                name: name.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+    )
+    .await;
+    node.update_resources(Some(PeerResources {
+        loaded: ["alpha", "llama-small"]
+            .into_iter()
+            .map(|name| LoadedModel {
+                name: name.to_string(),
+                size_bytes: Some(1),
+                vram_bytes: Some(1),
+            })
+            .collect(),
+    }))
+    .await;
+
+    let granted = [1u8; 32];
+    let expired = [2u8; 32];
+    let stranger = [3u8; 32];
+    let grant = |key: &[u8; 32], expires_at| TrustGrant {
+        peer: hex_encode_32(key),
+        models: vec!["llama*".to_string()],
+        rate_per_minute: None,
+        expires_at,
+        note: None,
+    };
+    let names = |caps: &infermesh_core::capability::CapabilityMessage| -> Vec<String> {
+        caps.models.iter().map(|m| m.name.clone()).collect()
+    };
+
+    // Open policy: everyone is told everything, as before.
+    let open = node.outbound_capabilities_for(&stranger).await;
+    assert_eq!(names(&open), ["alpha", "llama-small", "llama-big"]);
+    assert!(open.accepting_requests);
+    assert_eq!(open.resources.as_ref().unwrap().loaded.len(), 2);
+
+    node.set_and_save_trust_policy(TrustPolicy {
+        default_allow: false,
+        grants: vec![grant(&granted, None), grant(&expired, Some(1))],
+    })
+    .unwrap();
+
+    // A grant for a pattern: the matching models, and only their residency.
+    let partial = node.outbound_capabilities_for(&granted).await;
+    assert_eq!(names(&partial), ["llama-small", "llama-big"]);
+    assert!(partial.accepting_requests);
+    let loaded: Vec<&str> = partial
+        .resources
+        .as_ref()
+        .unwrap()
+        .loaded
+        .iter()
+        .map(|l| l.name.as_str())
+        .collect();
+    assert_eq!(
+        loaded,
+        ["llama-small"],
+        "a resident model the peer may not use must not be disclosed"
+    );
+
+    // No grant, and a grant that has run out: nothing at all. Not even an
+    // empty residency list, which would still be a fact about this machine.
+    for (who, key) in [("ungranted", &stranger), ("expired grant", &expired)] {
+        let caps = node.outbound_capabilities_for(key).await;
+        assert!(caps.models.is_empty(), "{who}: {:?}", names(&caps));
+        assert!(caps.reachable.is_empty(), "{who}");
+        assert!(caps.resources.is_none(), "{who}");
+        assert!(
+            !caps.accepting_requests,
+            "{who}: a peer allowed nothing should stop considering this node"
+        );
+    }
+}
