@@ -1127,3 +1127,65 @@ async fn a_draining_node_tells_peers_to_stop_routing_to_it() {
         "the connection itself stays up"
     );
 }
+
+/// Routing hands back a `ConnectedPeer` per candidate on every request. Each
+/// one used to carry its own deep copy of that peer's entire model catalogue
+/// (#114). They now share the advertisement the peer table holds.
+#[tokio::test]
+async fn routing_candidates_share_the_peers_advertisement() {
+    use infermesh_core::capability::ModelCapability;
+
+    init_crypto();
+    let serving = Arc::new(make_mesh("serving").await);
+    let asking = Arc::new(make_mesh("asking").await);
+    // A library of realistic size; the model asked for is one of many.
+    serving
+        .update_capabilities(
+            (0..200)
+                .map(|i| ModelCapability {
+                    name: format!("model-{i}"),
+                    family: Some("llama".to_string()),
+                    parameter_size: Some("8B".to_string()),
+                    quantization: Some("Q4_K_M".to_string()),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+        .await;
+    let listener = Arc::clone(&serving);
+    tokio::spawn(async move { listener.accept_connections().await });
+    let invite = infermesh_crypto::invite::InviteData::new(
+        serving.local_addr(),
+        serving.identity().public_key_bytes(),
+    );
+    asking.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    let first = asking.find_peers_for_model("model-7").await;
+    let second = asking.find_peers_for_model("model-7").await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].capabilities.models.len(), 200);
+    assert!(
+        Arc::ptr_eq(&first[0].capabilities, &second[0].capabilities),
+        "two routing decisions must see the same advertisement, not a copy each"
+    );
+
+    // A refresh swaps the advertisement for a new one; a candidate list
+    // handed out before it keeps the one it was built from.
+    serving
+        .update_capabilities(vec![ModelCapability {
+            name: "model-7".to_string(),
+            ..Default::default()
+        }])
+        .await;
+    serving.broadcast_capabilities().await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let after = asking.find_peers_for_model("model-7").await;
+    assert_eq!(after[0].capabilities.models.len(), 1);
+    assert!(!Arc::ptr_eq(&first[0].capabilities, &after[0].capabilities));
+    assert_eq!(
+        first[0].capabilities.models.len(),
+        200,
+        "an earlier candidate is not changed underneath its holder"
+    );
+}
