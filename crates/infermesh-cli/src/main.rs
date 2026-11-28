@@ -971,38 +971,59 @@ async fn run() -> Result<()> {
 
             let mesh = Arc::new(mesh);
 
-            // Reconnect to saved peers (parallel, with per-peer timeout)
-            Arc::clone(&mesh).reconnect_saved_peers(peer_timeout).await;
+            // Saved peers are trusted now and dialed in the background.
+            //
+            // The dials used to be awaited here, ahead of the HTTP listener.
+            // A saved peer that is switched off, which for a mesh of one
+            // person's machines is the ordinary case, then held the node's
+            // own API closed for the whole connect timeout on every start:
+            // no /health, no local inference, connection refused. Nothing
+            // below depends on the peers being connected, and the health
+            // monitor already retries the ones that are not.
+            //
+            // Trusting the keys stays synchronous so that a saved peer which
+            // dials in during startup is admitted under --no-tofu.
+            mesh.trust_saved_peers().await;
+            tokio::spawn({
+                let mesh = Arc::clone(&mesh);
+                async move { mesh.reconnect_saved_peers(peer_timeout).await }
+            });
 
             // Connect to specified peer if --connect provided
             if let Some(invite_code) = connect {
+                // A malformed invite is still a startup error. Only the dial
+                // moves to the background, for the same reason as above; its
+                // outcome is reported whenever it is known.
                 let invite = InviteData::decode(&invite_code).context("invalid invite code")?;
                 let fingerprint = bs58::encode(&invite.public_key[..8]).into_string();
-                match mesh.connect_to_peer(&invite).await {
-                    Ok(()) => {
-                        tracing::info!(addr = %invite.addr, fingerprint = %fingerprint, "connected to peer");
-                        eprintln!(
-                            "Connected to peer at {} (fingerprint {})",
-                            invite.addr, fingerprint,
-                        );
-                        eprintln!("Use `infermesh peers remove {fingerprint}` to forget it.");
-                    }
-                    Err(e) => {
-                        // Surface the failure prominently (not just a buried log
-                        // line) and keep retrying in the background so the node
-                        // self-heals instead of running silently degraded.
-                        eprintln!(
-                            "WARNING: could not connect to --connect peer at {} (fingerprint {}): {e}",
-                            invite.addr, fingerprint,
-                        );
-                        eprintln!(
-                            "  Serving local models and retrying the peer in the background. \
+                let mesh = Arc::clone(&mesh);
+                tokio::spawn(async move {
+                    match mesh.connect_to_peer(&invite).await {
+                        Ok(()) => {
+                            tracing::info!(addr = %invite.addr, fingerprint = %fingerprint, "connected to peer");
+                            eprintln!(
+                                "Connected to peer at {} (fingerprint {})",
+                                invite.addr, fingerprint,
+                            );
+                            eprintln!("Use `infermesh peers remove {fingerprint}` to forget it.");
+                        }
+                        Err(e) => {
+                            // Surface the failure prominently (not just a buried log
+                            // line) and keep retrying in the background so the node
+                            // self-heals instead of running silently degraded.
+                            eprintln!(
+                                "WARNING: could not connect to --connect peer at {} (fingerprint {}): {e}",
+                                invite.addr, fingerprint,
+                            );
+                            eprintln!(
+                                "  Serving local models and retrying the peer in the background. \
                              Common causes: the peer is not up yet, its address/port is wrong \
                              or firewalled, or the invite has expired.",
-                        );
-                        spawn_connect_retry(Arc::clone(&mesh), invite, fingerprint);
+                            );
+                            spawn_connect_retry(Arc::clone(&mesh), invite, fingerprint);
+                        }
                     }
-                }
+                });
             }
 
             // Register with a rendezvous if requested, then keep the

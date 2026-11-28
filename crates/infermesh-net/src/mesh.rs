@@ -1879,36 +1879,49 @@ impl Mesh {
     /// Reconnect to all saved peers in parallel, with a per-peer timeout.
     /// Skips peers that are already connected. Saves the peers file once
     /// after all reconnects complete rather than on every attempt.
-    pub async fn reconnect_saved_peers(self: Arc<Self>, peer_timeout: Duration) {
+    /// Admit every saved peer's key, without dialing anyone.
+    ///
+    /// Separate from [`Mesh::reconnect_saved_peers`] so a caller can do this
+    /// part before it starts accepting connections and run the dials in the
+    /// background. The dials can take a full connect timeout each when a
+    /// peer is down; trusting the keys is a file read. Without this split, a
+    /// saved peer that dialed in while the outbound attempts were still
+    /// pending would be refused under `--no-tofu`.
+    ///
+    /// Returns the saved peers, or an empty list when there is no data
+    /// directory, no file, or the file cannot be read.
+    pub async fn trust_saved_peers(&self) -> Vec<crate::peers_file::SavedPeer> {
         let Some(ref data_dir) = self.data_dir else {
-            return;
+            return Vec::new();
         };
         let path = PeersFile::default_path(data_dir);
         let file = match PeersFile::load(&path).await {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!(error = %e, "failed to load peers file");
-                return;
+                return Vec::new();
             }
         };
-
-        if file.peers.is_empty() {
-            return;
+        let mut trusted = self.trusted_keys.write();
+        for saved in &file.peers {
+            trusted.insert(saved.public_key);
         }
+        file.peers
+    }
 
-        // Pre-populate trusted keys so the server verifier admits these peers
-        // before we attempt outbound connections.
-        {
-            let mut trusted = self.trusted_keys.write();
-            for saved in &file.peers {
-                trusted.insert(saved.public_key);
-            }
+    pub async fn reconnect_saved_peers(self: Arc<Self>, peer_timeout: Duration) {
+        // Trusts the saved keys first, so the server verifier admits these
+        // peers before any outbound connection is attempted. Harmless when
+        // the caller has already done it.
+        let saved_peers = self.trust_saved_peers().await;
+        if saved_peers.is_empty() {
+            return;
         }
 
         // Filter out peers that are already connected.
         let to_reconnect: Vec<_> = {
             let peers = self.peers.read().await;
-            file.peers
+            saved_peers
                 .into_iter()
                 .filter(|saved| {
                     if peers.contains_key(&saved.public_key) {
