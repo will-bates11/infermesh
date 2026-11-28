@@ -44,6 +44,13 @@ pub async fn embeddings(
                 StatusCode::BAD_GATEWAY
             };
 
+            let local_err = oai_error(
+                status,
+                format!("backend embed error: {e}"),
+                "upstream_error",
+                None,
+            );
+
             if let Some(mesh) = &state.mesh
                 && (status == StatusCode::NOT_FOUND || status == StatusCode::BAD_GATEWAY)
             {
@@ -52,20 +59,16 @@ pub async fn embeddings(
                     status = %status,
                     "local backend failed for embeddings, trying mesh peers",
                 );
-                return mesh_embeddings(mesh, &ollama_req, request_id.as_deref())
+                let mesh_result = mesh_embeddings(mesh, &ollama_req, request_id.as_deref())
                     .await
                     .map(|resp| {
                         caller.record(resp.usage.prompt_tokens, 0);
                         Json(resp)
                     });
+                return crate::handlers::common::after_mesh_fallback(local_err, mesh_result);
             }
 
-            Err(oai_error(
-                status,
-                format!("backend embed error: {e}"),
-                "upstream_error",
-                None,
-            ))
+            Err(local_err)
         }
     }
 }
@@ -107,7 +110,7 @@ async fn mesh_embeddings(
                 "Model '{}' not available locally or on mesh",
                 ollama_req.model
             ),
-            "model_not_found",
+            crate::handlers::common::MODEL_NOT_FOUND,
             None,
         ));
     }

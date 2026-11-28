@@ -114,7 +114,11 @@ pub async fn chat_completions(
         && (*status == StatusCode::NOT_FOUND || *status == StatusCode::BAD_GATEWAY)
     {
         tracing::info!(model = %req.model, status = %status, "local Ollama failed, trying mesh peers");
-        return handle_mesh_chat(mesh, &req, stream, request_id.as_deref(), caller).await;
+        let mesh_result = handle_mesh_chat(mesh, &req, stream, request_id.as_deref(), caller).await;
+        return match local_result {
+            Err(local_err) => crate::handlers::common::after_mesh_fallback(local_err, mesh_result),
+            Ok(_) => mesh_result,
+        };
     }
 
     // Return the original local error
@@ -427,7 +431,7 @@ async fn handle_mesh_chat(
         return Err(oai_error(
             StatusCode::NOT_FOUND,
             format!("Model '{}' not available locally or on mesh", req.model),
-            "model_not_found",
+            crate::handlers::common::MODEL_NOT_FOUND,
             None,
         ));
     }

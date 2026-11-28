@@ -881,6 +881,24 @@ async fn broken_ollama(models: Vec<&'static str>) -> SocketAddr {
                     axum::Json(serde_json::json!({"error": "ollama crashed"})),
                 )
             }),
+        )
+        .route(
+            "/api/generate",
+            post(|_body: axum::Json<serde_json::Value>| async {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({"error": "ollama crashed"})),
+                )
+            }),
+        )
+        .route(
+            "/api/embed",
+            post(|_body: axum::Json<serde_json::Value>| async {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({"error": "ollama crashed"})),
+                )
+            }),
         );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2650,7 +2668,18 @@ async fn test_unknown_model_still_fails_with_forwarding_enabled() {
     spoke_b.connect_to_peer(&invite).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-    let proxy_b = serve_node_proxy(Arc::clone(&spoke_b), "spoke-b").await;
+    // B's proxy with B's working backend. The backend answers "no such
+    // model", so the 404 below is a statement about the whole mesh. With an
+    // unreachable backend the node could not say that much, and reports the
+    // backend failure instead (see
+    // local_backend_failure_is_not_reported_as_model_not_found).
+    let proxy_b = serve(AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_b}"))),
+        mesh: Some(Arc::clone(&spoke_b)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "spoke-b".to_string(),
+    })
+    .await;
     let resp = reqwest::Client::new()
         .post(format!("http://{proxy_b}/v1/chat/completions"))
         .json(&serde_json::json!({
@@ -3185,4 +3214,124 @@ async fn inference_key_gets_a_reduced_status_with_no_topology() {
             "reduced status must not contain {secret:?}: {text}"
         );
     }
+}
+
+/// A local backend that has the model and fails to run it was reported as
+/// 404 `model_not_found` whenever no peer could take the request, because the
+/// empty mesh result replaced the local error (#140). The caller was told to
+/// go and find a model the node lists as its own.
+#[tokio::test]
+async fn local_backend_failure_is_not_reported_as_model_not_found() {
+    init_crypto();
+
+    // The backend lists the model and answers every inference call with 500.
+    let ollama = broken_ollama(vec!["present"]).await;
+    let url = format!("http://{ollama}");
+    // A mesh with no peers: the fallback runs and finds nobody to ask.
+    let (mesh, _addr) = make_mesh_node("node-a", url.clone()).await;
+    let addr = serve(AppState {
+        backend: Arc::new(OllamaBackend::new(&url)),
+        mesh: Some(mesh),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-a".to_string(),
+    })
+    .await;
+    let client = reqwest::Client::new();
+
+    let chat = |stream: bool| {
+        serde_json::json!({
+            "model": "present",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": stream,
+        })
+    };
+    let completion =
+        |stream: bool| serde_json::json!({ "model": "present", "prompt": "hi", "stream": stream });
+    let cases = [
+        ("/v1/chat/completions", chat(false)),
+        ("/v1/chat/completions", chat(true)),
+        ("/v1/completions", completion(false)),
+        ("/v1/completions", completion(true)),
+        (
+            "/v1/embeddings",
+            serde_json::json!({ "model": "present", "input": "hi" }),
+        ),
+    ];
+    for (path, body) in cases {
+        let label = format!("{path} {body}");
+        let r = client
+            .post(format!("http://{addr}{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 502, "{label}: a backend failure is a 502");
+        let err: serde_json::Value = r.json().await.unwrap();
+        assert_ne!(
+            err["error"]["type"], "model_not_found",
+            "{label}: the model exists, it failed to run: {err}"
+        );
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("ollama crashed"),
+            "{label}: the backend's own error must reach the caller: {err}"
+        );
+    }
+
+    // A model the backend does not have, with nobody on the mesh to ask, is
+    // still what model_not_found is for.
+    let missing = mock_ollama(vec!["other"], "x").await;
+    let url = format!("http://{missing}");
+    let (mesh, _addr) = make_mesh_node("node-b", url.clone()).await;
+    let addr = serve(AppState {
+        backend: Arc::new(OllamaBackend::new(&url)),
+        mesh: Some(mesh),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-b".to_string(),
+    })
+    .await;
+    let r = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "absent",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let err: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(err["error"]["type"], "model_not_found");
+
+    // A backend that cannot be reached at all cannot vouch that a model is
+    // absent, so the node reports the backend failure, and that the mesh was
+    // no help, instead of claiming the model does not exist.
+    let (mesh, _addr) = make_mesh_node("node-c", "http://127.0.0.1:1".to_string()).await;
+    let addr = serve(AppState {
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        mesh: Some(mesh),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "node-c".to_string(),
+    })
+    .await;
+    let r = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "anything",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 502);
+    let err: serde_json::Value = r.json().await.unwrap();
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("no mesh peer serves this model either"),
+        "{err}"
+    );
 }
