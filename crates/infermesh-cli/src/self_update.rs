@@ -33,7 +33,7 @@
 //!     left without a working `infermesh.exe`. The `.old` backup is swept up on
 //!     the next launch by `remove_stale_backup_on_startup`.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -460,8 +460,84 @@ pub fn remove_stale_backup_on_startup(current_exe: &Path) {
 ///
 /// When `check_only` is true we exit after reporting whether an update
 /// is available and never touch the binary.
+/// A package manager that owns the running binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedBy {
+    Homebrew,
+    Scoop,
+    Winget,
+}
+
+impl ManagedBy {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Homebrew => "Homebrew",
+            Self::Scoop => "Scoop",
+            Self::Winget => "winget",
+        }
+    }
+
+    fn upgrade_command(self) -> &'static str {
+        match self {
+            Self::Homebrew => "brew upgrade infermesh",
+            Self::Scoop => "scoop update infermesh",
+            Self::Winget => "winget upgrade infermesh",
+        }
+    }
+}
+
+/// Which package manager, if any, installed the binary at `exe`.
+///
+/// A package manager keeps its own record of what version it installed.
+/// Replacing the binary underneath it leaves that record wrong, and its next
+/// upgrade or repair then overwrites the newer binary with whatever it
+/// believes is current, which may be older. So a binary that lives where a
+/// package manager put it is upgraded through that package manager.
+///
+/// Judged from the path alone: no package manager is run, and the path is
+/// treated as text so that a Windows layout can be recognized, and tested,
+/// on any platform. Pass the resolved path; Homebrew's `bin` entry is a
+/// symlink into its Cellar.
+///
+/// `~/.cargo/bin` is deliberately not on the list. `cargo install` does not
+/// upgrade anything on its own, and it is the documented way to install from
+/// a checkout, so refusing there would take self-update away from the people
+/// most likely to want it.
+pub fn managed_install(exe: &Path) -> Option<ManagedBy> {
+    let path = exe
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let has = |name: &str| parts.contains(&name);
+    let adjacent = |a: &str, b: &str| parts.windows(2).any(|w| w[0] == a && w[1] == b);
+
+    if has("cellar") || has("homebrew") || has(".linuxbrew") {
+        Some(ManagedBy::Homebrew)
+    } else if adjacent("scoop", "apps") {
+        Some(ManagedBy::Scoop)
+    } else if adjacent("winget", "packages") || has("windowsapps") {
+        Some(ManagedBy::Winget)
+    } else {
+        None
+    }
+}
+
 pub async fn run(check_only: bool) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
+    let current_exe = std::env::current_exe().context("could not locate current executable")?;
+    // Resolved, because a package manager's entry on PATH is often a link
+    // into the directory that identifies it.
+    let resolved_exe = std::fs::canonicalize(&current_exe).unwrap_or_else(|_| current_exe.clone());
+    let managed = managed_install(&resolved_exe);
+    if let (Some(manager), false) = (managed, check_only) {
+        bail!(
+            "this binary was installed by {}, so self-update is disabled for it.\n\
+             Upgrade with: {}",
+            manager.name(),
+            manager.upgrade_command()
+        );
+    }
     let http = reqwest::Client::builder()
         // No total `.timeout()`: a multi-MB binary on a slow link would
         // otherwise deterministically miss a 30s total deadline. Bound the
@@ -497,13 +573,21 @@ pub async fn run(check_only: bool) -> Result<()> {
 
     if check_only {
         println!("update available: {current} -> {tag}", tag = release.tag,);
+        // Checking changes nothing, so it is still worth answering on a
+        // managed install; it just cannot be acted on from here.
+        if let Some(manager) = managed {
+            println!(
+                "this binary was installed by {}; upgrade with: {}",
+                manager.name(),
+                manager.upgrade_command()
+            );
+        }
         return Ok(());
     }
 
     println!("downloading infermesh {} ...", release.tag);
     let bytes = download_and_verify(&http, &release).await?;
 
-    let current_exe = std::env::current_exe().context("could not locate current executable")?;
     install_binary(&current_exe, &bytes)?;
 
     println!(
@@ -518,6 +602,66 @@ pub async fn run(check_only: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A binary a package manager installed is upgraded through it (#73).
+    #[test]
+    fn package_manager_installs_are_recognized_by_path() {
+        let cases = [
+            // Homebrew on Apple silicon, Intel macOS, and Linux.
+            (
+                "/opt/homebrew/Cellar/infermesh/0.2.0/bin/infermesh",
+                ManagedBy::Homebrew,
+            ),
+            (
+                "/usr/local/Cellar/infermesh/0.2.0/bin/infermesh",
+                ManagedBy::Homebrew,
+            ),
+            (
+                "/home/linuxbrew/.linuxbrew/Cellar/infermesh/0.2.0/bin/infermesh",
+                ManagedBy::Homebrew,
+            ),
+            (
+                r"C:\Users\me\scoop\apps\infermesh\current\infermesh.exe",
+                ManagedBy::Scoop,
+            ),
+            (
+                r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\infermesh_x\infermesh.exe",
+                ManagedBy::Winget,
+            ),
+            (
+                r"C:\Program Files\WindowsApps\infermesh_1.0\infermesh.exe",
+                ManagedBy::Winget,
+            ),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(managed_install(Path::new(path)), Some(expected), "{path}");
+        }
+    }
+
+    #[test]
+    fn ordinary_installs_can_still_self_update() {
+        for path in [
+            "/usr/local/bin/infermesh",
+            "/home/me/.cargo/bin/infermesh",
+            "/home/me/bin/infermesh",
+            "/home/me/src/infermesh/target/release/infermesh",
+            r"C:\Tools\infermesh.exe",
+            // A directory that merely mentions a manager's name is not one of
+            // its install locations.
+            "/home/me/scoop-notes/infermesh",
+            "/srv/apps/scoop/infermesh",
+        ] {
+            assert_eq!(managed_install(Path::new(path)), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn every_manager_names_a_command_to_run() {
+        for manager in [ManagedBy::Homebrew, ManagedBy::Scoop, ManagedBy::Winget] {
+            assert!(!manager.name().is_empty());
+            assert!(manager.upgrade_command().contains("infermesh"));
+        }
+    }
 
     #[test]
     fn is_newer_version_basic() {
