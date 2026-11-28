@@ -74,8 +74,14 @@ pub struct PeerStatus {
 /// they describe models that a request for them will not be routed to:
 /// `/v1/models` and `/v1/status` kept showing a draining peer's models, and
 /// a node two hops out kept being told it could reach them.
+///
+/// The same goes for a peer whose connection has already closed. The health
+/// monitor removes such a peer on its next sweep and tries to reconnect, but
+/// that sweep is periodic, and until it ran the peer's models stayed listed
+/// and stayed first in line for routing, each request failing against a
+/// connection already known to be dead.
 fn offers_models(peer: &ConnectedPeer) -> bool {
-    peer.capabilities.accepting_requests
+    peer.capabilities.accepting_requests && peer.connection.close_reason().is_none()
 }
 
 /// Counts one relay request as in flight for as long as it is held.
@@ -1719,7 +1725,7 @@ impl Mesh {
         let name_matched: Vec<ConnectedPeer> = snapshot
             .values()
             .filter(|p| {
-                p.capabilities.accepting_requests
+                offers_models(p)
                     && p.capabilities
                         .models
                         .iter()
@@ -1764,7 +1770,7 @@ impl Mesh {
         let mut indirect: Vec<ConnectedPeer> = snapshot
             .values()
             .filter(|p| {
-                p.capabilities.accepting_requests
+                offers_models(p)
                     && !candidates.iter().any(|c| c.public_key == p.public_key)
                     && p.capabilities
                         .reachable
