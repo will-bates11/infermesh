@@ -73,6 +73,29 @@ pub async fn list_models(
             }
             merge_meta(entry, &cap);
         }
+
+        // Models no peer serves directly but one can reach on our behalf.
+        // Listed only when nothing closer offers the model: a peer's reachable
+        // set includes what we told it about and what our other peers serve,
+        // and those are already in the catalog as "local" or "mesh:<node>".
+        // The provider reads "via:<node>", naming the next hop rather than
+        // claiming that node holds the model. No metadata is attached because
+        // the reachable advertisement carries only the name.
+        let direct: std::collections::BTreeSet<String> = catalog.keys().cloned().collect();
+        for (node, model) in mesh.mesh_models_reachable().await {
+            if direct.contains(&model) {
+                continue;
+            }
+            let provider = if name_peers {
+                format!("via:{node}")
+            } else {
+                "mesh".to_string()
+            };
+            let entry = catalog.entry(model).or_default();
+            if !entry.providers.contains(&provider) {
+                entry.providers.push(provider);
+            }
+        }
     }
 
     // If the local backend is unreachable and nothing is available anywhere,

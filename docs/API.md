@@ -204,7 +204,12 @@ List all available models - both local (from Ollama) and remote (from mesh peers
 
 **Fields:**
 - `owned_by: "ollama"` - Model is available on the local Ollama instance.
-- `owned_by: "mesh:<node_name>"` - Model is available on a mesh peer. An API key with the `inference` [scope](#key-scopes) sees `mesh` here and in `infermesh.providers`, without the node name.
+- `owned_by: "mesh:<node_name>"` - Model is served by a directly connected mesh peer.
+- `owned_by: "via:<node_name>"` - Model is not served by any directly connected peer, but that peer can reach a node that serves it and will forward the request.
+
+Each entry also carries an `infermesh` object. Its `providers` list names every place a request for the model can go, using the same three forms: `"local"`, `"mesh:<node_name>"`, `"via:<node_name>"`. A model appears as `via:` only when nothing closer offers it: one this node serves, or that a direct peer serves, is not additionally listed as reachable. The object carries `parameter_size`, `quantization`, `family`, `context_length` and `capabilities` where known; a `via:` model has none of these, because a peer advertises only the names of what it can reach.
+
+An API key with the `inference` [scope](#key-scopes) sees `mesh` in place of `mesh:<node_name>` and `via:<node_name>`, in both `owned_by` and `providers`.
 
 **Error:** `503 Service Unavailable` if Ollama is unreachable and no mesh models are available.
 
