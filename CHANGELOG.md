@@ -85,6 +85,7 @@ All notable changes to InferMesh are documented here.
 
 ### Fixed
 
+- A peer that restarts is usable again as soon as it reconnects. When it dialed back in, a node still holding its old, closed connection kept that entry and ignored the new one until its health monitor next swept, so the returning peer stayed unusable from that node for up to 30 seconds after it was back.
 - A peer whose connection has closed stops being listed and routed to as soon as the connection is known to be dead, instead of when the health monitor's periodic sweep removes it. After a peer died without closing, its models stayed in `/v1/models` and `/v1/status`, and it stayed the first routing candidate, for up to 30 seconds past the point QUIC had given up on it; each request in that window failed against the dead connection.
 - A change in what a peer offers is passed on to this node's other peers when it arrives, instead of at this node's next capability refresh. A node two hops from one that was shutting down, or that had dropped a model, kept routing toward it for up to a full refresh interval (30 seconds by default).
 - A peer that has said it is not accepting requests, because it is shutting down or because its trust policy allows this node nothing, is now left out of `/v1/models`, `/v1/status` and the models this node advertises onward as reachable. Routing already skipped such a peer, but the listings did not, so its models stayed on offer with nowhere for a request to go, and a node two hops away kept routing through here only to be told the request could not be served.

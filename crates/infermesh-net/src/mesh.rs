@@ -1593,7 +1593,22 @@ impl Mesh {
                             // wiping its latency and failure history from the
                             // scorer on every refresh.
                             if let Some(key) = connection_peer_key(&conn_clone)
-                                && mesh_clone.peers_snapshot().await.contains_key(&key)
+                                && mesh_clone
+                                    .peers_snapshot()
+                                    .await
+                                    .get(&key)
+                                    // Only when the entry we hold is still
+                                    // usable. A peer that restarted dials in
+                                    // on a new connection while we may still
+                                    // hold its old, closed one; treating that
+                                    // as a refresh kept the dead connection
+                                    // and ignored the live one until the
+                                    // health monitor's next sweep. A closed
+                                    // entry falls through and is replaced.
+                                    .is_some_and(|held| {
+                                        held.connection.stable_id() == conn_clone.stable_id()
+                                            || held.connection.close_reason().is_none()
+                                    })
                             {
                                 mesh_clone
                                     .handle_capability_refresh(&conn_clone, send, &data)
