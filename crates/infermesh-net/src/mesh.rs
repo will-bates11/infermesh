@@ -1613,6 +1613,32 @@ impl Mesh {
         out
     }
 
+    /// Models a connected peer does not serve itself but can reach, each paired
+    /// with that peer's node name: the next hop a request would be sent to.
+    ///
+    /// Routing already falls back to these (`find_peers_for_model_with_caps`)
+    /// and `/v1/status` already lists them (`all_mesh_models`). `/v1/models`
+    /// did not, so a model the node would serve was missing from the one
+    /// listing OpenAI clients build their model picker from.
+    ///
+    /// Unfiltered: a peer's reachable set includes models we serve ourselves
+    /// and models another peer serves directly. The caller drops those, since
+    /// it is the one that knows what is already listed.
+    pub async fn mesh_models_reachable(&self) -> Vec<(String, String)> {
+        let snapshot = self.peers_snapshot().await;
+        let mut out = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for peer in snapshot.values() {
+            let node = &peer.capabilities.node_name;
+            for reachable in &peer.capabilities.reachable {
+                if seen.insert((node.clone(), reachable.name.clone())) {
+                    out.push((node.clone(), reachable.name.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// Get list of all models available across the mesh.
     pub async fn all_mesh_models(&self) -> Vec<(String, String)> {
         let snapshot = self.peers_snapshot().await;

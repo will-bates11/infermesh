@@ -370,7 +370,10 @@ pub struct Model {
 /// while remaining invisible to a plain OpenAI client.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ModelProvenance {
-    /// Nodes that can serve this model: `"local"` and/or `"mesh:<node>"`.
+    /// Where a request for this model can go: `"local"`, `"mesh:<node>"` for
+    /// a peer that serves it, or `"via:<node>"` for a peer that does not
+    /// serve it but can reach a node that does. An inference-scoped API key
+    /// sees `"mesh"` in place of the last two, without the node name.
     pub providers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameter_size: Option<String>,
