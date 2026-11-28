@@ -27,6 +27,12 @@ pub struct CreateInviteResponse {
     pub invite: String,
     pub addr: String,
     pub expires_at: u64,
+    /// True when `addr` is a loopback address, so the invite only works for
+    /// a node on this same machine. The listener binds a wildcard, which does
+    /// not say which of the machine's addresses a peer can reach, so the
+    /// default cannot do better; the caller has to pass `addr`. Reported so a
+    /// client can say so before the code is sent to another machine.
+    pub local_only: bool,
 }
 
 /// Mint a fresh invite code for this node so an operator can hand it to a
@@ -102,5 +108,6 @@ pub async fn create_invite(
         invite: code,
         addr: advertise.to_string(),
         expires_at,
+        local_only: advertise.ip().is_loopback(),
     }))
 }

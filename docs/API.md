@@ -600,12 +600,14 @@ Mint a fresh invite code for this node so an operator can hand it to a peer (the
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `addr` | string | No | Advertised address peers should dial. Defaults to this node's mesh endpoint (loopback when bound to a wildcard address) |
-| `expires_hours` | int | No | Hours until the invite expires (default 1) |
+| `addr` | string | No | Advertised address peers should dial, as `ip:port`. Defaults to loopback on this node's mesh port, because the listener binds a wildcard address and the node cannot tell which of its addresses a peer can reach. Pass this node's network address for a peer on another machine |
+| `expires_hours` | int | No | Hours until the invite expires (default 1). Must be at least 1 and at most 876000; anything else is `400` |
 
 ### Response
 
-`200 OK` `{ "invite": "mesh3-...", "addr": "192.168.1.42:9990", "expires_at": 1765400000 }`. A peer redeems the code with `infermesh peers add` (or `POST /v1/peers`).
+`200 OK` `{ "invite": "mesh3-...", "addr": "192.168.1.42:9990", "expires_at": 1765400000, "local_only": false }`. A peer redeems the code with `infermesh peers add` (or `POST /v1/peers`).
+
+`local_only` is `true` when `addr` is a loopback address, which is what the default produces. Such an invite only works for a node on the same machine; show that to the user before the code is sent anywhere else.
 
 ---
 

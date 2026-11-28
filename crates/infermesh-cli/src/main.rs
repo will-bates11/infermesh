@@ -24,7 +24,7 @@ use infermesh_crypto::invite::InviteData;
 use infermesh_net::mesh::Mesh;
 use infermesh_net::peers_file::PeersFile;
 use proxy::{AppState, RouterConfig};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -230,10 +230,12 @@ enum ModelsAction {
 enum InviteAction {
     /// Create an invite code for a peer
     Create {
-        /// Override the advertised address (default: 127.0.0.1:9990). In
-        /// the default direct mode this is the local mesh endpoint. With
-        /// --via-rendezvous, it is the rendezvous peer's endpoint
-        /// instead; the redeemer will look up the actual target there.
+        /// Address the invite tells a peer to dial, as ip:port. Pass this
+        /// node's network address for a peer on another machine. Defaults
+        /// to 127.0.0.1 on this node's mesh port, which only a node on this
+        /// same machine can use. With --via-rendezvous, it is the rendezvous
+        /// peer's endpoint instead; the redeemer will look up the actual
+        /// target there.
         #[arg(long)]
         addr: Option<String>,
         /// Hours until the invite expires (default: 1). Anyone who captures the
@@ -1173,6 +1175,7 @@ async fn run() -> Result<()> {
                 port,
                 &node_name_record,
                 &backend_url,
+                Some(mesh_port),
             ) {
                 tracing::warn!(
                     error = %e,
@@ -1225,7 +1228,18 @@ async fn run() -> Result<()> {
             } => {
                 let identity = load_identity(&identity_path)?;
 
-                let advertise_addr = parse_advertise_addr(addr.as_deref())?;
+                let advertise_addr = match addr.as_deref() {
+                    Some(raw) => parse_advertise_addr(raw)?,
+                    None => {
+                        let config =
+                            Config::load(&data_dir).context("failed to load infermesh.toml")?;
+                        let running = daemon::DaemonEndpoint::load(&data_dir);
+                        default_advertise_addr(
+                            running.as_ref().and_then(|d| d.mesh_port),
+                            config.mesh.port,
+                        )
+                    }
+                };
 
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1241,6 +1255,14 @@ async fn run() -> Result<()> {
                 };
 
                 let code = invite.encode().context("failed to encode invite")?;
+                // Only the code goes to stdout, so `INVITE=$(infermesh invite
+                // create)` keeps working. What it says goes to stderr, where
+                // the operator sees it before pasting the code elsewhere.
+                if let Some(warning) = local_only_warning(advertise_addr, outbound_ip()) {
+                    eprintln!("{warning}");
+                } else {
+                    eprintln!("Invite advertises {advertise_addr}.");
+                }
                 println!("{code}");
             }
             InviteAction::Accept { code } => {
@@ -1363,6 +1385,7 @@ async fn run() -> Result<()> {
                 port,
                 &node_name_record,
                 &backend_url,
+                None,
             ) {
                 tracing::warn!(
                     error = %e,
@@ -1963,8 +1986,24 @@ fn print_pull_line(line: &str, in_progress: &mut bool) {
 /// but an invite is a dial target: nothing can connect to it. Rejected here so
 /// it surfaces as a clear error on the node creating the code, rather than as
 /// an unexplained connection failure on whoever redeems it.
-fn parse_advertise_addr(addr: Option<&str>) -> Result<SocketAddr> {
-    let raw = addr.unwrap_or("127.0.0.1:9990");
+/// Address an invite advertises when the operator did not pass `--addr`.
+///
+/// The port is the one this node's mesh listener uses: the running daemon's,
+/// as it recorded it, and otherwise the configured one. It used to be a fixed
+/// 9990, so a node on any other mesh port minted invites that pointed at a
+/// port nothing was listening on, and the peer redeeming one saw a connect
+/// timeout with nothing tying it back to the invite.
+///
+/// The host stays loopback. The listener binds a wildcard address, which says
+/// nothing about which of the machine's addresses a peer can reach, and
+/// encoding a guess would produce invites that fail in ways just as hard to
+/// trace. `warn_if_local_only` tells the operator instead.
+fn default_advertise_addr(running_mesh_port: Option<u16>, configured_mesh_port: u16) -> SocketAddr {
+    let port = running_mesh_port.unwrap_or(configured_mesh_port);
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+}
+
+fn parse_advertise_addr(raw: &str) -> Result<SocketAddr> {
     let parsed: SocketAddr = raw.parse().map_err(|_| {
         anyhow!(
             "invalid address format. Use ip:port for IPv4 \
@@ -1980,6 +2019,45 @@ fn parse_advertise_addr(addr: Option<&str>) -> Result<SocketAddr> {
         );
     }
     Ok(parsed)
+}
+
+/// The address this machine would use to reach the rest of the network, if it
+/// has one. Used only to make the loopback warning actionable.
+///
+/// Connecting a UDP socket sends nothing; it asks the kernel which local
+/// address it would route from. The destination is from the documentation
+/// range (RFC 5737), so even a stack that did emit a packet has nowhere to
+/// deliver it.
+fn outbound_ip() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// What to tell the operator about an invite that advertises `addr`, or
+/// `None` when the address is one another machine could dial.
+fn local_only_warning(addr: SocketAddr, suggestion: Option<IpAddr>) -> Option<String> {
+    if !addr.ip().is_loopback() {
+        return None;
+    }
+    let mut msg = format!(
+        "Warning: this invite advertises {addr}, a loopback address. It only works \
+         for a node on this same machine."
+    );
+    let example = match suggestion {
+        Some(ip) => {
+            msg.push_str(&format!(
+                "\n         This machine's network address appears to be {ip}."
+            ));
+            SocketAddr::new(ip, addr.port()).to_string()
+        }
+        None => format!("<this-machine-ip>:{}", addr.port()),
+    };
+    msg.push_str(&format!(
+        "\n         For another machine, create it with: infermesh invite create --addr {example}"
+    ));
+    Some(msg)
 }
 
 /// Tell the operator when the edit they just made becomes real.
@@ -2172,7 +2250,7 @@ mod cli_parse_tests {
 
     #[test]
     fn an_invite_cannot_advertise_port_zero() {
-        let err = parse_advertise_addr(Some("127.0.0.1:0"))
+        let err = parse_advertise_addr("127.0.0.1:0")
             .expect_err("port 0 cannot be dialed, so it must not be advertised");
         let msg = err.to_string();
         assert!(
@@ -2188,22 +2266,73 @@ mod cli_parse_tests {
     #[test]
     fn an_invite_accepts_the_addresses_it_always_did() {
         assert_eq!(
-            parse_advertise_addr(None).unwrap().to_string(),
+            default_advertise_addr(None, 9990).to_string(),
             "127.0.0.1:9990"
         );
         assert_eq!(
-            parse_advertise_addr(Some("192.168.1.10:9990"))
+            parse_advertise_addr("192.168.1.10:9990")
                 .unwrap()
                 .to_string(),
             "192.168.1.10:9990"
         );
         assert_eq!(
-            parse_advertise_addr(Some("[2001:db8::1]:9990"))
+            parse_advertise_addr("[2001:db8::1]:9990")
                 .unwrap()
                 .to_string(),
             "[2001:db8::1]:9990"
         );
-        assert!(parse_advertise_addr(Some("not-an-address")).is_err());
+        assert!(parse_advertise_addr("not-an-address").is_err());
+    }
+
+    /// The default used to be a fixed 127.0.0.1:9990, so a node on any other
+    /// mesh port minted invites nobody could redeem (#143).
+    #[test]
+    fn default_invite_address_uses_this_nodes_mesh_port() {
+        // The configured port, when no daemon is running.
+        assert_eq!(
+            default_advertise_addr(None, 9914).to_string(),
+            "127.0.0.1:9914"
+        );
+        // A running daemon's actual port wins: it may have been started with
+        // --mesh-port, which the config file knows nothing about.
+        assert_eq!(
+            default_advertise_addr(Some(9911), 9914).to_string(),
+            "127.0.0.1:9911"
+        );
+    }
+
+    #[test]
+    fn loopback_invite_is_flagged_and_says_what_to_run() {
+        let addr: SocketAddr = "127.0.0.1:9914".parse().unwrap();
+
+        let with_ip = local_only_warning(addr, Some("192.168.1.5".parse().unwrap())).unwrap();
+        assert!(with_ip.contains("127.0.0.1:9914"), "{with_ip}");
+        assert!(
+            with_ip.contains("--addr 192.168.1.5:9914"),
+            "the suggestion must keep this node's port: {with_ip}"
+        );
+
+        let without = local_only_warning(addr, None).unwrap();
+        assert!(
+            without.contains("--addr <this-machine-ip>:9914"),
+            "{without}"
+        );
+
+        let v6: SocketAddr = "[::1]:9914".parse().unwrap();
+        assert!(
+            local_only_warning(v6, None).is_some(),
+            "::1 is loopback too"
+        );
+    }
+
+    #[test]
+    fn routable_invite_is_not_flagged() {
+        for addr in ["192.168.1.5:9914", "10.0.0.2:9990", "[2001:db8::1]:9990"] {
+            assert!(
+                local_only_warning(addr.parse().unwrap(), None).is_none(),
+                "{addr}"
+            );
+        }
     }
 
     #[test]
