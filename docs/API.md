@@ -24,7 +24,7 @@ By default no authentication is required. To require a Bearer token, set `api_ke
 api_key = "your-secret-key"
 ```
 
-When configured, all `/v1/*` routes require an `Authorization` header:
+When configured, all `/v1/*` routes require an `Authorization` header. The scheme name is matched case-insensitively (`Bearer`, `bearer`); the key itself is compared exactly:
 
 ```
 Authorization: Bearer your-secret-key
@@ -212,6 +212,14 @@ Each entry also carries an `infermesh` object. Its `providers` list names every 
 An API key with the `inference` [scope](#key-scopes) sees `mesh` in place of `mesh:<node_name>` and `via:<node_name>`, in both `owned_by` and `providers`.
 
 **Error:** `503 Service Unavailable` if Ollama is unreachable and no mesh models are available.
+
+---
+
+## GET /v1/models/{model}
+
+Retrieve one model: the same object that model has in the `GET /v1/models` listing, including its `infermesh` extension. The id is used as given and may contain colons and slashes (`llama3.2:latest`, `hf.co/org/name:q4`).
+
+`404` with `"type": "model_not_found"` if the model is neither local nor on the mesh. Requires authentication if an API key is configured; an `inference` key is sufficient.
 
 ---
 
@@ -750,6 +758,8 @@ All error responses follow the OpenAI error format:
 | `413` | `invalid_request_error` | Request body larger than 32 MiB (`code: "request_too_large"`) |
 | `401` | `authentication_error` | Missing or invalid API key |
 | `403` | `permission_error` | Valid key without the `admin` scope on a management route (`code: "insufficient_scope"`) |
+| `404` | `invalid_request_error` | No such route (`code: "unknown_route"`). The message names the method and path. `/v1/responses` is not supported and the message says to use `/v1/chat/completions` |
+| `429` | `rate_limit_error` | The API key's `rate_per_minute` is exhausted. Carries a `Retry-After` header with the whole seconds until the next request will be admitted |
 | `404` | `model_not_found` | The local backend reported the model missing and no mesh peer serves or can reach it |
 | `502` | `upstream_error` | The local backend failed or could not be reached. If the mesh was tried and no peer serves the model, the message ends with "no mesh peer serves this model either"; this is returned in place of `model_not_found` because the model may well exist locally |
 | `502` | `mesh_error` | Mesh relay failed (all peers tried) |

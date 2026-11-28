@@ -37,6 +37,50 @@ pub async fn list_models(
     State(state): State<AppState>,
     Extension(caller): Extension<CallerId>,
 ) -> Result<Json<serde_json::Value>, OaiErrorResponse> {
+    let response = build_listing(&state, caller).await?;
+    serde_json::to_value(response).map(Json).map_err(|e| {
+        oai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to serialize response: {e}"),
+            "internal_error",
+            None,
+        )
+    })
+}
+
+/// `GET /v1/models/{id}`: one entry from the listing.
+///
+/// Part of the OpenAI models API (`client.models.retrieve(id)`), which some
+/// clients call to check a configured model name before first use. Served
+/// from the same catalog as the list, so the two cannot disagree, and with
+/// the same scope rules about naming peers.
+pub async fn get_model(
+    State(state): State<AppState>,
+    Extension(caller): Extension<CallerId>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Model>, OaiErrorResponse> {
+    let listing = build_listing(&state, caller).await?;
+    listing
+        .data
+        .into_iter()
+        .find(|m| m.id == id)
+        .map(Json)
+        .ok_or_else(|| {
+            oai_error(
+                StatusCode::NOT_FOUND,
+                format!("Model '{id}' not available locally or on mesh"),
+                crate::handlers::common::MODEL_NOT_FOUND,
+                None,
+            )
+        })
+}
+
+/// The model catalog for `caller`: local models, then mesh models, each with
+/// its provenance attached.
+async fn build_listing(
+    state: &AppState,
+    caller: CallerId,
+) -> Result<infermesh_core::openai_types::ModelsResponse, OaiErrorResponse> {
     let backend_result = state.backend.list_models().await;
     // An inference-scoped key learns that a model is on the mesh, not which
     // node serves it. Peer names are topology, and the reduced /v1/status
@@ -139,12 +183,5 @@ pub async fn list_models(
         model.infermesh = catalog.get(&model.id).cloned();
     }
 
-    serde_json::to_value(response).map(Json).map_err(|e| {
-        oai_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to serialize response: {e}"),
-            "internal_error",
-            None,
-        )
-    })
+    Ok(response)
 }

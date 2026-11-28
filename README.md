@@ -410,6 +410,7 @@ InferMesh exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for t
 | `GET` | `/metrics` | Prometheus metrics (needs an admin-scoped API key when one is configured; see `[metrics] require_auth`) |
 | `GET` | `/dashboard` | Self-contained web console (chat, mesh health, settings) |
 | `GET` | `/v1/models` | List available models (local + mesh), each with a `infermesh` catalog extension |
+| `GET` | `/v1/models/{model}` | Retrieve one model from that listing |
 | `POST` | `/v1/chat/completions` | Chat completion (streaming and non-streaming) |
 | `POST` | `/v1/completions` | Text completion (streaming and non-streaming) |
 | `POST` | `/v1/embeddings` | Generate embeddings (served locally; falls back to mesh peers when the model is not available locally or the local backend is unreachable) |

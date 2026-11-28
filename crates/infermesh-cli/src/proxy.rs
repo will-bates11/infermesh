@@ -94,6 +94,35 @@ async fn health() -> &'static str {
     "ok"
 }
 
+/// Answer for a path no route matches.
+///
+/// Every handled error uses the OpenAI error envelope and SDKs parse it to
+/// build their exception. An unmatched path answered 404 with an empty body,
+/// which they report as a JSON decode failure instead of a not-found.
+async fn not_found(method: axum::http::Method, uri: axum::http::Uri) -> Response {
+    let path = uri.path();
+    let mut message = format!("Unknown route: {method} {path}");
+    // Newer OpenAI SDKs default to the Responses API, so this is the unknown
+    // route a new user is most likely to hit. Say what to use instead.
+    if path == "/v1/responses" || path.starts_with("/v1/responses/") {
+        message.push_str(
+            ". The Responses API is not supported; use /v1/chat/completions \
+             (in the OpenAI SDK, client.chat.completions.create)",
+        );
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorResponse {
+            error: ErrorBody {
+                message,
+                r#type: "invalid_request_error".to_string(),
+                code: Some("unknown_route".to_string()),
+            },
+        }),
+    )
+        .into_response()
+}
+
 /// Middleware that records per-request Prometheus counters and latency histograms.
 async fn metrics_middleware(request: Request<axum::body::Body>, next: Next) -> Response {
     let path = request.uri().path().to_string();
@@ -176,7 +205,7 @@ async fn auth_middleware(
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
+        .and_then(crate::auth::bearer_token);
 
     match state.auth.authenticate(token) {
         AuthOutcome::Disabled => {
@@ -189,13 +218,21 @@ async fn auth_middleware(
             state.auth.record_request(idx, response.status().as_str());
             response
         }
-        AuthOutcome::RateLimited(idx) => {
+        AuthOutcome::RateLimited(idx, retry_after_secs) => {
             let name = state.auth.key_name(idx).to_string();
             prom_metrics::REQUESTS_BY_KEY
                 .with_label_values(&[name.as_str(), "429"])
                 .inc();
             (
                 StatusCode::TOO_MANY_REQUESTS,
+                // The bucket's refill time is known exactly, so say it.
+                // Retry middleware honours this and otherwise falls back to
+                // blind backoff, which on a small per-minute quota either
+                // hammers the node or waits far longer than it needs to.
+                [(
+                    axum::http::header::RETRY_AFTER,
+                    retry_after_secs.to_string(),
+                )],
                 Json(ErrorResponse {
                     error: ErrorBody {
                         message: "Per-key request rate limit exceeded".to_string(),
@@ -316,6 +353,10 @@ pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Route
 
     let api_routes = Router::new()
         .route("/v1/models", get(handlers::models::list_models))
+        // A wildcard, not a single segment: model ids can contain slashes
+        // (`hf.co/org/name:tag`). The static `/v1/models/pull` route still
+        // wins for that exact path.
+        .route("/v1/models/{*id}", get(handlers::models::get_model))
         .route(
             "/v1/chat/completions",
             post(handlers::chat_completions::chat_completions),
@@ -374,6 +415,7 @@ pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Route
             get(handlers::dashboard::dashboard_md_js),
         )
         .merge(api_routes)
+        .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn(metrics_middleware))
         // Request-id middleware is added LAST so it's the OUTERMOST layer.
