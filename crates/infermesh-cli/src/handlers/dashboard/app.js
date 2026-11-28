@@ -870,7 +870,28 @@
     if (want && names.indexOf(want) >= 0) sel.value = want;
   }
 
+  // Scope of the key in use, from /v1/status: null until the first response.
+  // An inference key is served a reduced status (model names only) and gets
+  // 403 from every management route, so nothing below asks for those.
+  var scope = null;
+
   function render(s) {
+    var was = scope;
+    // A daemon that predates scopes sends none; every key was admin there.
+    scope = s.scope === 'inference' ? 'inference' : 'admin';
+    document.body.classList.toggle('inference', scope === 'inference');
+
+    if (scope === 'inference') {
+      allModels = (s.local_models || []).map(function (m) {
+        return { model: m, peer: 'local', local: true };
+      }).concat((s.mesh_models || []).map(function (m) {
+        return { model: m.model, peer: '', local: false };
+      }));
+      modelOptions(allModels);
+      return;
+    }
+    if (was !== 'admin') refreshTrust();
+
     var peers = s.peers || [];
     renderStats(s, peers);
     renderPeers(peers);
@@ -907,8 +928,9 @@
     if (!v) return;
     try { sessionStorage.setItem('infermesh_key', v); } catch (e) { /* private mode */ }
     $('key').value = '';
+    // A different key may carry a different scope; the next status says which.
+    scope = null;
     refresh();
-    refreshTrust();
   });
   $('key').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('save').click(); });
 
@@ -994,6 +1016,10 @@
   var trustDefaultAllow = true;
 
   function refreshTrust() {
+    // Admin only. Before the first status the scope is unknown, and asking
+    // anyway would be a guaranteed 403 for an inference key; render() calls
+    // this as soon as it learns the key is an admin one.
+    if (scope !== 'admin') return Promise.resolve();
     return fetch('/v1/trust', { headers: authHeaders() }).then(function (resp) {
       if (!resp.ok) { $('trust-card').style.display = 'none'; return; }
       return resp.json().then(function (p) {

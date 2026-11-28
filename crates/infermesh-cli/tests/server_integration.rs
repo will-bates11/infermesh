@@ -1627,6 +1627,16 @@ fn key(name: &str, secret: &str, rate: Option<u32>) -> ApiKeyConfig {
         name: name.to_string(),
         key: secret.to_string(),
         rate_per_minute: rate,
+        scope: None,
+    }
+}
+
+/// A named key granted the admin scope. Plain `key()` entries are limited to
+/// inference, as an entry with no `scope` is in a real config.
+fn admin_key(name: &str, secret: &str) -> ApiKeyConfig {
+    ApiKeyConfig {
+        scope: Some("admin".to_string()),
+        ..key(name, secret, None)
     }
 }
 
@@ -1638,7 +1648,11 @@ async fn test_multi_key_auth_and_per_key_attribution() {
     let ollama = mock_ollama(vec!["m1"], "hi").await;
     let auth = AuthConfig {
         api_key: None,
-        keys: vec![key("alice", "sk-alice", None), key("bob", "sk-bob", None)],
+        keys: vec![
+            key("alice", "sk-alice", None),
+            key("bob", "sk-bob", None),
+            admin_key("ops", "sk-ops"),
+        ],
     };
     let addr = auth_server(&format!("http://{ollama}"), auth).await;
     let client = reqwest::Client::new();
@@ -1673,12 +1687,12 @@ async fn test_multi_key_auth_and_per_key_attribution() {
         assert_eq!(r.status(), 200, "bob authenticates");
     }
 
-    // /v1/status (itself behind auth) surfaces per-key attribution. The
-    // in-flight status call is recorded after its body is built, so the body
-    // reflects the earlier calls: alice >= 1 (the models call), bob == 2.
+    // /v1/status surfaces per-key attribution to an admin key. Usage of every
+    // key is exactly what an inference key must not see, so this reads it as
+    // ops rather than as alice. alice == 1 (the models call), bob == 2.
     let r = client
         .get(format!("http://{addr}/v1/status"))
-        .bearer_auth("sk-alice")
+        .bearer_auth("sk-ops")
         .send()
         .await
         .unwrap();
@@ -1692,9 +1706,10 @@ async fn test_multi_key_auth_and_per_key_attribution() {
             .as_u64()
             .unwrap()
     };
-    assert!(
-        count("alice") >= 1,
-        "alice attributed at least the models call"
+    assert_eq!(
+        count("alice"),
+        1,
+        "alice attributed exactly the models call"
     );
     assert_eq!(count("bob"), 2, "bob attributed exactly two calls");
 }
@@ -1773,7 +1788,7 @@ async fn test_token_usage_attributed_per_key() {
     let ollama = mock_ollama(vec!["m1"], "hi").await;
     let auth = AuthConfig {
         api_key: None,
-        keys: vec![key("alice", "sk-alice", None)],
+        keys: vec![key("alice", "sk-alice", None), admin_key("ops", "sk-ops")],
     };
     let addr = auth_server(&format!("http://{ollama}"), auth).await;
     let client = reqwest::Client::new();
@@ -1792,7 +1807,7 @@ async fn test_token_usage_attributed_per_key() {
 
     let r = client
         .get(format!("http://{addr}/v1/status"))
-        .bearer_auth("sk-alice")
+        .bearer_auth("sk-ops")
         .send()
         .await
         .unwrap();
@@ -2658,7 +2673,10 @@ async fn metrics_is_behind_the_key_when_the_api_is() {
     let ollama = mock_ollama(vec!["m1"], "hi").await;
     let auth = AuthConfig {
         api_key: None,
-        keys: vec![key("alice", "sk-alice", None)],
+        keys: vec![
+            key("alice", "sk-alice", None),
+            admin_key("scraper", "sk-scraper"),
+        ],
     };
     let addr = auth_server(&format!("http://{ollama}"), auth).await;
     let client = reqwest::Client::new();
@@ -2671,13 +2689,27 @@ async fn metrics_is_behind_the_key_when_the_api_is() {
         "an authenticated node must not disclose key names to an anonymous caller"
     );
 
+    // Nor to a caller who only holds an inference key: the endpoint names
+    // every other key and every peer.
     let r = client
         .get(&metrics)
         .bearer_auth("sk-alice")
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 200, "a valid key still scrapes");
+    assert_eq!(r.status(), 403, "an inference key must not scrape");
+    assert!(
+        !r.text().await.unwrap().contains("infermesh_"),
+        "the refusal must not carry any metrics"
+    );
+
+    let r = client
+        .get(&metrics)
+        .bearer_auth("sk-scraper")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "an admin key still scrapes");
     assert!(
         r.text().await.unwrap().contains("infermesh_"),
         "the authenticated scrape returns real metrics, not an empty body"
@@ -2752,4 +2784,282 @@ async fn metrics_stays_open_when_nothing_else_is_protected() {
             .status(),
         200,
     );
+}
+
+/// Every management route, as (method, path, body). These decide who is in
+/// the mesh and what they may use, so an inference key must be refused on
+/// each one. A new management route belongs in this list.
+fn management_routes() -> Vec<(reqwest::Method, &'static str, serde_json::Value)> {
+    use reqwest::Method;
+    use serde_json::json;
+    vec![
+        (Method::POST, "/v1/invite", json!({})),
+        (Method::POST, "/v1/peers", json!({ "invite": "mesh3-x" })),
+        (Method::DELETE, "/v1/peers/abc", json!(null)),
+        (Method::GET, "/v1/trust", json!(null)),
+        (
+            Method::POST,
+            "/v1/trust",
+            json!({ "action": "set_default", "allow": true }),
+        ),
+        (
+            Method::POST,
+            "/v1/models/pull",
+            json!({ "model": "m1", "anywhere": true }),
+        ),
+    ]
+}
+
+async fn call(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    token: &str,
+    (method, path, body): (reqwest::Method, &str, serde_json::Value),
+) -> reqwest::Response {
+    let mut req = client
+        .request(method, format!("http://{addr}{path}"))
+        .bearer_auth(token);
+    if !body.is_null() {
+        req = req.json(&body);
+    }
+    req.send().await.unwrap()
+}
+
+/// A key issued for inference could mint invites, add and remove peers and
+/// rewrite the trust policy, because the auth layer only asked whether the
+/// key was configured (#145). Each management route now needs the admin
+/// scope, and says so with 403 rather than 401.
+#[tokio::test]
+async fn inference_key_is_refused_on_every_management_route() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: None,
+        keys: vec![key("alice", "sk-alice", None)],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+
+    for route in management_routes() {
+        let label = format!("{} {}", route.0, route.1);
+        let r = call(&client, addr, "sk-alice", route).await;
+        assert_eq!(r.status(), 403, "{label} must refuse an inference key");
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(
+            body["error"]["code"], "insufficient_scope",
+            "{label} must say the key is valid but lacks the scope: {body}"
+        );
+    }
+
+    // The same key keeps everything it was issued for.
+    let r = client
+        .get(format!("http://{addr}/v1/models"))
+        .bearer_auth("sk-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "an inference key still lists models");
+    let r = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .bearer_auth("sk-alice")
+        .json(&serde_json::json!({
+            "model": "m1",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "an inference key still runs completions");
+}
+
+/// The scope check must not lock out the keys that are meant to administer
+/// the node: a named key with `scope = "admin"`, and the legacy single
+/// `api_key`, which predates scopes and is how a one-key node is run.
+#[tokio::test]
+async fn admin_and_legacy_keys_pass_the_scope_check() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: Some("legacy-secret".to_string()),
+        keys: vec![admin_key("ops", "sk-ops")],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+
+    for token in ["sk-ops", "legacy-secret"] {
+        for route in management_routes() {
+            let label = format!("{} {} as {token}", route.0, route.1);
+            let status = call(&client, addr, token, route).await.status();
+            // This server has no mesh, so the handlers answer with their own
+            // errors. What matters is that the request reached one.
+            assert_ne!(status, 403, "{label} must not be refused for scope");
+            assert_ne!(status, 401, "{label} must authenticate");
+        }
+    }
+}
+
+/// A wrong or missing token on a management route is still 401. The scope
+/// check must not turn "who are you" into "you may not", or leak that a route
+/// is admin-only to a caller with no key at all.
+#[tokio::test]
+async fn management_routes_still_answer_401_without_a_valid_key() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: None,
+        keys: vec![admin_key("ops", "sk-ops")],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+
+    for route in management_routes() {
+        let label = format!("{} {}", route.0, route.1);
+        let r = call(&client, addr, "not-a-key", route).await;
+        assert_eq!(r.status(), 401, "{label} with a wrong key");
+    }
+}
+
+/// A node with no keys configured is unchanged: there is no scope to lack.
+#[tokio::test]
+async fn unauthenticated_node_keeps_management_routes_open() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let addr = serve(no_mesh_state(&format!("http://{ollama}"))).await;
+    let client = reqwest::Client::new();
+
+    for (method, path, body) in management_routes() {
+        let mut req = client.request(method.clone(), format!("http://{addr}{path}"));
+        if !body.is_null() {
+            req = req.json(&body);
+        }
+        let status = req.send().await.unwrap().status();
+        assert_ne!(status, 403, "{method} {path} on a node with no keys");
+        assert_ne!(status, 401, "{method} {path} on a node with no keys");
+    }
+
+    let body: serde_json::Value = client
+        .get(format!("http://{addr}/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["scope"], "admin");
+}
+
+/// `/v1/status` is how a client learns which models exist, so an inference
+/// key needs it. It is also the fullest description of the mesh the API
+/// offers. An inference key gets the first without the second.
+#[tokio::test]
+async fn inference_key_gets_a_reduced_status_with_no_topology() {
+    init_crypto();
+
+    let ollama_a = mock_ollama(vec!["only-on-a"], "from-a").await;
+    let ollama_b = mock_ollama(vec!["only-on-b"], "from-b").await;
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
+    let (mesh_b, addr_b) = make_mesh_node("secret-peer-b", format!("http://{ollama_b}")).await;
+    mesh_b
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "only-on-b".to_string(),
+            ..Default::default()
+        }])
+        .await;
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let auth = AuthConfig {
+        api_key: None,
+        keys: vec![
+            key("alice", "sk-alice", Some(1000)),
+            admin_key("ops", "sk-ops"),
+        ],
+    };
+    let addr = serve(AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        mesh: Some(Arc::clone(&mesh_a)),
+        auth: Arc::new(AuthState::from_config(&auth)),
+        node_name: "node-a".to_string(),
+    })
+    .await;
+    let client = reqwest::Client::new();
+    let chat = |token: &'static str| {
+        client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "model": "only-on-b",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+    };
+    // Put a routing decision in the log so there is something to withhold.
+    assert_eq!(chat("sk-alice").await.unwrap().status(), 200);
+
+    let status = |token: &'static str| {
+        client
+            .get(format!("http://{addr}/v1/status"))
+            .bearer_auth(token)
+            .send()
+    };
+
+    // The admin view, to prove the withheld data exists on this node.
+    let full: serde_json::Value = status("sk-ops").await.unwrap().json().await.unwrap();
+    assert_eq!(full["scope"], "admin");
+    assert_eq!(full["peers"][0]["node_name"], "secret-peer-b");
+    assert_eq!(full["mesh_models"][0]["peer"], "secret-peer-b");
+    assert!(!full["recent_routes"].as_array().unwrap().is_empty());
+    assert!(!full["auth_keys"].as_array().unwrap().is_empty());
+
+    let r = status("sk-alice").await.unwrap();
+    assert_eq!(r.status(), 200, "an inference key may read status");
+    let text = r.text().await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+
+    // Exactly these fields. An allowlist, so a field added to the full status
+    // later fails here instead of quietly reaching inference keys.
+    let mut fields: Vec<&str> = body
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "local_models",
+            "mesh_active",
+            "mesh_models",
+            "node_name",
+            "scope"
+        ]
+    );
+    assert_eq!(body["scope"], "inference");
+    assert_eq!(body["node_name"], "node-a");
+    assert_eq!(body["mesh_active"], true);
+    assert_eq!(body["local_models"], serde_json::json!(["only-on-a"]));
+    assert_eq!(
+        body["mesh_models"],
+        serde_json::json!([{ "model": "only-on-b" }]),
+        "a mesh model is named without the peer that serves it"
+    );
+
+    // And nothing identifying the peer or the other keys anywhere in the
+    // body, whatever field it might have been nested under.
+    let peer_fingerprint = full["peers"][0]["fingerprint"].as_str().unwrap();
+    for secret in [
+        "secret-peer-b",
+        peer_fingerprint,
+        &addr_b.to_string(),
+        "ops",
+        "rate_per_minute",
+    ] {
+        assert!(
+            !text.contains(secret),
+            "reduced status must not contain {secret:?}: {text}"
+        );
+    }
 }

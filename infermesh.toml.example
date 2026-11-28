@@ -54,6 +54,13 @@ cpu_only_penalty_ms = 2000
 # usage is attributed per key (see /v1/status and the
 # infermesh_http_requests_by_key_total metric), and an optional rate_per_minute
 # applies a per-key request quota (callers over quota get HTTP 429).
+#
+# Each named key has a scope. With no `scope` line a key is limited to
+# inference: chat, completions, embeddings, the model list, and a reduced
+# /v1/status that names models but not peers. It cannot mint invites, add or
+# remove peers, edit the trust policy, pull models onto peers, or read
+# /metrics. Set scope = "admin" on a key that should be able to. The single
+# api_key above is always admin. Any other scope value is refused at startup.
 # [[auth.keys]]
 # name = "alice"
 # key = "sk-alice-your-secret"
@@ -62,6 +69,11 @@ cpu_only_penalty_ms = 2000
 # [[auth.keys]]
 # name = "bob"
 # key = "sk-bob-your-secret"
+#
+# [[auth.keys]]
+# name = "ops"
+# key = "sk-ops-your-secret"
+# scope = "admin"
 
 [metrics]
 # Whether /metrics requires the same Bearer token as /v1/*.
@@ -83,8 +95,10 @@ cpu_only_penalty_ms = 2000
 # with no keys the auth layer admits every caller, so it would read as
 # protection and provide none.
 #
-# An authenticated scrape counts against the presenting key's rate_per_minute,
-# so give a scraper its own key with no quota rather than sharing a limited one.
+# An authenticated scrape needs a key with scope = "admin", since the endpoint
+# names every key and every peer. It counts against the presenting key's
+# rate_per_minute, so give a scraper its own admin key with no quota rather
+# than sharing a limited one.
 
 [cors]
 # Origins allowed to make cross-origin requests to the proxy.

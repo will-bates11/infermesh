@@ -25,6 +25,15 @@ pub enum ConfigError {
          api_key or [[auth.keys]] entry, or remove the setting."
     )]
     MetricsAuthWithoutKeys { path: String },
+    #[error(
+        "unrecognized scope {scope:?} for API key {name:?} in {path}; expected one of: \
+         inference, admin"
+    )]
+    UnknownKeyScope {
+        path: String,
+        name: String,
+        scope: String,
+    },
 }
 
 /// Backend kinds the daemon knows how to build. An unrecognized kind (a typo,
@@ -203,10 +212,11 @@ fn default_peer_idle_timeout_secs() -> u64 {
 /// Two forms, which may be combined:
 ///   - `api_key`: a single shared Bearer token (the original form). Kept for
 ///     backward compatibility; internally it is treated as a key named
-///     `"default"`.
+///     `"default"`, and it always carries the admin scope.
 ///   - `keys`: multiple named keys (`[[auth.keys]]`), each identifying a
 ///     distinct caller so usage can be attributed and a per-key request-rate
-///     quota applied.
+///     quota applied. A named key is limited to inference unless it sets
+///     `scope = "admin"`.
 ///
 /// If neither is set, the HTTP API is unauthenticated (unchanged default).
 #[derive(Debug, Deserialize, Default)]
@@ -240,6 +250,55 @@ pub struct ApiKeyConfig {
     /// token-bucket limiter. `None` means unlimited.
     #[serde(default)]
     pub rate_per_minute: Option<u32>,
+    /// What this key may do: `"inference"` or `"admin"`. Absent means
+    /// inference, so a key handed to someone to run completions cannot also
+    /// change who is in the mesh. Kept as a string and validated in
+    /// [`Config::load`] so a typo is reported against the key it belongs to.
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+impl ApiKeyConfig {
+    /// The scope this entry asks for. `Err` carries the unrecognized value.
+    pub fn resolved_scope(&self) -> Result<KeyScope, String> {
+        match self.scope.as_deref() {
+            None => Ok(KeyScope::Inference),
+            Some(raw) => KeyScope::parse(raw).ok_or_else(|| raw.to_string()),
+        }
+    }
+}
+
+/// What an API key is allowed to do.
+///
+/// The split exists because the management routes (minting invites, adding
+/// and removing peers, editing the trust policy, pulling models onto peers)
+/// decide who is in the mesh and what they may use. A key issued so someone
+/// can run completions must not carry that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyScope {
+    /// Chat, completions, embeddings, the model list, and a reduced status.
+    Inference,
+    /// Everything, including the management routes and `/metrics`.
+    Admin,
+}
+
+impl KeyScope {
+    /// Parse the config spelling. Exact match only: accepting near misses
+    /// would mean guessing which privilege level a typo was meant to be.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "inference" => Some(Self::Inference),
+            "admin" => Some(Self::Admin),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inference => "inference",
+            Self::Admin => "admin",
+        }
+    }
 }
 
 /// Prometheus `/metrics` exposure.
@@ -478,6 +537,20 @@ impl Config {
             return Err(ConfigError::MetricsAuthWithoutKeys {
                 path: path.display().to_string(),
             });
+        }
+
+        // Fail closed on an unrecognized key scope. Falling back to either
+        // scope would be a guess about privilege: admin hands out management
+        // access nobody asked for, inference silently breaks a key the
+        // operator meant to administer with.
+        for key in &config.auth.keys {
+            if let Err(scope) = key.resolved_scope() {
+                return Err(ConfigError::UnknownKeyScope {
+                    path: path.display().to_string(),
+                    name: key.name.clone(),
+                    scope,
+                });
+            }
         }
 
         Ok(config)
@@ -818,5 +891,64 @@ mod tests {
         assert_eq!(cfg.backend.kind, "openai");
         assert_eq!(cfg.backend.url.as_deref(), Some("http://localhost:8000"));
         assert_eq!(cfg.backend.api_key.as_deref(), Some("sk-test"));
+    }
+
+    #[test]
+    fn named_key_without_a_scope_is_inference_only() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("infermesh.toml"),
+            "[[auth.keys]]\nname = \"alice\"\nkey = \"sk-alice\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(dir.path()).unwrap();
+        assert_eq!(cfg.auth.keys[0].resolved_scope(), Ok(KeyScope::Inference));
+    }
+
+    #[test]
+    fn named_key_can_be_granted_admin() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("infermesh.toml"),
+            "[[auth.keys]]\nname = \"ops\"\nkey = \"sk-ops\"\nscope = \"admin\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(dir.path()).unwrap();
+        assert_eq!(cfg.auth.keys[0].resolved_scope(), Ok(KeyScope::Admin));
+    }
+
+    #[test]
+    fn unknown_key_scope_is_refused_and_names_the_key() {
+        // "Admin" is the instructive case: a capitalization slip must not be
+        // read as either privilege level.
+        for bad in ["Admin", "root", "", "inference "] {
+            let dir = TempDir::new().unwrap();
+            std::fs::write(
+                dir.path().join("infermesh.toml"),
+                format!("[[auth.keys]]\nname = \"ops\"\nkey = \"sk-ops\"\nscope = \"{bad}\"\n"),
+            )
+            .unwrap();
+            let err = Config::load(dir.path()).expect_err("an unknown scope must not load");
+            assert!(
+                matches!(&err, ConfigError::UnknownKeyScope { name, scope, .. }
+                    if name == "ops" && scope == bad),
+                "scope {bad:?} gave {err:?}"
+            );
+            assert!(err.to_string().contains("\"ops\""), "{err}");
+        }
+    }
+
+    #[test]
+    fn non_string_key_scope_is_a_parse_error() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("infermesh.toml"),
+            "[[auth.keys]]\nname = \"ops\"\nkey = \"sk-ops\"\nscope = true\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            Config::load(dir.path()),
+            Err(ConfigError::Parse { .. })
+        ));
     }
 }

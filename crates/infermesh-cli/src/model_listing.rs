@@ -55,7 +55,10 @@ impl LocalModel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshModel {
     pub name: String,
-    pub peer: String,
+    /// The peer a request for this model would be sent to. `None` when the
+    /// daemon withheld it: an inference-scoped API key is told which models
+    /// exist, not which node serves them.
+    pub peer: Option<String>,
 }
 
 /// Which component answered, since that determines what the answer can cover.
@@ -118,8 +121,7 @@ impl ModelListing {
                             peer: entry
                                 .get("peer")
                                 .and_then(|p| p.as_str())
-                                .unwrap_or("unknown")
-                                .to_string(),
+                                .map(str::to_string),
                         })
                     })
                     .collect()
@@ -250,7 +252,10 @@ impl ModelListing {
                 println!();
                 println!("Mesh models:");
                 for m in entries {
-                    println!("  {} (from {})", m.name, m.peer);
+                    match &m.peer {
+                        Some(peer) => println!("  {} (from {peer})", m.name),
+                        None => println!("  {}", m.name),
+                    }
                 }
             }
         }
@@ -287,6 +292,21 @@ mod tests {
     }
 
     #[test]
+    fn mesh_model_without_a_peer_is_kept() {
+        // An inference-scoped key is told which mesh models exist but not
+        // which node serves them. The model must still be listed.
+        let status = serde_json::json!({
+            "local_models": [],
+            "mesh_models": [{ "model": "beta" }],
+        });
+        let listing = ModelListing::from_status(&status, "http://127.0.0.1:8080");
+        let mesh = listing.mesh.expect("mesh_models was present");
+        assert_eq!(mesh.len(), 1);
+        assert_eq!(mesh[0].name, "beta");
+        assert_eq!(mesh[0].peer, None);
+    }
+
+    #[test]
     fn the_daemon_answer_carries_both_halves() {
         let listing = ModelListing::from_status(&status_json(), "http://127.0.0.1:8080");
         assert_eq!(
@@ -300,7 +320,7 @@ mod tests {
         let mesh = listing.mesh.expect("a daemon can see the mesh");
         assert_eq!(
             mesh.iter()
-                .map(|m| (m.name.as_str(), m.peer.as_str()))
+                .map(|m| (m.name.as_str(), m.peer.as_deref().unwrap_or("")))
                 .collect::<Vec<_>>(),
             [("beta", "node-b"), ("gamma", "node-c")]
         );
