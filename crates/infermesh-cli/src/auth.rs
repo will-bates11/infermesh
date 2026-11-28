@@ -25,6 +25,17 @@ use subtle::ConstantTimeEq;
 
 use crate::prom_metrics;
 
+/// Extract the token from an `Authorization` header value.
+///
+/// The scheme is matched case-insensitively, as RFC 9110 section 11.1
+/// requires. It was compared as the literal `Bearer `, so a client that sent
+/// `bearer` was told its key was invalid when it was not.
+pub fn bearer_token(header: &str) -> Option<&str> {
+    let (scheme, rest) = header.trim().split_once(' ')?;
+    let token = rest.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
 /// One resolved API key: the secret plus its attribution name and optional
 /// quota. `requests` counts admitted requests for this key; `prompt_tokens` /
 /// `completion_tokens` accumulate this caller's token usage.
@@ -44,8 +55,10 @@ pub enum AuthOutcome {
     Disabled,
     /// Token matched key at this index and passed its rate limit.
     Authorized(usize),
-    /// Token matched a key but that key is over its per-minute quota.
-    RateLimited(usize),
+    /// Token matched a key but that key is over its per-minute quota. The
+    /// second value is how many whole seconds until the bucket next holds a
+    /// token, for the `Retry-After` header.
+    RateLimited(usize, u64),
     /// No configured key matched (or no token was supplied).
     Unauthenticated,
 }
@@ -179,9 +192,9 @@ impl AuthState {
         };
 
         if let Some(cap) = self.keys[idx].rate_per_minute
-            && !self.limiter.try_acquire(idx, cap)
+            && let Err(retry_after_secs) = self.limiter.try_acquire(idx, cap)
         {
-            return AuthOutcome::RateLimited(idx);
+            return AuthOutcome::RateLimited(idx, retry_after_secs);
         }
         AuthOutcome::Authorized(idx)
     }
@@ -297,14 +310,18 @@ impl KeyRateLimiter {
         }
     }
 
-    /// Try to consume one token for key `idx`. Returns true if admitted.
-    fn try_acquire(&self, idx: usize, cap_per_minute: u32) -> bool {
+    /// Try to consume one token for key `idx`. `Err` carries the whole
+    /// seconds until a token will be available, rounded up and at least 1, so
+    /// a caller that waits exactly that long is admitted.
+    fn try_acquire(&self, idx: usize, cap_per_minute: u32) -> Result<(), u64> {
+        // A quota of zero never refills. A minute is as good an answer as
+        // any; the key is switched off until the config changes.
         if cap_per_minute == 0 {
-            return false;
+            return Err(60);
         }
         let mut buckets = self.buckets.lock().unwrap();
         let Some(bucket) = buckets.get_mut(idx) else {
-            return false;
+            return Err(60);
         };
         let now = Instant::now();
         let cap = cap_per_minute as f64;
@@ -323,9 +340,10 @@ impl KeyRateLimiter {
 
         if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
-            true
+            Ok(())
         } else {
-            false
+            let wait = (1.0 - bucket.tokens) / refill_per_sec;
+            Err((wait.ceil() as u64).max(1))
         }
     }
 }
@@ -495,8 +513,48 @@ mod tests {
         }
         assert!(matches!(
             auth.authenticate(Some("sk-capped")),
-            AuthOutcome::RateLimited(_)
+            AuthOutcome::RateLimited(_, _)
         ));
+    }
+
+    #[test]
+    fn rate_limited_outcome_says_how_long_to_wait() {
+        // 3 per minute refills one token every 20 seconds. Having just spent
+        // the last one, the wait is a full interval, and never zero.
+        let auth = AuthState::from_config(&cfg(None, vec![key("capped", "sk-capped", Some(3))]));
+        for _ in 0..3 {
+            auth.authenticate(Some("sk-capped"));
+        }
+        match auth.authenticate(Some("sk-capped")) {
+            AuthOutcome::RateLimited(_, secs) => {
+                assert!((1..=20).contains(&secs), "retry after {secs}s")
+            }
+            _ => panic!("the fourth request must be rate limited"),
+        }
+        // A quota of zero still answers with a usable value.
+        let off = AuthState::from_config(&cfg(None, vec![key("off", "sk-off", Some(0))]));
+        assert!(matches!(
+            off.authenticate(Some("sk-off")),
+            AuthOutcome::RateLimited(_, 60)
+        ));
+    }
+
+    #[test]
+    fn bearer_scheme_is_matched_without_regard_to_case() {
+        for header in [
+            "Bearer sk-1",
+            "bearer sk-1",
+            "BEARER sk-1",
+            "Bearer   sk-1",
+            "  Bearer sk-1  ",
+        ] {
+            assert_eq!(bearer_token(header), Some("sk-1"), "{header:?}");
+        }
+        for header in ["", "Bearer", "Bearer ", "Basic sk-1", "sk-1", "Bearersk-1"] {
+            assert_eq!(bearer_token(header), None, "{header:?}");
+        }
+        // The token itself is not altered: keys are compared byte for byte.
+        assert_eq!(bearer_token("bearer SK-Mixed"), Some("SK-Mixed"));
     }
 
     #[test]

@@ -3606,3 +3606,217 @@ async fn oversize_body_is_413() {
         .unwrap();
     assert_eq!(r.status(), 400);
 }
+
+/// RFC 9110 makes the authentication scheme case-insensitive. `bearer` was
+/// answered 401 "Invalid or missing API key" with a valid key (#151).
+#[tokio::test]
+async fn bearer_scheme_is_case_insensitive() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: Some("s3cret".to_string()),
+        keys: vec![],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+    let models = format!("http://{addr}/v1/models");
+
+    for header in ["Bearer s3cret", "bearer s3cret", "BEARER s3cret"] {
+        let r = client
+            .get(&models)
+            .header("authorization", header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{header:?}");
+    }
+    // A different scheme, or the right scheme with the wrong key, is still
+    // refused.
+    for header in ["Basic s3cret", "bearer wrong", "s3cret"] {
+        let r = client
+            .get(&models)
+            .header("authorization", header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401, "{header:?}");
+    }
+}
+
+/// A 429 from the per-key limiter says when to come back (#151).
+#[tokio::test]
+async fn per_key_429_carries_retry_after() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: None,
+        // 2 per minute: one token every 30 seconds.
+        keys: vec![key("capped", "sk-capped", Some(2))],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+    let models = format!("http://{addr}/v1/models");
+
+    for _ in 0..2 {
+        let r = client
+            .get(&models)
+            .bearer_auth("sk-capped")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(
+            r.headers().get("retry-after").is_none(),
+            "an admitted request has nothing to wait for"
+        );
+    }
+    let r = client
+        .get(&models)
+        .bearer_auth("sk-capped")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 429);
+    let secs: u64 = r
+        .headers()
+        .get("retry-after")
+        .expect("a 429 must carry Retry-After")
+        .to_str()
+        .unwrap()
+        .parse()
+        .expect("Retry-After must be whole seconds");
+    assert!((1..=30).contains(&secs), "Retry-After: {secs}");
+}
+
+/// `GET /v1/models/{id}` is part of the OpenAI models API and was a bare 404
+/// (#151).
+#[tokio::test]
+async fn a_single_model_can_be_retrieved() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1", "hf.co/org/name:q4"], "hi").await;
+    let addr = serve(no_mesh_state(&format!("http://{ollama}"))).await;
+    let client = reqwest::Client::new();
+
+    let listed: serde_json::Value = client
+        .get(format!("http://{addr}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // Ids with a colon and with slashes both resolve.
+    for id in ["m1", "hf.co/org/name:q4"] {
+        let r = client
+            .get(format!("http://{addr}/v1/models/{id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{id}");
+        let model: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(model["id"], id);
+        assert_eq!(model["object"], "model");
+        let from_list = listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap();
+        assert_eq!(&model, from_list, "retrieve and list must agree on {id}");
+    }
+
+    let r = client
+        .get(format!("http://{addr}/v1/models/nope"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let err: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(err["error"]["type"], "model_not_found", "{err}");
+
+    // The pull route keeps its path: a GET there is a wrong method, not a
+    // lookup of a model called "pull".
+    let r = client
+        .get(format!("http://{addr}/v1/models/pull"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 405);
+}
+
+/// Retrieval sits behind the same key as the listing.
+#[tokio::test]
+async fn retrieving_a_model_requires_the_api_key() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let auth = AuthConfig {
+        api_key: None,
+        keys: vec![key("alice", "sk-alice", None)],
+    };
+    let addr = auth_server(&format!("http://{ollama}"), auth).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/v1/models/m1");
+
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+    let r = client
+        .get(&url)
+        .bearer_auth("sk-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "an inference key may retrieve a model");
+}
+
+/// An unmatched path answered 404 with an empty body, which an SDK reports as
+/// a JSON decode failure instead of a not-found (#151).
+#[tokio::test]
+async fn unknown_routes_return_the_error_envelope() {
+    init_crypto();
+    let addr = serve(no_mesh_state("http://127.0.0.1:1")).await;
+    let client = reqwest::Client::new();
+
+    let r = client
+        .get(format!("http://{addr}/v1/nope"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let err: serde_json::Value = r.json().await.expect("a JSON body, not an empty one");
+    assert_eq!(err["error"]["type"], "invalid_request_error");
+    assert_eq!(err["error"]["code"], "unknown_route");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("GET /v1/nope"),
+        "{err}"
+    );
+
+    // The Responses API is what a current OpenAI SDK reaches for first.
+    let r = client
+        .post(format!("http://{addr}/v1/responses"))
+        .json(&serde_json::json!({"model": "m1", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let err: serde_json::Value = r.json().await.unwrap();
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("/v1/chat/completions"),
+        "the message should say what to use instead: {err}"
+    );
+
+    // Known routes are untouched by the fallback.
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+}
