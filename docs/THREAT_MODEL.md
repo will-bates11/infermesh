@@ -224,7 +224,7 @@ A `[[auth.keys]]` entry is `inference` unless it sets `scope = "admin"`. The sin
 
 The default is the restrictive one because of what the management routes are worth to someone who should not have them. Under trust-on-first-use, an invite admits whoever redeems it as a trusted peer; the trust policy is the only thing limiting what a peer may ask for; removing peers takes the mesh away from every other user of the node. A key given to a colleague so they can use a model should not be able to do any of that, and before scopes existed it could.
 
-What an inference key can still learn: this node's name, whether the mesh is up, and the names of the models reachable from here, including ones served by peers. It is not told which peer serves a model, how many peers there are, their names, addresses or fingerprints, the routing log, or the names, quotas and usage of other keys. Those are withheld from `/v1/status` for such a key, and `/metrics`, which carries the same facts as labels, is refused outright.
+What an inference key can still learn: this node's name, whether the mesh is up, and the names of the models reachable from here, including ones served by peers. It is not told which peer serves a model, how many peers there are, their names, addresses or fingerprints, the routing log, or the names, quotas and usage of other keys. Those are withheld from `/v1/status` for such a key, `/v1/models` lists a mesh model's provider as `mesh` without naming the node, and `/metrics`, which carries the same facts as labels, is refused outright.
 
 Limits of the scope split:
 
