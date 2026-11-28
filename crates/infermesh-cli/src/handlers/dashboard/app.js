@@ -22,7 +22,24 @@
     if (!node || node.__html === html) return;
     node.__html = html;
     node.innerHTML = html;
+    size(node);
   }
+
+  // The page is served with `style-src 'self'`, which discards every inline
+  // style attribute, in markup and in strings assigned to innerHTML alike.
+  // Sizes that depend on data (a meter's fill, a sparkline bar) are therefore
+  // emitted as data-w / data-h percentages and applied here through the
+  // CSSOM, which the policy does allow. Everything else is a class.
+  function size(root) {
+    Array.prototype.forEach.call(root.querySelectorAll('[data-w]'), function (el) {
+      el.style.width = el.getAttribute('data-w') + '%';
+    });
+    Array.prototype.forEach.call(root.querySelectorAll('[data-h]'), function (el) {
+      el.style.height = el.getAttribute('data-h') + '%';
+    });
+  }
+
+  function show(id, on) { $(id).classList.toggle('hide', !on); }
 
   function authHeaders() {
     var k = null;
@@ -202,7 +219,7 @@
         : convos.length + (convos.length === 1 ? ' conversation' : ' conversations');
 
     if (!convos.length) {
-      paint($('chat-list'), '<p class="hint" style="padding:8px 9px">No conversations yet.</p>');
+      paint($('chat-list'), '<p class="hint pad">No conversations yet.</p>');
       return;
     }
     paint($('chat-list'), convos.map(function (c) {
@@ -425,8 +442,8 @@
 
   function setBusy(on) {
     busy = on;
-    $('pg-send').style.display = on ? 'none' : '';
-    $('pg-stop').style.display = on ? '' : 'none';
+    show('pg-send', !on);
+    show('pg-stop', on);
   }
 
   function send() {
@@ -661,7 +678,7 @@
 
     paint($('stats'),
       tile('Mesh',
-        '<span style="color:var(--' + (s.mesh_active ? 'ok' : 'bad') + ')">' +
+        '<span class="c-' + (s.mesh_active ? 'ok' : 'bad') + '">' +
         (s.mesh_active ? 'up' : 'off') + '</span>',
         s.mesh_active ? 'listening for peers' : 'started without mesh networking') +
       tile('Peers', num(s.peer_count),
@@ -697,7 +714,7 @@
             '<span class="fp">' + esc(p.fingerprint) + '</span></span></div>';
         } },
       { label: 'Address', hide: true, cell: function (p) {
-          return '<span class="mono" style="color:var(--muted)">' + esc(p.addr) + '</span>';
+          return '<span class="mono c-muted">' + esc(p.addr) + '</span>';
         } },
       { label: 'Health', cell: function (p) {
           var h = health(p.metrics);
@@ -715,7 +732,7 @@
             : (p.accelerator === false ? '<span class="tag warn" title="Models are resident, none on an accelerator">CPU</span>'
             : '<span class="tag" title="This peer does not report residency">unknown</span>');
           if (!loaded.length) {
-            return acc + ' <span style="color:var(--muted)">nothing loaded</span>';
+            return acc + ' <span class="c-muted">nothing loaded</span>';
           }
           return acc + ' <span class="mono" title="' + esc(loaded.join(', ')) +
             '">' + esc(loaded.length === 1 ? loaded[0] : loaded.length + ' resident') + '</span>';
@@ -724,26 +741,26 @@
           var w = worst === best ? 100 : Math.max(8, 100 * (1 - (p.routing_score - best) / (worst - best)));
           return '<div class="meter-wrap" title="Lower score routes first">' +
             '<span class="meter-lab">' + num(p.routing_score) + '</span>' +
-            '<span class="meter"><i class="pref" style="width:' + w.toFixed(1) + '%"></i></span></div>';
+            '<span class="meter"><i class="pref" data-w="' + w.toFixed(1) + '"></i></span></div>';
         } },
       { label: 'Traffic', hide: true, skip: manage, cell: function (p) {
           var m = p.metrics, tot = (m.successes || 0) + (m.failures || 0);
-          if (!tot) return '<span style="color:var(--muted)">no traffic</span>';
+          if (!tot) return '<span class="c-muted">no traffic</span>';
           return '<div class="meter-wrap"><span class="meter-lab">' +
-            '<span style="color:var(--ok)">' + num(m.successes) + '</span> / ' +
-            '<span style="color:var(--bad)">' + num(m.failures) + '</span></span>' +
-            '<span class="meter"><i class="ok" style="width:' + pct(m.successes, tot).toFixed(1) + '%"></i>' +
-            '<i class="bad" style="width:' + pct(m.failures, tot).toFixed(1) + '%"></i></span></div>';
+            '<span class="c-ok">' + num(m.successes) + '</span> / ' +
+            '<span class="c-bad">' + num(m.failures) + '</span></span>' +
+            '<span class="meter"><i class="ok" data-w="' + pct(m.successes, tot).toFixed(1) + '"></i>' +
+            '<i class="bad" data-w="' + pct(m.failures, tot).toFixed(1) + '"></i></span></div>';
         } },
       { label: 'Latency', num: true, hide: true, skip: manage, cell: function (p) {
           return p.metrics.avg_latency_ms
-            ? num(Math.round(p.metrics.avg_latency_ms)) + '<span style="color:var(--muted)">ms</span>'
-            : '<span style="color:var(--muted)">&mdash;</span>';
+            ? num(Math.round(p.metrics.avg_latency_ms)) + '<span class="c-muted">ms</span>'
+            : '<span class="c-muted">&mdash;</span>';
         } },
       { label: 'Active', num: true, hide: true, skip: manage, cell: function (p) {
           return p.metrics.active_requests
             ? '<span class="active-live"><span class="pulse up"></span>' + num(p.metrics.active_requests) + '</span>'
-            : '<span style="color:var(--muted)">0</span>';
+            : '<span class="c-muted">0</span>';
         } },
     ];
     cols = cols.filter(function (c) { return !c.skip; });
@@ -817,7 +834,7 @@
     // Newest first in the payload; the strip reads left to right as oldest to
     // newest so it matches the usual reading of a timeline.
     var strip = routes.slice(0, 40).reverse().map(function (r) {
-      return '<i class="' + (r.ok ? '' : 'bad') + '" style="height:' + (r.ok ? 100 : 60) + '%"></i>';
+      return '<i class="' + (r.ok ? '' : 'bad') + '" data-h="' + (r.ok ? 100 : 60) + '"></i>';
     }).join('');
 
     paint($('routes'), '<div class="spark" aria-hidden="true">' + strip + '</div>' +
@@ -830,7 +847,7 @@
   }
 
   function renderKeys(keys) {
-    $('keys-card').style.display = keys.length ? '' : 'none';
+    show('keys-card', keys.length > 0);
     if (!keys.length) return;
     paint($('keys'), table([
       { label: 'Key', cell: function (k) { return '<span class="nm">' + esc(k.name) + '</span>'; } },
@@ -840,7 +857,7 @@
       { label: 'Limit', cell: function (k) {
           return k.rate_per_minute != null
             ? '<span class="tag mono">' + esc(k.rate_per_minute) + '/min</span>'
-            : '<span style="color:var(--muted)">none</span>';
+            : '<span class="c-muted">none</span>';
         } },
     ], keys));
   }
@@ -1021,9 +1038,9 @@
     // this as soon as it learns the key is an admin one.
     if (scope !== 'admin') return Promise.resolve();
     return fetch('/v1/trust', { headers: authHeaders() }).then(function (resp) {
-      if (!resp.ok) { $('trust-card').style.display = 'none'; return; }
+      if (!resp.ok) { show('trust-card', false); return; }
       return resp.json().then(function (p) {
-        $('trust-card').style.display = '';
+        show('trust-card', true);
         trustDefaultAllow = !!p.default_allow;
         var d = $('trust-default');
         d.className = 'tag ' + (trustDefaultAllow ? 'warn' : 'ok');
@@ -1036,7 +1053,7 @@
         }
         paint($('trust-grants'), table([
           { label: 'Peer', cell: function (g) {
-              return '<span class="mono" style="color:var(--muted)">' + esc((g.peer || '').slice(0, 16)) + '…</span>';
+              return '<span class="mono c-muted">' + esc((g.peer || '').slice(0, 16)) + '…</span>';
             } },
           { label: 'Models', cell: function (g) {
               return (g.models && g.models.length)
@@ -1046,17 +1063,17 @@
           { label: 'Rate', hide: true, cell: function (g) {
               return g.rate_per_minute != null
                 ? '<span class="tag mono">' + esc(g.rate_per_minute) + '/min</span>'
-                : '<span style="color:var(--muted)">none</span>';
+                : '<span class="c-muted">none</span>';
             } },
           { label: 'Note', hide: true, cell: function (g) {
-              return g.note ? esc(g.note) : '<span style="color:var(--muted)">&mdash;</span>';
+              return g.note ? esc(g.note) : '<span class="c-muted">&mdash;</span>';
             } },
           { label: '', cell: function (g) {
               return '<button type="button" class="ghost mini" data-revoke-peer="' + esc(g.peer) + '">Revoke</button>';
             } },
         ], grants));
       });
-    }).catch(function () { $('trust-card').style.display = 'none'; });
+    }).catch(function () { show('trust-card', false); });
   }
 
   function trustEdit(payload) {
