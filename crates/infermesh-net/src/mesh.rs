@@ -66,6 +66,18 @@ pub struct PeerStatus {
     pub loaded_models: Vec<String>,
 }
 
+/// Whether a peer's models count as available through it.
+///
+/// A peer that advertises `accepting_requests = false` is shutting down, or
+/// has nothing it will let us use. Routing already skips such a peer. Every
+/// listing and the reachable set we advertise onward have to skip it too, or
+/// they describe models that a request for them will not be routed to:
+/// `/v1/models` and `/v1/status` kept showing a draining peer's models, and
+/// a node two hops out kept being told it could reach them.
+fn offers_models(peer: &ConnectedPeer) -> bool {
+    peer.capabilities.accepting_requests
+}
+
 /// Counts one relay request as in flight for as long as it is held.
 struct InFlight(Arc<std::sync::atomic::AtomicUsize>);
 
@@ -995,6 +1007,13 @@ impl Mesh {
             if exclude == Some(key) {
                 continue;
             }
+            // Nor a route through a peer that has said it is not taking
+            // requests. Routing will not send it anything, so advertising its
+            // models onward would have a node further out ask us for one and
+            // be told we could not serve it.
+            if !offers_models(peer) {
+                continue;
+            }
             let via = peer.capabilities.node_name.clone();
             let direct = peer
                 .capabilities
@@ -1784,7 +1803,7 @@ impl Mesh {
     pub async fn mesh_models_detailed(&self) -> Vec<(String, ModelCapability)> {
         let snapshot = self.peers_snapshot().await;
         let mut out = Vec::new();
-        for peer in snapshot.values() {
+        for peer in snapshot.values().filter(|p| offers_models(p)) {
             for model in &peer.capabilities.models {
                 out.push((peer.capabilities.node_name.clone(), model.clone()));
             }
@@ -1807,7 +1826,7 @@ impl Mesh {
         let snapshot = self.peers_snapshot().await;
         let mut out = Vec::new();
         let mut seen: HashSet<(String, String)> = HashSet::new();
-        for peer in snapshot.values() {
+        for peer in snapshot.values().filter(|p| offers_models(p)) {
             let node = &peer.capabilities.node_name;
             for reachable in &peer.capabilities.reachable {
                 if seen.insert((node.clone(), reachable.name.clone())) {
@@ -1823,7 +1842,7 @@ impl Mesh {
         let snapshot = self.peers_snapshot().await;
         let mut models = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        for peer in snapshot.values() {
+        for peer in snapshot.values().filter(|p| offers_models(p)) {
             for model in &peer.capabilities.models {
                 if seen.insert(model.name.clone()) {
                     models.push((model.name.clone(), peer.capabilities.node_name.clone()));
@@ -1848,7 +1867,7 @@ impl Mesh {
             .iter()
             .map(|m| m.name.clone())
             .collect();
-        for peer in snapshot.values() {
+        for peer in snapshot.values().filter(|p| offers_models(p)) {
             for reachable in &peer.capabilities.reachable {
                 if local.contains(&reachable.name) {
                     continue;

@@ -1121,6 +1121,18 @@ async fn a_draining_node_tells_peers_to_stop_routing_to_it() {
         asking.find_peers_for_model("m1").await.is_empty(),
         "a draining peer must drop out of routing without a failed request"
     );
+    // And out of every listing, and out of what `asking` tells its own peers
+    // it can reach. Otherwise the model is still offered to clients, and to
+    // nodes further out, with nowhere for a request to go.
+    assert!(
+        asking.all_mesh_models().await.is_empty(),
+        "a draining peer's models must not be listed"
+    );
+    assert!(asking.mesh_models_detailed().await.is_empty());
+    assert!(
+        asking.outbound_capabilities().await.reachable.is_empty(),
+        "nor advertised onward as reachable"
+    );
     assert_eq!(
         asking.peer_count().await,
         1,
