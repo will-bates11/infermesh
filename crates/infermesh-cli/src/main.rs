@@ -266,7 +266,10 @@ enum TrustAction {
     /// Grant a peer access to one or more model patterns. Creates
     /// trust.toml if absent.
     Add {
-        /// Peer public key (64 hex chars). Find it in `peers list --json`.
+        /// The peer to grant: its fingerprint or node name as shown by
+        /// `peers list`, or its full public key (64 hex chars, from
+        /// `peers list --json`). A node name must match exactly one saved
+        /// peer.
         peer: String,
         /// Model glob(s): "*" (any), "llama*", "*-instruct", or exact.
         /// May be passed multiple times.
@@ -284,7 +287,8 @@ enum TrustAction {
     },
     /// Revoke a peer's grants by rewriting their entry to deny-all.
     Revoke {
-        /// Peer public key (64 hex chars).
+        /// The peer to revoke: fingerprint, node name, or full public key
+        /// (64 hex chars), as for `trust add`.
         peer: String,
     },
     /// Switch the default-allow flag. With --deny, peers without an
@@ -1593,6 +1597,11 @@ async fn run() -> Result<()> {
                                     "fingerprint": bs58::encode(&peer.public_key[..8]).into_string(),
                                     "node_name": peer.node_name,
                                     "addr": peer.addr.to_string(),
+                                    // The form trust.toml stores. The trust
+                                    // commands accept the fingerprint too,
+                                    // but a script writing the file directly
+                                    // needs this.
+                                    "public_key": infermesh_core::trust::hex_encode_32(&peer.public_key),
                                 })
                             })
                             .collect();
@@ -2087,10 +2096,76 @@ fn print_trust_takes_effect() {
     );
 }
 
+/// The peers this node has saved, for turning a fingerprint or name into a
+/// key. Read synchronously and leniently: an absent or unreadable file means
+/// only the full key form can be resolved, which the error then says.
+fn saved_peers_for_trust(data_dir: &Path) -> Vec<infermesh_net::peers_file::SavedPeer> {
+    std::fs::read_to_string(PeersFile::default_path(data_dir))
+        .ok()
+        .and_then(|body| serde_json::from_str::<PeersFile>(&body).ok())
+        .map(|file| file.peers)
+        .unwrap_or_default()
+}
+
+fn peer_fingerprint(key: &[u8; 32]) -> String {
+    bs58::encode(&key[..8]).into_string()
+}
+
+/// Turn what the operator typed into the 64-hex public key `trust.toml`
+/// stores.
+///
+/// Every other command shows and accepts the short fingerprint, and the trust
+/// commands alone demanded the full key, which no command printed. Accepted
+/// here, in order: the full key; a saved peer's fingerprint; a saved peer's
+/// node name, if exactly one has it. Names are not unique, and a grant is an
+/// authorization decision, so an ambiguous name is refused, not guessed at.
+fn resolve_trust_peer(arg: &str, saved: &[infermesh_net::peers_file::SavedPeer]) -> Result<String> {
+    use infermesh_core::trust::{hex_decode_32, hex_encode_32};
+    let arg = arg.trim();
+    if let Some(key) = hex_decode_32(arg) {
+        return Ok(hex_encode_32(&key));
+    }
+    if let Some(peer) = saved
+        .iter()
+        .find(|p| peer_fingerprint(&p.public_key) == arg)
+    {
+        return Ok(hex_encode_32(&peer.public_key));
+    }
+    let describe = |peers: &[&infermesh_net::peers_file::SavedPeer]| {
+        peers
+            .iter()
+            .map(|p| format!("{} ({})", peer_fingerprint(&p.public_key), p.node_name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let named: Vec<_> = saved.iter().filter(|p| p.node_name == arg).collect();
+    match named.as_slice() {
+        [one] => Ok(hex_encode_32(&one.public_key)),
+        [] => {
+            let all: Vec<_> = saved.iter().collect();
+            let known = if all.is_empty() {
+                "This node has no saved peers.".to_string()
+            } else {
+                format!("Saved peers: {}", describe(&all))
+            };
+            bail!(
+                "'{arg}' is not a 64-hex public key and matches no saved peer by \
+                 fingerprint or node name.\n{known}"
+            )
+        }
+        several => bail!(
+            "'{arg}' names {} saved peers; use a fingerprint to say which: {}",
+            several.len(),
+            describe(several)
+        ),
+    }
+}
+
 fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
     use infermesh_core::trust::TrustPolicy;
     let path = TrustPolicy::default_path(data_dir);
     let mut policy = TrustPolicy::load(data_dir).context("failed to load trust.toml")?;
+    let saved = saved_peers_for_trust(data_dir);
 
     match action {
         TrustAction::Show => {
@@ -2104,7 +2179,19 @@ fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
             } else {
                 println!("{} grant(s):", policy.grants.len());
                 for g in &policy.grants {
-                    let short = &g.peer[..g.peer.len().min(16)];
+                    // Shown the way `peers list` shows a peer, so a grant can
+                    // be matched to a row there by eye. A key that is not
+                    // valid hex (a hand-edited file) is shown as written.
+                    let short = match infermesh_core::trust::hex_decode_32(&g.peer) {
+                        Some(key) => {
+                            let fp = peer_fingerprint(&key);
+                            match saved.iter().find(|p| p.public_key == key) {
+                                Some(p) => format!("{fp} ({})", p.node_name),
+                                None => fp,
+                            }
+                        }
+                        None => g.peer.clone(),
+                    };
                     let rate = g
                         .rate_per_minute
                         .map(|n| format!("{n}/min"))
@@ -2115,7 +2202,7 @@ fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
                         .unwrap_or_else(|| "no expiry".into());
                     let note = g.note.as_deref().unwrap_or("");
                     println!(
-                        "  {short}...  models={:?}  rate={rate}  {exp}  {note}",
+                        "  {short}  models={:?}  rate={rate}  {exp}  {note}",
                         g.models
                     );
                 }
@@ -2128,21 +2215,38 @@ fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
             expires_hours,
             note,
         } => {
-            let expires_at = expires_hours.map(|h| {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                now + h * 3600
-            });
+            let peer = resolve_trust_peer(&peer, &saved)?;
+            let expires_at = match expires_hours {
+                None => None,
+                Some(h) => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    // Checked: an enormous value wrapped to a time in the
+                    // past, writing a grant that had already expired.
+                    Some(
+                        h.checked_mul(3600)
+                            .and_then(|secs| now.checked_add(secs))
+                            .context("--expires-hours is too large")?,
+                    )
+                }
+            };
             policy
                 .upsert_grant(&peer, models, rate, expires_at, note)
                 .map_err(|e| anyhow!(e))?;
             policy.save(&path).context("failed to write trust.toml")?;
-            println!("Wrote grant to {}.", path.display());
+            println!(
+                "Wrote grant for {} to {}.",
+                peer_fingerprint(
+                    &infermesh_core::trust::hex_decode_32(&peer).expect("resolved to 64 hex")
+                ),
+                path.display()
+            );
             print_trust_takes_effect();
         }
         TrustAction::Revoke { peer } => {
+            let peer = resolve_trust_peer(&peer, &saved)?;
             policy.revoke_peer(&peer).map_err(|e| anyhow!(e))?;
             policy.save(&path).context("failed to write trust.toml")?;
             println!("Revoked peer in {}.", path.display());
@@ -2357,6 +2461,71 @@ mod cli_parse_tests {
             } => assert!(json),
             _ => panic!("expected Peers::List"),
         }
+    }
+
+    fn saved(name: &str, first_byte: u8) -> infermesh_net::peers_file::SavedPeer {
+        let mut public_key = [7u8; 32];
+        public_key[0] = first_byte;
+        infermesh_net::peers_file::SavedPeer {
+            addr: "127.0.0.1:9990".parse().unwrap(),
+            public_key,
+            node_name: name.to_string(),
+        }
+    }
+
+    /// The trust commands took only a 64-hex key that no command printed
+    /// (#152). They take what `peers list` shows.
+    #[test]
+    fn trust_peer_resolves_from_key_fingerprint_or_name() {
+        let peers = [saved("node-b", 1), saved("node-c", 2)];
+        let key_b = infermesh_core::trust::hex_encode_32(&peers[0].public_key);
+
+        assert_eq!(resolve_trust_peer(&key_b, &peers).unwrap(), key_b);
+        // Either case, and stray whitespace from a paste, are the same key.
+        assert_eq!(
+            resolve_trust_peer(&format!(" {} ", key_b.to_uppercase()), &peers).unwrap(),
+            key_b
+        );
+        assert_eq!(
+            resolve_trust_peer(&peer_fingerprint(&peers[0].public_key), &peers).unwrap(),
+            key_b
+        );
+        assert_eq!(resolve_trust_peer("node-b", &peers).unwrap(), key_b);
+        // A full key needs no saved peer: granting ahead of a connection.
+        assert_eq!(resolve_trust_peer(&key_b, &[]).unwrap(), key_b);
+    }
+
+    #[test]
+    fn trust_peer_refuses_an_ambiguous_name() {
+        // Node names are not unique. A grant is an authorization decision,
+        // so two peers sharing a name must not resolve to whichever is first.
+        let peers = [saved("laptop", 1), saved("laptop", 2)];
+        let err = resolve_trust_peer("laptop", &peers)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 saved peers"), "{err}");
+        for p in &peers {
+            assert!(err.contains(&peer_fingerprint(&p.public_key)), "{err}");
+        }
+    }
+
+    #[test]
+    fn trust_peer_unknown_says_what_is_known() {
+        let peers = [saved("node-b", 1)];
+        let err = resolve_trust_peer("nope", &peers).unwrap_err().to_string();
+        assert!(err.contains("'nope'"), "{err}");
+        assert!(err.contains("node-b"), "{err}");
+        assert!(
+            err.contains(&peer_fingerprint(&peers[0].public_key)),
+            "{err}"
+        );
+
+        let none = resolve_trust_peer("nope", &[]).unwrap_err().to_string();
+        assert!(none.contains("no saved peers"), "{none}");
+        // A near miss on a fingerprint is not a match.
+        let mut fp = peer_fingerprint(&peers[0].public_key);
+        fp.pop();
+        assert!(resolve_trust_peer(&fp, &peers).is_err());
     }
 
     #[test]

@@ -29,6 +29,8 @@ All notable changes to InferMesh are documented here.
 
 ### Changed
 
+- `infermesh trust add` and `trust revoke` accept a peer's fingerprint or node name, as shown by `peers list`, as well as the 64-hex public key. They accepted only the key, which no command printed: the help pointed at `peers list --json`, whose output did not contain it. A node name must match exactly one saved peer; an ambiguous one is refused with the candidates listed. `peers list --json` now includes `public_key`, and `trust list` shows each grant by fingerprint and node name instead of a truncated hex prefix. `GET /v1/trust` returns a `peers` array giving the fingerprint and node name for each granted key, and the console's trust table shows those.
+- An `--expires-hours` on `trust add`, or `expires_hours` on `POST /v1/trust`, too large to represent is refused. It wrapped and stored a grant that had already expired.
 - HTTP conformance fixes on the API surface:
   - The `Authorization` scheme is matched case-insensitively, as RFC 9110 requires. `bearer <key>` was answered `401 Invalid or missing API key` with a valid key.
   - A `429` from a key's `rate_per_minute` carries `Retry-After`, the whole seconds until the next request will be admitted.
