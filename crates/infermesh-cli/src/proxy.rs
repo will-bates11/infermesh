@@ -90,6 +90,9 @@ where
     }
 }
 
+/// `path` label for a request no route matched.
+pub const UNMATCHED_PATH_LABEL: &str = "unmatched";
+
 async fn health() -> &'static str {
     "ok"
 }
@@ -124,8 +127,19 @@ async fn not_found(method: axum::http::Method, uri: axum::http::Uri) -> Response
 }
 
 /// Middleware that records per-request Prometheus counters and latency histograms.
+///
+/// The `path` label is the route template that matched (`/v1/models/{*id}`),
+/// never the request's own path. Labelling by the raw path let any caller,
+/// with or without a key, mint a new counter and a new twelve-bucket
+/// histogram per distinct URL, held for the life of the process: unbounded
+/// memory from unauthenticated requests, and a `/metrics` page that grew
+/// with them. Everything no route matches shares one label.
 async fn metrics_middleware(request: Request<axum::body::Body>, next: Next) -> Response {
-    let path = request.uri().path().to_string();
+    let path = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_else(|| UNMATCHED_PATH_LABEL.to_string());
     let start = Instant::now();
     let response = next.run(request).await;
     let elapsed = start.elapsed().as_secs_f64();
