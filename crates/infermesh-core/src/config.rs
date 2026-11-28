@@ -197,6 +197,17 @@ pub struct TimeoutsConfig {
     /// raising it for a flaky link trades responsiveness for tolerance.
     #[serde(default = "default_peer_idle_timeout_secs")]
     pub peer_idle_timeout_secs: u64,
+    /// How long a daemon told to stop waits for requests already in flight
+    /// to finish before it exits anyway. Zero stops at once, as it always
+    /// used to. Keep this below the stop timeout of whatever supervises the
+    /// daemon (Docker's default is 10 seconds), or the supervisor kills it
+    /// first and the drain achieves nothing.
+    #[serde(default = "default_shutdown_drain_secs")]
+    pub shutdown_drain_secs: u64,
+}
+
+fn default_shutdown_drain_secs() -> u64 {
+    30
 }
 
 fn default_peer_keepalive_secs() -> u64 {
@@ -484,6 +495,7 @@ impl Default for TimeoutsConfig {
             capability_refresh_secs: default_capability_refresh_secs(),
             peer_keepalive_secs: default_peer_keepalive_secs(),
             peer_idle_timeout_secs: default_peer_idle_timeout_secs(),
+            shutdown_drain_secs: default_shutdown_drain_secs(),
         }
     }
 }

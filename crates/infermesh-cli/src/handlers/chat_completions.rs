@@ -403,7 +403,7 @@ async fn handle_streaming(
         }
     };
 
-    Ok(Sse::new(stream)
+    Ok(Sse::new(crate::shutdown::until_shutdown(stream))
         .keep_alive(KeepAlive::default())
         .into_response())
 }
@@ -756,7 +756,7 @@ async fn try_mesh_chat_peer(
                 }
             }
         };
-        Ok(Sse::new(stream)
+        Ok(Sse::new(crate::shutdown::until_shutdown(stream))
             .keep_alive(KeepAlive::default())
             .into_response())
     } else {

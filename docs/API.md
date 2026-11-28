@@ -414,6 +414,22 @@ data: [DONE]
 
 The first chunk contains `delta.role` set to `"assistant"`. Subsequent chunks contain `delta.content` with generated tokens. The final chunk has `finish_reason: "stop"` and is followed by `data: [DONE]`.
 
+A stream that could not be completed ends with an `event: error` frame instead, and no `data: [DONE]`:
+
+```
+event: error
+data: {"error":{"message":"The server shut down before this response finished","type":"server_shutdown"}}
+```
+
+| `type` | When |
+|--------|------|
+| `stream_error` | The peer serving the request failed or was lost after output had started |
+| `server_shutdown` | This node was stopped and the reply was still running when its shutdown drain ran out |
+
+Treat a stream that ends without `data: [DONE]` as incomplete, whether or not an error frame precedes the end. The same applies to `/v1/completions`.
+
+**Shutdown.** A node that is told to stop finishes the replies it is already streaming before it exits, for up to `[timeouts] shutdown_drain_secs` (30 by default). It accepts no new connections during that time, so a new request gets a connection error and should be retried against another node or after the restart.
+
 ---
 
 ## POST /v1/completions

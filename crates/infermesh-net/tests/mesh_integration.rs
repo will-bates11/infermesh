@@ -1079,3 +1079,51 @@ async fn advertisement_withholds_what_the_recipient_may_not_use() {
         );
     }
 }
+
+/// A node that is shutting down tells its peers, so they route elsewhere
+/// straight away and do not have to discover it by sending a request that
+/// fails (#148).
+#[tokio::test]
+async fn a_draining_node_tells_peers_to_stop_routing_to_it() {
+    use infermesh_core::capability::ModelCapability;
+
+    init_crypto();
+    let serving = Arc::new(make_mesh("serving").await);
+    let asking = Arc::new(make_mesh("asking").await);
+    serving
+        .update_capabilities(vec![ModelCapability {
+            name: "m1".to_string(),
+            ..Default::default()
+        }])
+        .await;
+    let listener = Arc::clone(&serving);
+    tokio::spawn(async move { listener.accept_connections().await });
+
+    let invite = infermesh_crypto::invite::InviteData::new(
+        serving.local_addr(),
+        serving.identity().public_key_bytes(),
+    );
+    asking.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert_eq!(
+        asking.find_peers_for_model("m1").await.len(),
+        1,
+        "before the drain the peer is a candidate"
+    );
+    assert!(!serving.is_draining());
+    assert_eq!(serving.relays_in_flight(), 0);
+
+    serving.begin_drain().await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    assert!(serving.is_draining());
+    assert!(
+        asking.find_peers_for_model("m1").await.is_empty(),
+        "a draining peer must drop out of routing without a failed request"
+    );
+    assert_eq!(
+        asking.peer_count().await,
+        1,
+        "the connection itself stays up"
+    );
+}

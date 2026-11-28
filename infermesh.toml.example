@@ -127,6 +127,17 @@ ollama_request_secs = 300
 peer_connect_secs = 10
 # Timeout for `infermesh status` CLI requests in seconds (default: 5).
 status_cli_secs = 5
+# How long a daemon told to stop (Ctrl-C, SIGTERM) waits for requests already
+# in flight before exiting anyway (default: 30). It stops taking new requests
+# and tells its peers to route elsewhere at once; this only bounds the wait
+# for replies that were already being generated. A streaming reply still
+# running when the time is up is ended with an explicit error event. A second
+# signal exits immediately. 0 stops at once without waiting.
+#
+# Keep it below your supervisor's own stop timeout, or the supervisor kills
+# the daemon first: Docker waits 10 seconds by default (raise it with
+# stop_grace_period or `docker stop -t`), systemd 90 (TimeoutStopSec).
+# shutdown_drain_secs = 30
 
 # Mesh connection liveness. Together these decide how quickly a peer that died
 # without closing is noticed, and that is also what caps how long a request

@@ -5,6 +5,7 @@ mod model_listing;
 mod prom_metrics;
 mod proxy;
 mod self_update;
+mod shutdown;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
@@ -1256,33 +1257,56 @@ async fn run() -> Result<()> {
                 );
             }
 
-            let serve_handle = tokio::spawn(async move { axum::serve(listener, app).await });
+            let drain_for = Duration::from_secs(config.timeouts.shutdown_drain_secs);
+            let (stop_accepting, stopped) = tokio::sync::oneshot::channel::<()>();
+            let mut serve_handle = tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = stopped.await;
+                    })
+                    .await
+            });
+            let mut listener_handle = listener_handle;
+            let mut health_handle = health_handle;
 
             // Wait for shutdown signal or for any task to exit unexpectedly.
-            tokio::select! {
-                result = serve_handle => {
+            let asked_to_stop = tokio::select! {
+                result = &mut serve_handle => {
                     match result {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => tracing::error!(error = %e, "server error"),
                         Err(e) => tracing::error!("Server task panicked: {e}"),
                     }
+                    false
                 }
                 _ = shutdown_signal() => {
                     tracing::info!("received shutdown signal");
+                    true
                 }
-                result = listener_handle => {
+                result = &mut listener_handle => {
                     match result {
                         Ok(()) => tracing::info!("Mesh listener exited"),
                         Err(e) => tracing::error!("Mesh listener panicked: {e}"),
                     }
+                    false
                 }
-                result = health_handle => {
+                result = &mut health_handle => {
                     match result {
                         Ok(()) => tracing::info!("Health monitor exited"),
                         Err(e) => tracing::error!("Health monitor panicked: {e}"),
                     }
+                    false
                 }
             };
+
+            if asked_to_stop {
+                // Peers first: an advertisement saying we are not accepting
+                // requests moves them to another node before they have to
+                // see one fail here.
+                mesh.begin_drain().await;
+                let _ = stop_accepting.send(());
+                drain(serve_handle, Some(&mesh), drain_for).await;
+            }
 
             // Persist peers before exit so they are available on next start.
             mesh.save_peers().await;
@@ -1475,20 +1499,34 @@ async fn run() -> Result<()> {
                 );
             }
 
-            let serve_handle = tokio::spawn(async move { axum::serve(listener, app).await });
+            let drain_for = Duration::from_secs(config.timeouts.shutdown_drain_secs);
+            let (stop_accepting, stopped) = tokio::sync::oneshot::channel::<()>();
+            let mut serve_handle = tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = stopped.await;
+                    })
+                    .await
+            });
 
-            tokio::select! {
-                result = serve_handle => {
+            let asked_to_stop = tokio::select! {
+                result = &mut serve_handle => {
                     match result {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => tracing::error!(error = %e, "server error"),
                         Err(e) => tracing::error!("Server task panicked: {e}"),
                     }
+                    false
                 }
                 _ = shutdown_signal() => {
                     tracing::info!("received shutdown signal");
+                    true
                 }
             };
+            if asked_to_stop {
+                let _ = stop_accepting.send(());
+                drain(serve_handle, None, drain_for).await;
+            }
             daemon::DaemonEndpoint::remove(&data_dir);
         }
 
@@ -1807,6 +1845,71 @@ fn announce_metrics_exposure(
 /// Whether a bind host keeps traffic on this machine. A hostname is treated as
 /// exposed: guessing that it resolves to loopback would suppress the warning
 /// in exactly the case it is for.
+/// Let requests in flight finish before the daemon exits.
+///
+/// By the time this is called the HTTP listener has been told to stop
+/// accepting and, for a mesh node, peers have been told to route elsewhere.
+/// What remains is work already started: HTTP responses still being written
+/// and relay requests being served for peers. Exiting under those used to cut
+/// a streaming reply off mid-token with no terminal event, which some clients
+/// keep as if it were complete.
+///
+/// Waits until both are done, or `limit` passes, or a second signal arrives.
+/// At the limit, streaming responses are ended with an explicit error event
+/// and given a moment to flush; anything else still running is dropped when
+/// the process exits, as before.
+async fn drain(
+    mut serve: tokio::task::JoinHandle<std::io::Result<()>>,
+    mesh: Option<&Arc<Mesh>>,
+    limit: Duration,
+) {
+    if limit.is_zero() {
+        return;
+    }
+    eprintln!(
+        "Shutting down: waiting up to {}s for requests in flight. Signal again to stop now.",
+        limit.as_secs()
+    );
+    let relays_done = async {
+        while mesh.is_some_and(|m| m.relays_in_flight() > 0) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let finished = async {
+        let (served, ()) = tokio::join!(&mut serve, relays_done);
+        match served {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::error!(error = %e, "server error during shutdown"),
+            Err(e) => tracing::error!("Server task panicked during shutdown: {e}"),
+        }
+    };
+    tokio::select! {
+        () = finished => {
+            tracing::info!("all requests finished; exiting");
+        }
+        () = tokio::time::sleep(limit) => {
+            tracing::warn!(
+                drain_secs = limit.as_secs(),
+                relays_in_flight = mesh.map(|m| m.relays_in_flight()).unwrap_or(0),
+                "shutdown drain deadline reached with requests still in flight; ending them"
+            );
+            shutdown::end_streams_now();
+            // Long enough for the final event to be written out. The
+            // responses end right after it, so this usually returns early.
+            let _ = tokio::time::timeout(STREAM_FLUSH_GRACE, &mut serve).await;
+        }
+        () = shutdown_signal() => {
+            tracing::warn!("second shutdown signal; exiting without waiting");
+            shutdown::end_streams_now();
+            let _ = tokio::time::timeout(STREAM_FLUSH_GRACE, &mut serve).await;
+        }
+    }
+}
+
+/// How long streaming responses are given to write their final event once the
+/// drain deadline has passed.
+const STREAM_FLUSH_GRACE: Duration = Duration::from_millis(500);
+
 /// How long `infermesh health` waits for an answer. Short on purpose: a
 /// daemon that takes longer than this to say "ok" is not healthy, and the
 /// probe has to finish inside the orchestrator's own check timeout.

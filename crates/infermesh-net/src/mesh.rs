@@ -59,6 +59,22 @@ pub struct PeerStatus {
     pub loaded_models: Vec<String>,
 }
 
+/// Counts one relay request as in flight for as long as it is held.
+struct InFlight(Arc<std::sync::atomic::AtomicUsize>);
+
+impl InFlight {
+    fn enter(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Routing score for each peer, with peers that have never completed a request
 /// ranked at the median of those that have rather than at zero. See
 /// [`crate::metrics::effective_scores`].
@@ -135,6 +151,12 @@ pub struct Mesh {
     /// therefore changes for reasons a single shared advertisement cannot
     /// see: a grant edited, a grant expiring, another peer joining.
     last_advertised: Mutex<HashMap<[u8; 32], CapabilityMessage>>,
+    /// Set once the daemon has been told to stop. New relay requests are
+    /// refused from then on; the ones in flight are left to finish.
+    draining: AtomicBool,
+    /// Relay requests this node is serving for peers right now. Shutdown
+    /// waits for it to reach zero.
+    relays_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// Authorization policy applied to incoming relay requests. Defaults
     /// to allow-all so upgrading nodes do not silently lock out their
     /// existing LAN peers; operators harden by editing `trust.toml`,
@@ -643,6 +665,8 @@ impl Mesh {
             max_relay_hops: DEFAULT_MAX_RELAY_HOPS,
             transport_timeouts,
             last_advertised: Mutex::new(HashMap::new()),
+            draining: AtomicBool::new(false),
+            relays_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             trust_policy: PlRwLock::new(
                 trust_policy
                     .unwrap_or_else(|| Arc::new(infermesh_core::trust::TrustPolicy::allow_all())),
@@ -851,6 +875,29 @@ impl Mesh {
         caps.reachable = self.compute_reachable(&caps, Some(recipient)).await;
         self.withhold_what_recipient_may_not_use(&mut caps, recipient);
         caps
+    }
+
+    /// Stop taking new relay work and tell every peer so.
+    ///
+    /// Called when the daemon is asked to stop. Peers route by the
+    /// advertisement, so pushing `accepting_requests = false` moves them to
+    /// another node at once, without first having to see a request fail
+    /// here. Requests already being served are untouched; the caller waits
+    /// on [`Mesh::relays_in_flight`] for those.
+    pub async fn begin_drain(self: &Arc<Self>) {
+        self.draining.store(true, Ordering::SeqCst);
+        self.our_capabilities.write().await.accepting_requests = false;
+        self.broadcast_capabilities().await;
+    }
+
+    /// Whether [`Mesh::begin_drain`] has been called.
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    /// How many relay requests this node is serving for peers right now.
+    pub fn relays_in_flight(&self) -> usize {
+        self.relays_in_flight.load(Ordering::SeqCst)
     }
 
     /// What we advertise over a connection whose peer key is `key`.
@@ -1182,6 +1229,16 @@ impl Mesh {
                 }
             }
             StreamKind::Relay => {
+                // Shutting down: take no new work. The advertisement already
+                // went out saying so, but a peer may have picked us before it
+                // arrived. Refusing here sends it to its next candidate now,
+                // which beats starting a generation we would cut off.
+                if self.is_draining() {
+                    let mut send = send;
+                    let _ = send.reset(quinn::VarInt::from_u32(relay::RESET_UPSTREAM));
+                    return;
+                }
+                let _in_flight = InFlight::enter(&self.relays_in_flight);
                 // Build the per-stream auth context from the peer's
                 // mTLS-verified pubkey. Drop the stream if we cannot extract it
                 // (would otherwise bypass the trust policy entirely).
