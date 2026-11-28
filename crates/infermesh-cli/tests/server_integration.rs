@@ -1244,6 +1244,44 @@ async fn test_relay_denied_by_responder_trust_policy() {
     );
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["error"]["type"].as_str().unwrap(), "permission_denied",);
+
+    // The same refusal on the streaming paths. These used to surface the raw
+    // transport error, "stream reset by peer: error 1", as a 502 (#142), so
+    // whether a denial was reported as one depended on `stream`.
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "only-on-b",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        ),
+        (
+            "/v1/completions",
+            serde_json::json!({ "model": "only-on-b", "prompt": "hi" }),
+        ),
+    ] {
+        let mut answers = Vec::new();
+        for stream in [false, true] {
+            let mut body = body.clone();
+            body["stream"] = serde_json::json!(stream);
+            let resp = client
+                .post(format!("http://{proxy_addr}{path}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let err: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(status, 403, "{path} stream={stream}: {err}");
+            assert_eq!(err["error"]["type"], "permission_denied", "{path}");
+            answers.push(err);
+        }
+        assert_eq!(
+            answers[0], answers[1],
+            "{path}: streaming and non-streaming must report a denial identically"
+        );
+    }
 }
 
 /// Rate-limited relay: peer B grants peer A access to `only-on-b` but
@@ -1336,6 +1374,24 @@ async fn test_relay_rate_limit_returns_429_after_quota() {
         err["error"]["type"].as_str().unwrap(),
         "rate_limit_exceeded"
     );
+
+    // Still inside the window, now streaming. A client that streams must be
+    // told to back off too, not handed a 502 (#142).
+    let mut streamed = body.clone();
+    streamed["stream"] = serde_json::json!(true);
+    let third = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&streamed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        third.status(),
+        429,
+        "a streamed request is rate limited as 429"
+    );
+    let err: serde_json::Value = third.json().await.unwrap();
+    assert_eq!(err["error"]["type"], "rate_limit_exceeded");
 }
 
 /// Same as the deny test but with an explicit grant for peer A. The
@@ -2500,6 +2556,28 @@ async fn test_peer_backend_failure_is_reported_as_such() {
         !msg.contains("EOF while parsing"),
         "the misleading parse error must be gone, got: {msg}"
     );
+
+    // The streaming path gave "Mesh relay read error: stream reset by peer:
+    // error 3" for the same failure (#142). It is what the console shows in
+    // the chat thread, since the console always streams.
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "only-on-b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let streamed = body["error"]["message"].as_str().unwrap();
+    assert_eq!(
+        streamed, msg,
+        "streaming must report a peer backend failure in the same words"
+    );
+    assert!(!streamed.contains("stream reset"), "{streamed}");
 }
 
 /// #93: `DELETE /v1/peers/{fingerprint}` disconnects a peer at runtime.
