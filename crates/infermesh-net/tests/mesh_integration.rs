@@ -1288,6 +1288,14 @@ async fn a_peer_with_a_closed_connection_is_not_offered_or_routed_to() {
         "the peer has not been swept yet; that is the case under test"
     );
 
+    // Status says what happened to it, so it is not shown as healthy on the
+    // strength of requests that succeeded before it died.
+    let status = asking.connected_peers().await;
+    assert!(
+        !status[0].connected,
+        "the peer must be reported disconnected"
+    );
+
     assert!(
         asking.find_peers_for_model("m1").await.is_empty(),
         "a closed connection must not be a routing candidate"

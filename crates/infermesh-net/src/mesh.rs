@@ -64,6 +64,13 @@ pub struct PeerStatus {
     /// residency at all, which is not the same as reporting nothing loaded;
     /// `accelerator` being `None` alongside an empty list is the tell.
     pub loaded_models: Vec<String>,
+    /// Whether the connection to the peer is still open. A peer that died
+    /// stays in the table, with a closed connection, until the health
+    /// monitor sweeps it and tries to reconnect.
+    pub connected: bool,
+    /// Whether the peer says it is taking requests. False while it shuts
+    /// down, and when its trust policy allows this node nothing.
+    pub accepting_requests: bool,
 }
 
 /// Whether a peer's models count as available through it.
@@ -1953,6 +1960,8 @@ impl Mesh {
                     loaded_models: resources
                         .map(|r| r.loaded.iter().map(|m| m.name.clone()).collect())
                         .unwrap_or_default(),
+                    connected: p.connection.close_reason().is_none(),
+                    accepting_requests: p.capabilities.accepting_requests,
                 }
             })
             .collect()

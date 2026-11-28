@@ -655,6 +655,16 @@
 
   // Health comes from consecutive_failures, which distinguishes a peer that is
   // broken right now from one that merely has old failures on its record.
+  // A peer's state for display. What the connection says comes first: the
+  // request counters describe traffic that already happened, and a peer that
+  // has since died still has a perfect record. It used to be shown as
+  // "healthy" for as long as it stayed in the table.
+  function peerHealth(p) {
+    if (p.connected === false) return { k: 'down', label: 'disconnected' };
+    if (p.accepting_requests === false) return { k: 'warn', label: 'not accepting' };
+    return health(p.metrics);
+  }
+
   function health(m) {
     if (!m) return { k: '', label: 'unknown' };
     if (m.consecutive_failures >= 3) return { k: 'down', label: 'failing' };
@@ -665,7 +675,7 @@
   function renderStats(s, peers) {
     var wins = peers.reduce(function (a, p) { return a + (p.metrics.successes || 0); }, 0);
     var fails = peers.reduce(function (a, p) { return a + (p.metrics.failures || 0); }, 0);
-    var healthy = peers.filter(function (p) { return health(p.metrics).k === 'up'; }).length;
+    var healthy = peers.filter(function (p) { return peerHealth(p).k === 'up'; }).length;
     var unwell = peers.length - healthy;
     var local = (s.local_models || []).length;
     var viaMesh = (s.mesh_models || []).length;
@@ -708,7 +718,7 @@
 
     var cols = [
       { label: 'Peer', cell: function (p) {
-          var h = health(p.metrics);
+          var h = peerHealth(p);
           return '<div class="peer-id"><span class="pulse ' + h.k + '" title="' + esc(h.label) + '"></span>' +
             '<span><span class="nm">' + esc(p.node_name) + '</span><br>' +
             '<span class="fp">' + esc(p.fingerprint) + '</span></span></div>';
@@ -717,7 +727,7 @@
           return '<span class="mono c-muted">' + esc(p.addr) + '</span>';
         } },
       { label: 'Health', cell: function (p) {
-          var h = health(p.metrics);
+          var h = peerHealth(p);
           var c = h.k === 'up' ? 'ok' : (h.k === 'warn' ? 'warn' : 'bad');
           return '<span class="tag ' + c + '">' + esc(h.label) + '</span>';
         } },
@@ -851,6 +861,11 @@
     if (!keys.length) return;
     paint($('keys'), table([
       { label: 'Key', cell: function (k) { return '<span class="nm">' + esc(k.name) + '</span>'; } },
+      { label: 'Scope', cell: function (k) {
+          return k.scope === 'admin'
+            ? '<span class="tag accent">admin</span>'
+            : '<span class="tag">' + esc(k.scope || 'inference') + '</span>';
+        } },
       { label: 'Requests', num: true, cell: function (k) { return num(k.requests); } },
       { label: 'Prompt', num: true, hide: true, cell: function (k) { return num(k.prompt_tokens); } },
       { label: 'Completion', num: true, hide: true, cell: function (k) { return num(k.completion_tokens); } },
