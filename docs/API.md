@@ -737,8 +737,8 @@ All error responses follow the OpenAI error format:
 | `400` | `invalid_request_error` | Malformed or missing request body |
 | `401` | `authentication_error` | Missing or invalid API key |
 | `403` | `permission_error` | Valid key without the `admin` scope on a management route (`code: "insufficient_scope"`) |
-| `404` | `model_not_found` | Model not available locally or on any mesh peer |
-| `502` | `upstream_error` | Local Ollama returned an error |
+| `404` | `model_not_found` | The local backend reported the model missing and no mesh peer serves or can reach it |
+| `502` | `upstream_error` | The local backend failed or could not be reached. If the mesh was tried and no peer serves the model, the message ends with "no mesh peer serves this model either"; this is returned in place of `model_not_found` because the model may well exist locally |
 | `502` | `mesh_error` | Mesh relay failed (all peers tried) |
 | `503` | `service_unavailable` | Ollama unreachable and no mesh models available |
 | `500` | `internal_error` | Failed to parse upstream response |
