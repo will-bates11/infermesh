@@ -16,8 +16,8 @@ use tokio_stream::StreamExt;
 
 use crate::auth::{Caller, CallerId};
 use crate::handlers::common::{
-    OaiErrorResponse, chat_completion_id, extract_request_id, map_relay_read_to_end_error,
-    now_unix, oai_error, pop_ndjson_line,
+    OaiErrorResponse, chat_completion_id, extract_request_id, map_relay_read_error,
+    map_relay_read_to_end_error, now_unix, oai_error, pop_ndjson_line,
 };
 use crate::proxy::{AppState, OaiJson};
 
@@ -558,14 +558,11 @@ async fn try_mesh_chat_peer(
                     None,
                 ));
             }
-            Err(e) => {
-                return Err(oai_error(
-                    StatusCode::BAD_GATEWAY,
-                    format!("Mesh relay read error: {e}"),
-                    "mesh_error",
-                    None,
-                ));
-            }
+            // A peer that refuses the request resets the stream with a code
+            // saying why. Classify it exactly as the non-streaming path does,
+            // so a denial is 403 and a rate limit 429 whether or not the
+            // caller asked to stream, and the relay outcome counters see it.
+            Err(e) => return Err(map_relay_read_error(&peer_name, &e)),
         };
 
         let stream = async_stream::stream! {
