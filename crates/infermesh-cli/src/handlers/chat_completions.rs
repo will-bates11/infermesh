@@ -56,7 +56,13 @@ pub async fn chat_completions(
             Some("missing_required_parameter"),
         ));
     }
-    crate::handlers::common::validate_sampling(req.temperature, req.top_p)?;
+    crate::handlers::common::validate_sampling(crate::handlers::common::Sampling {
+        temperature: req.temperature,
+        top_p: req.top_p,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
+        max_tokens: req.max_tokens,
+    })?;
     if let Some(n) = req.n
         && n > 1
     {

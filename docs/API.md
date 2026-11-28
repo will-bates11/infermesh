@@ -227,6 +227,9 @@ never costs an inference. All return `400` with
 | `messages` empty, or carrying no text, images, or tool calls | chat |
 | `prompt` empty or whitespace only | completions |
 | `temperature` outside 0 to 2, or `top_p` outside 0 to 1 | chat, completions |
+| `presence_penalty` or `frequency_penalty` outside -2 to 2 | chat, completions |
+| `max_tokens` of 0 (on chat, `max_completion_tokens` is accepted as another name for the same limit) | chat, completions |
+| `input` that is `null`, an empty string, an empty array, or an array containing an empty or null entry | embeddings |
 | `n` greater than 1 | chat, completions |
 | A hosted `http(s)` image URL rather than an inline `data:` URI | chat |
 
@@ -736,7 +739,8 @@ All error responses follow the OpenAI error format:
 
 | HTTP Status | Type | When |
 |-------------|------|------|
-| `400` | `invalid_request_error` | Malformed or missing request body |
+| `400` | `invalid_request_error` | Malformed or missing request body, or a value that fails [request validation](#request-validation) |
+| `413` | `invalid_request_error` | Request body larger than 32 MiB (`code: "request_too_large"`) |
 | `401` | `authentication_error` | Missing or invalid API key |
 | `403` | `permission_error` | Valid key without the `admin` scope on a management route (`code: "insufficient_scope"`) |
 | `404` | `model_not_found` | The local backend reported the model missing and no mesh peer serves or can reach it |
