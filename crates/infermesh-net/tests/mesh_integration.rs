@@ -12,7 +12,7 @@ async fn make_mesh(name: &str) -> Mesh {
     let identity = NodeIdentity::generate();
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let backend: std::sync::Arc<dyn infermesh_core::backend::Backend> = std::sync::Arc::new(
-        infermesh_core::backend_ollama::OllamaBackend::new("http://localhost:11434"),
+        infermesh_core::backend_ollama::OllamaBackend::new("http://localhost:11434").unwrap(),
     );
     Mesh::new(
         identity,
@@ -33,7 +33,7 @@ async fn make_mesh(name: &str) -> Mesh {
 /// against), with an explicit `accept_any` (TOFU) setting.
 async fn make_mesh_in(name: &str, data_dir: &std::path::Path, accept_any: bool) -> Mesh {
     let backend: Arc<dyn infermesh_core::backend::Backend> = Arc::new(
-        infermesh_core::backend_ollama::OllamaBackend::new("http://localhost:11434"),
+        infermesh_core::backend_ollama::OllamaBackend::new("http://localhost:11434").unwrap(),
     );
     Mesh::new(
         NodeIdentity::generate(),

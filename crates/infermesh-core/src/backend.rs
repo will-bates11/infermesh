@@ -44,6 +44,47 @@ pub enum BackendError {
     Unsupported(&'static str),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+    /// The HTTP client itself could not be set up. Not a failed request: no
+    /// request was made. Carries a message written for an operator.
+    #[error("{0}")]
+    Client(String),
+}
+
+/// Build an HTTP client, turning a failure into something an operator can
+/// act on.
+///
+/// Building a client loads the system's root certificates, and fails if
+/// there are none. That is a property of the machine, not a bug in the
+/// caller, and it is the usual state of a minimal container image. It used to
+/// be an `expect`, so a daemon on such a system died with a panic and a
+/// source location, before serving anything and even when its backend was
+/// plain `http://`.
+pub fn build_http_client(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, BackendError> {
+    builder.build().map_err(|e| {
+        // reqwest reports the cause through the error's source chain; its own
+        // Display says only that building failed.
+        let mut detail = e.to_string();
+        let mut source = std::error::Error::source(&e);
+        while let Some(inner) = source {
+            detail.push_str(": ");
+            detail.push_str(&inner.to_string());
+            source = inner.source();
+        }
+        BackendError::Client(client_setup_message(&detail))
+    })
+}
+
+/// The operator-facing message for an HTTP client that could not be built.
+/// `detail` is the underlying error with its causes.
+fn client_setup_message(detail: &str) -> String {
+    let hint = if detail.to_ascii_lowercase().contains("certificate") {
+        " This system appears to have no CA certificates. Install your distribution's CA \
+         bundle (the `ca-certificates` package on Debian, Ubuntu and Alpine), or point \
+         SSL_CERT_FILE at one."
+    } else {
+        ""
+    };
+    format!("could not set up the HTTP client: {detail}.{hint}")
 }
 
 impl BackendError {
@@ -114,5 +155,33 @@ pub trait Backend: Send + Sync + 'static {
     async fn pull(&self, model: &str) -> Result<BackendStream, BackendError> {
         let _ = model;
         Err(BackendError::Unsupported("model pull"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_ca_store_is_explained_with_the_remedy() {
+        // The text reqwest reports on a system with no root certificates.
+        let msg =
+            client_setup_message("builder error: No CA certificates were loaded from the system");
+        assert!(msg.contains("No CA certificates were loaded"), "{msg}");
+        assert!(msg.contains("ca-certificates"), "{msg}");
+        assert!(msg.contains("SSL_CERT_FILE"), "{msg}");
+    }
+
+    #[test]
+    fn other_client_failures_are_not_blamed_on_certificates() {
+        let msg = client_setup_message("builder error: invalid proxy URL");
+        assert!(msg.contains("invalid proxy URL"), "{msg}");
+        assert!(!msg.contains("ca-certificates"), "{msg}");
+    }
+
+    #[test]
+    fn a_client_builds_on_a_normal_system() {
+        // The fallible constructors must not have changed the ordinary case.
+        build_http_client(reqwest::Client::builder()).expect("this machine has a CA store");
     }
 }

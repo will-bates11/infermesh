@@ -519,15 +519,15 @@ async fn build_backend(
     url: &str,
     api_key: &str,
     timeout_secs: u64,
-) -> Arc<dyn Backend> {
-    match kind {
+) -> Result<Arc<dyn Backend>> {
+    Ok(match kind {
         "openai" => Arc::new(OpenAiBackend::with_timeout_and_key(
             url,
             timeout_secs,
             api_key,
-        )),
-        "auto" => detect_backend(timeout_secs).await,
-        "ollama" => Arc::new(OllamaBackend::with_timeout(url, timeout_secs)),
+        )?),
+        "auto" => detect_backend(timeout_secs).await?,
+        "ollama" => Arc::new(OllamaBackend::with_timeout(url, timeout_secs)?),
         // Config::load fails closed on an unrecognized kind, so this arm is
         // defense in depth for any caller that bypasses it. Warn rather than
         // silently route to ollama with no signal.
@@ -536,9 +536,9 @@ async fn build_backend(
                 kind = other,
                 "unrecognized backend kind, defaulting to ollama"
             );
-            Arc::new(OllamaBackend::with_timeout(url, timeout_secs))
+            Arc::new(OllamaBackend::with_timeout(url, timeout_secs)?)
         }
-    }
+    })
 }
 
 /// TTL (seconds) requested on each rendezvous registration. The directory
@@ -592,7 +592,7 @@ fn spawn_rendezvous_refresh(
 /// that URL, and the path to GET to confirm liveness.
 type BackendProbe = (
     &'static str,
-    fn(&str, u64) -> Arc<dyn Backend>,
+    fn(&str, u64) -> Result<Arc<dyn Backend>>,
     &'static str,
 );
 
@@ -601,28 +601,27 @@ type BackendProbe = (
 /// so an existing Ollama install keeps working without operator action,
 /// then vLLM (which sometimes runs locally for testing), then
 /// llama-server. Anything else needs an explicit [backend] kind+url.
-async fn detect_backend(timeout_secs: u64) -> Arc<dyn Backend> {
+async fn detect_backend(timeout_secs: u64) -> Result<Arc<dyn Backend>> {
     let candidates: [BackendProbe; 3] = [
         (
             "http://localhost:11434",
-            |url, t| Arc::new(OllamaBackend::with_timeout(url, t)),
+            |url, t| Ok(Arc::new(OllamaBackend::with_timeout(url, t)?)),
             "/api/tags",
         ),
         (
             "http://localhost:8000",
-            |url, t| Arc::new(OpenAiBackend::with_timeout(url, t)),
+            |url, t| Ok(Arc::new(OpenAiBackend::with_timeout(url, t)?)),
             "/v1/models",
         ),
         (
             "http://localhost:8081",
-            |url, t| Arc::new(OpenAiBackend::with_timeout(url, t)),
+            |url, t| Ok(Arc::new(OpenAiBackend::with_timeout(url, t)?)),
             "/v1/models",
         ),
     ];
-    let probe_client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(500))
-        .build()
-        .expect("probe http client");
+    let probe_client = infermesh_core::backend::build_http_client(
+        reqwest::Client::builder().timeout(Duration::from_millis(500)),
+    )?;
     for (url, build, probe_path) in candidates {
         let probe_url = format!("{url}{probe_path}");
         if probe_client
@@ -639,10 +638,10 @@ async fn detect_backend(timeout_secs: u64) -> Arc<dyn Backend> {
     tracing::warn!(
         "no local backend responded to probe; defaulting to Ollama at http://localhost:11434"
     );
-    Arc::new(OllamaBackend::with_timeout(
+    Ok(Arc::new(OllamaBackend::with_timeout(
         "http://localhost:11434",
         timeout_secs,
-    ))
+    )?))
 }
 
 /// Read the saved node name from node_name.txt, falling back to a
@@ -873,7 +872,7 @@ async fn run() -> Result<()> {
                 &backend_key,
                 config.timeouts.ollama_request_secs,
             )
-            .await;
+            .await?;
             tracing::info!(kind = backend.kind(), "selected inference backend",);
 
             // Query the backend for local models
@@ -1377,7 +1376,7 @@ async fn run() -> Result<()> {
                 // we won't serve relay requests, so a default Ollama
                 // backend is harmless even if Ollama isn't running.
                 let test_backend: Arc<dyn Backend> =
-                    Arc::new(OllamaBackend::new("http://localhost:11434"));
+                    Arc::new(OllamaBackend::new("http://localhost:11434")?);
                 let mesh = Mesh::new(
                     identity,
                     mesh_bind,
@@ -1447,7 +1446,7 @@ async fn run() -> Result<()> {
                 &backend_key,
                 config.timeouts.ollama_request_secs,
             )
-            .await;
+            .await?;
             match backend.list_models().await {
                 Ok(tags) => {
                     let count = tags.models.len();
@@ -1623,14 +1622,15 @@ async fn run() -> Result<()> {
                     // size and quantization the old local-only output printed
                     // have to be recovered from a backend.
                     if backend_describes_this_node
-                        && let Ok(tags) = OllamaClient::new(&backend_url).list_models().await
+                        && let Ok(client) = OllamaClient::new(&backend_url)
+                        && let Ok(tags) = client.list_models().await
                     {
                         from_daemon.enrich_from_backend(&tags);
                     }
                     from_daemon
                 }
                 None => {
-                    let client = OllamaClient::new(&backend_url);
+                    let client = OllamaClient::new(&backend_url)?;
                     match client.list_models().await {
                         Ok(tags) => ModelListing::from_backend(&tags, &backend_url),
                         Err(e) => {

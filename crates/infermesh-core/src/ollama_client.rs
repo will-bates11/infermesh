@@ -20,19 +20,23 @@ pub struct OllamaClient {
 }
 
 impl OllamaClient {
-    pub fn new(base_url: &str) -> Self {
+    /// Fails only if the HTTP client cannot be built. See
+    /// [`crate::backend::build_http_client`].
+    pub fn new(base_url: &str) -> Result<Self, crate::backend::BackendError> {
         Self::with_timeout(base_url, 300)
     }
 
-    pub fn with_timeout(base_url: &str, timeout_secs: u64) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(timeout_secs))
-            .build()
-            .expect("failed to build HTTP client");
-        Self {
+    pub fn with_timeout(
+        base_url: &str,
+        timeout_secs: u64,
+    ) -> Result<Self, crate::backend::BackendError> {
+        let client = crate::backend::build_http_client(
+            Client::builder().timeout(Duration::from_secs(timeout_secs)),
+        )?;
+        Ok(Self {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
-        }
+        })
     }
 
     pub async fn list_models(&self) -> Result<OllamaTagsResponse, OllamaError> {

@@ -15,7 +15,10 @@ RUN cargo build --release --bin infermesh
 FROM debian:bookworm-slim AS runtime
 
 # libssl3: the shared openssl the binary links against.
-# ca-certificates: verify outbound HTTPS (inference backends, self-update).
+# ca-certificates: required. The daemon's HTTP client loads the system's root
+# certificates when it is built and the daemon will not start without them,
+# whether or not the backend it talks to is https. Also what verifies outbound
+# HTTPS (https inference backends, self-update).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libssl3 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
