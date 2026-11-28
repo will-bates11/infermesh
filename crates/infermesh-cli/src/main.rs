@@ -189,6 +189,18 @@ enum Commands {
         #[command(subcommand)]
         action: PeersAction,
     },
+    /// Check that the daemon is answering. Exits 0 if it is, non-zero if
+    /// not, and prints nothing on success. Needs no API key. Intended for
+    /// container and service health checks.
+    Health {
+        /// Proxy host to probe. Defaults to the address recorded by
+        /// `infermesh start` in the data directory, then to `[proxy]` config.
+        #[arg(long)]
+        host: Option<String>,
+        /// Proxy port to probe. Defaults as `--host` does.
+        #[arg(short, long)]
+        port: Option<u16>,
+    },
     /// Generate shell completions
     Completions {
         /// Shell to generate completions for
@@ -728,6 +740,14 @@ async fn run() -> Result<()> {
 
         Commands::SelfUpdate { check } => {
             self_update::run(check).await?;
+        }
+
+        Commands::Health { host, port } => {
+            let config = Config::load(&data_dir).context("failed to load infermesh.toml")?;
+            let target =
+                daemon::resolve(&data_dir, host, port, &config.proxy.host, config.proxy.port);
+            let url = format!("{}/health", target.base_url());
+            probe_health(&url, HEALTH_PROBE_TIMEOUT).await?;
         }
 
         Commands::Init { name, rotate, yes } => {
@@ -1784,6 +1804,34 @@ fn announce_metrics_exposure(
 /// Whether a bind host keeps traffic on this machine. A hostname is treated as
 /// exposed: guessing that it resolves to loopback would suppress the warning
 /// in exactly the case it is for.
+/// How long `infermesh health` waits for an answer. Short on purpose: a
+/// daemon that takes longer than this to say "ok" is not healthy, and the
+/// probe has to finish inside the orchestrator's own check timeout.
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// GET `url` and succeed only on a 200.
+///
+/// `/health` is outside the auth layer, so this needs no key and works the
+/// same on a node with `[auth]` configured. It reports liveness, that the
+/// process is serving HTTP, and nothing about the inference backend: a node
+/// whose backend is down is still a working mesh router, and restarting it
+/// would not bring the backend back.
+async fn probe_health(url: &str, timeout: Duration) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .context("failed to build HTTP client")?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("no answer from {url}"))?;
+    if response.status() != reqwest::StatusCode::OK {
+        bail!("{url} answered HTTP {}", response.status());
+    }
+    Ok(())
+}
+
 /// Environment variable the CLI reads an API key from.
 const API_KEY_ENV: &str = "INFERMESH_API_KEY";
 

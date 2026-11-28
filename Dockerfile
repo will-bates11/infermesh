@@ -36,5 +36,15 @@ EXPOSE 8080/tcp 9990/udp
 # Persist identity/peers/trust across restarts by mounting a volume here.
 VOLUME ["/home/infermesh/.infermesh"]
 
+# Liveness: the daemon is answering HTTP. Uses the binary's own probe, so the
+# image needs no curl or wget. It finds the listener through the record the
+# daemon writes in the data directory, so it follows --port and --host, and
+# it needs no API key because /health is outside the auth layer.
+#
+# The start period only needs to cover process start: the daemon serves HTTP
+# before it has finished connecting to its peers.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["infermesh", "health"]
+
 ENTRYPOINT ["infermesh-entrypoint"]
 CMD ["start", "--host", "0.0.0.0"]

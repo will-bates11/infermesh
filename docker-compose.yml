@@ -18,6 +18,15 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
+    # Same probe the image defines; repeated here so it is visible and easy to
+    # tune, and so `depends_on: condition: service_healthy` works for a
+    # service layered on top (a chat UI pointed at this node, for instance).
+    healthcheck:
+      test: ["CMD", "infermesh", "health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
 
 volumes:
   infermesh-data:
