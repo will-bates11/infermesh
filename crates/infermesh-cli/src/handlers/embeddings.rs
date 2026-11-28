@@ -24,6 +24,7 @@ pub async fn embeddings(
 ) -> Result<impl IntoResponse, OaiErrorResponse> {
     let caller = Caller::new(state.auth.clone(), caller_id);
     crate::handlers::common::validate_model(&req.model)?;
+    crate::handlers::common::validate_embedding_input(&req.input)?;
     let ollama_req = OllamaEmbedRequest {
         model: req.model.clone(),
         input: req.input,

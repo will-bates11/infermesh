@@ -161,31 +161,90 @@ pub fn validate_model(model: &str) -> Result<(), OaiErrorResponse> {
     Ok(())
 }
 
+/// Reject embedding input that has nothing in it to embed.
+///
+/// `null`, an empty string, an empty array, and an array holding an empty
+/// string were all forwarded, costing a backend call and returning a vector
+/// for nothing. The chat and completion handlers already refuse the
+/// equivalent requests; this is the same guard for embeddings.
+///
+/// Only emptiness is judged. Any other shape is left for the backend to
+/// accept or refuse, since what counts as valid input beyond a string or a
+/// list of strings (token arrays, for one) differs between backends.
+pub fn validate_embedding_input(input: &serde_json::Value) -> Result<(), OaiErrorResponse> {
+    use serde_json::Value;
+    let problem = match input {
+        Value::Null => Some("input must not be null"),
+        Value::String(s) if s.is_empty() => Some("input must not be an empty string"),
+        Value::Array(items) if items.is_empty() => Some("input must not be an empty array"),
+        Value::Array(items)
+            if items
+                .iter()
+                .any(|i| matches!(i, Value::String(s) if s.is_empty()) || i.is_null()) =>
+        {
+            Some("input must not contain an empty or null entry")
+        }
+        _ => None,
+    };
+    match problem {
+        Some(message) => Err(oai_error(
+            StatusCode::BAD_REQUEST,
+            message,
+            "invalid_request_error",
+            Some("invalid_value"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The sampling parameters a chat or completion request can carry.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sampling {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    pub frequency_penalty: Option<f64>,
+    pub max_tokens: Option<u32>,
+}
+
 /// Reject sampling parameters outside the ranges the OpenAI API documents.
 ///
 /// These are forwarded to the backend, so an out-of-range value is not just a
 /// status-code difference from OpenAI: a negative temperature reaches real
-/// inference. NaN fails the range check too, which is what we want.
-pub fn validate_sampling(
-    temperature: Option<f64>,
-    top_p: Option<f64>,
-) -> Result<(), OaiErrorResponse> {
-    if let Some(t) = temperature
-        && !(0.0..=2.0).contains(&t)
-    {
-        return Err(oai_error(
-            StatusCode::BAD_REQUEST,
-            format!("temperature must be between 0 and 2, got {t}"),
-            "invalid_request_error",
-            Some("invalid_value"),
-        ));
+/// inference, and a `frequency_penalty` of 99 reaches an Ollama backend as a
+/// `repeat_penalty` of 100. NaN fails every range check, which is what we
+/// want.
+///
+/// All of them are checked here, in one place. Checking some and not others
+/// is worse than checking none: a caller who sees `temperature: 9` refused
+/// reasonably concludes the rest are validated too.
+pub fn validate_sampling(s: Sampling) -> Result<(), OaiErrorResponse> {
+    let ranged: [(&str, Option<f64>, f64, f64); 4] = [
+        ("temperature", s.temperature, 0.0, 2.0),
+        ("top_p", s.top_p, 0.0, 1.0),
+        ("presence_penalty", s.presence_penalty, -2.0, 2.0),
+        ("frequency_penalty", s.frequency_penalty, -2.0, 2.0),
+    ];
+    for (name, value, lo, hi) in ranged {
+        if let Some(v) = value
+            && !(lo..=hi).contains(&v)
+        {
+            return Err(oai_error(
+                StatusCode::BAD_REQUEST,
+                format!("{name} must be between {lo} and {hi}, got {v}"),
+                "invalid_request_error",
+                Some("invalid_value"),
+            ));
+        }
     }
-    if let Some(p) = top_p
-        && !(0.0..=1.0).contains(&p)
-    {
+    // Zero is refused, not forwarded. What a backend does with a limit of
+    // zero is its own business (some treat it as "no limit"), so the proxy
+    // cannot promise it is honoured, and answering 200 with a full completion
+    // would report a limit as applied that was ignored.
+    if s.max_tokens == Some(0) {
         return Err(oai_error(
             StatusCode::BAD_REQUEST,
-            format!("top_p must be between 0 and 1, got {p}"),
+            "max_tokens must be at least 1, got 0",
             "invalid_request_error",
             Some("invalid_value"),
         ));
@@ -295,23 +354,109 @@ mod tests {
 
     #[test]
     fn validate_sampling_accepts_documented_ranges() {
-        assert!(validate_sampling(None, None).is_ok());
-        assert!(validate_sampling(Some(0.0), Some(0.0)).is_ok());
-        assert!(validate_sampling(Some(2.0), Some(1.0)).is_ok());
-        assert!(validate_sampling(Some(0.7), Some(0.9)).is_ok());
+        assert!(validate_sampling(Sampling::default()).is_ok());
+        // Both ends of every range are valid.
+        for (t, p, pen, max) in [(0.0, 0.0, -2.0, 1), (2.0, 1.0, 2.0, u32::MAX)] {
+            assert!(
+                validate_sampling(Sampling {
+                    temperature: Some(t),
+                    top_p: Some(p),
+                    presence_penalty: Some(pen),
+                    frequency_penalty: Some(pen),
+                    max_tokens: Some(max),
+                })
+                .is_ok(),
+                "{t} {p} {pen} {max}"
+            );
+        }
     }
 
     #[test]
     fn validate_sampling_rejects_out_of_range() {
+        fn rejected(s: Sampling, field: &str) {
+            let err = validate_sampling(s).expect_err(field);
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "{field}");
+            assert_eq!(err.1.error.code.as_deref(), Some("invalid_value"));
+            assert!(
+                err.1.error.message.starts_with(field),
+                "message should name {field}: {}",
+                err.1.error.message
+            );
+        }
         // A negative temperature previously reached the backend untouched.
         for t in [-100.0, -0.001, 2.001, f64::INFINITY, f64::NAN] {
-            let err = validate_sampling(Some(t), None).expect_err("temperature {t} must fail");
-            assert_eq!(err.0, StatusCode::BAD_REQUEST, "temperature {t}");
+            rejected(
+                Sampling {
+                    temperature: Some(t),
+                    ..Default::default()
+                },
+                "temperature",
+            );
         }
         for p in [-0.1, 1.5, f64::NEG_INFINITY, f64::NAN] {
-            let err = validate_sampling(None, Some(p)).expect_err("top_p must fail");
-            assert_eq!(err.0, StatusCode::BAD_REQUEST, "top_p {p}");
+            rejected(
+                Sampling {
+                    top_p: Some(p),
+                    ..Default::default()
+                },
+                "top_p",
+            );
         }
+        // The two penalties were forwarded unchecked while temperature was
+        // refused (#115).
+        for v in [99.0, -50.0, 2.001, -2.001, f64::NAN] {
+            rejected(
+                Sampling {
+                    presence_penalty: Some(v),
+                    ..Default::default()
+                },
+                "presence_penalty",
+            );
+            rejected(
+                Sampling {
+                    frequency_penalty: Some(v),
+                    ..Default::default()
+                },
+                "frequency_penalty",
+            );
+        }
+    }
+
+    #[test]
+    fn embedding_input_with_nothing_to_embed_is_refused() {
+        use serde_json::json;
+        for bad in [
+            json!(null),
+            json!(""),
+            json!([]),
+            json!(["a", ""]),
+            json!(["a", null]),
+        ] {
+            let err = validate_embedding_input(&bad).expect_err("must be refused");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "{bad}");
+            assert!(err.1.error.message.starts_with("input"), "{bad}");
+        }
+        // Whitespace is content as far as an embedding model is concerned,
+        // and other shapes are the backend's call.
+        for ok in [
+            json!("a"),
+            json!(" "),
+            json!(["a", "b"]),
+            json!([[1, 2, 3]]),
+        ] {
+            assert!(validate_embedding_input(&ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn validate_sampling_rejects_a_zero_token_limit() {
+        let err = validate_sampling(Sampling {
+            max_tokens: Some(0),
+            ..Default::default()
+        })
+        .expect_err("a limit of zero cannot be honoured");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.1.error.message, "max_tokens must be at least 1, got 0");
     }
 
     #[test]

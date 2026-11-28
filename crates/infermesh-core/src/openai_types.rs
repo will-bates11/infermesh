@@ -107,7 +107,10 @@ pub struct ChatCompletionRequest {
     pub stream: Option<bool>,
     #[serde(default)]
     pub stop: Option<Stop>,
-    #[serde(default)]
+    /// Upper bound on generated tokens. `max_completion_tokens` is the name
+    /// newer OpenAI clients send for the same limit; without the alias it was
+    /// an unknown field, silently dropped, and the request ran unbounded.
+    #[serde(default, alias = "max_completion_tokens")]
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub presence_penalty: Option<f64>,
