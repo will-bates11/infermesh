@@ -16,8 +16,10 @@ pub struct StatusResponse {
     pub scope: &'static str,
     pub mesh_active: bool,
     pub peer_count: usize,
-    /// Sum of successful + failed mesh requests across every connected peer.
-    /// Easier to consume than scraping per-peer metrics for a top-line number.
+    /// Requests this node has routed to a peer since the daemon started,
+    /// successful or not. A process-lifetime counter: it does not fall when a
+    /// peer disconnects or reconnects, unlike the per-peer `metrics`, which
+    /// describe the current connection only.
     pub total_mesh_requests: u64,
     pub peers: Vec<PeerStatusEntry>,
     pub local_models: Vec<String>,
@@ -113,10 +115,7 @@ pub async fn status(
         if let Some(mesh) = &state.mesh {
             let connected = mesh.connected_peers().await;
             let peer_count = connected.len();
-            let total_mesh_requests: u64 = connected
-                .iter()
-                .map(|p| p.metrics.successes + p.metrics.failures)
-                .sum();
+            let total_mesh_requests = mesh.total_routed();
             let peers: Vec<PeerStatusEntry> = connected
                 .iter()
                 .map(|p| PeerStatusEntry {

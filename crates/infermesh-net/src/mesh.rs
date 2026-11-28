@@ -661,6 +661,13 @@ impl Mesh {
         self.routing_log.record(model, peer, score, ok, unix_secs);
     }
 
+    /// Requests this node has sent to a peer since it started, successful or
+    /// not. Counts attempts, so a request that failed over to a second peer
+    /// counts twice. Unaffected by peers disconnecting or reconnecting.
+    pub fn total_routed(&self) -> u64 {
+        self.routing_log.total()
+    }
+
     /// Recent mesh routing decisions, newest first.
     pub fn recent_routes(&self) -> Vec<crate::routing_log::RouteRecord> {
         self.routing_log.recent()
