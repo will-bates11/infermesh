@@ -1662,6 +1662,33 @@ async fn test_status_records_mesh_routing_decision() {
     assert_eq!(routes[0]["model"], "only-on-b");
     assert_eq!(routes[0]["peer"], "node-b");
     assert_eq!(routes[0]["ok"], true);
+    assert_eq!(status["total_mesh_requests"], 1);
+
+    // The total is for the life of the daemon, not of the connection. It was
+    // a sum over the peers connected right now, so it dropped to zero when
+    // the peer went away while the routing log still listed the request
+    // (#147).
+    let fingerprint = status["peers"][0]["fingerprint"].as_str().unwrap();
+    let removed = client
+        .delete(format!("http://{proxy_addr}/v1/peers/{fingerprint}"))
+        .send()
+        .await
+        .unwrap();
+    assert!(removed.status().is_success(), "{}", removed.status());
+    let status: serde_json::Value = client
+        .get(format!("http://{proxy_addr}/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["peer_count"], 0, "the peer is gone");
+    assert_eq!(
+        status["total_mesh_requests"], 1,
+        "the total must survive the peer disconnecting"
+    );
+    assert_eq!(status["recent_routes"].as_array().unwrap().len(), 1);
 }
 
 /// Spin up an auth-enabled proxy (no mesh) against a mock Ollama and return
