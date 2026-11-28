@@ -87,6 +87,10 @@ Ollama backend on the host. See [`docker-compose.yml`](docker-compose.yml).
 
 Mount a volume at `/home/infermesh/.infermesh` to persist the identity, saved
 peers, and trust policy across restarts. The QUIC mesh port (`9990`) is UDP.
+The daemon runs as an unprivileged user (uid 10001). A named volume, as in the
+commands above, is set up with the right ownership automatically. If you bind
+mount a host directory instead, make it writable by that uid first
+(`chown 10001:10001 <dir>`), or the node cannot save its identity.
 
 The image defines a health check (`infermesh health`), so `docker ps` shows
 `healthy` once the node is answering and a service that depends on it can wait

@@ -30,6 +30,15 @@ COPY --from=builder /build/target/release/infermesh /usr/local/bin/infermesh
 COPY docker/entrypoint.sh /usr/local/bin/infermesh-entrypoint
 RUN chmod +x /usr/local/bin/infermesh-entrypoint
 
+# The data directory has to exist in the image, owned by the service user,
+# before it is declared a volume below. Docker gives a new volume the
+# ownership of the path it is mounted over, and a path that is not in the
+# image is created as root. The daemon runs unprivileged, so it could not
+# write its identity there and the container exited on first start with
+# "failed to save identity: Permission denied". 0700 because the directory
+# holds the node's private key.
+RUN install -d -o infermesh -g infermesh -m 0700 /home/infermesh/.infermesh
+
 USER infermesh
 WORKDIR /home/infermesh
 
