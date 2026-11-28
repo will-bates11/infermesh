@@ -437,6 +437,13 @@ td.num { font-family: var(--mono); }
 .meter-lab { font-family: var(--mono); font-size: 12.5px; }
 .active-live { display: inline-flex; align-items: center; gap: 6px; color: var(--data); }
 
+/* An inference-scoped key cannot use the management API, so its panels are
+   replaced by a statement of that rather than left to fail request by
+   request. Toggled by a class on <body> once /v1/status reports the scope. */
+.noaccess { display: none; }
+body.inference .noaccess { display: block; }
+body.inference .admin-only { display: none; }
+
 .empty { text-align: center; padding: 26px 16px 28px; color: var(--muted); }
 .empty svg { opacity: .5; margin-bottom: 9px; }
 .empty-t { margin: 0; font-size: 13px; font-weight: 560; color: var(--fg-2); }

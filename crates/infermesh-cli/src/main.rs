@@ -1138,12 +1138,7 @@ async fn run() -> Result<()> {
             // Start HTTP proxy with mesh-aware state
             let auth = Arc::new(AuthState::from_config(&config.auth));
             let auth_enabled = auth.is_enabled();
-            if auth_enabled {
-                tracing::info!(
-                    keys = auth.key_usage().len(),
-                    "HTTP API authentication enabled"
-                );
-            }
+            announce_auth(&auth);
             announce_metrics_exposure(&config.metrics, auth_enabled, &host);
             let node_name_record = node_name.clone();
             let state = AppState {
@@ -1338,12 +1333,7 @@ async fn run() -> Result<()> {
 
             let auth = Arc::new(AuthState::from_config(&config.auth));
             let auth_enabled = auth.is_enabled();
-            if auth_enabled {
-                tracing::info!(
-                    keys = auth.key_usage().len(),
-                    "HTTP API authentication enabled"
-                );
-            }
+            announce_auth(&auth);
             announce_metrics_exposure(&config.metrics, auth_enabled, &host);
             let node_name_record = node_name.clone();
             let state = AppState {
@@ -1702,6 +1692,20 @@ fn announce_metrics_exposure(
 /// Whether a bind host keeps traffic on this machine. A hostname is treated as
 /// exposed: guessing that it resolves to loopback would suppress the warning
 /// in exactly the case it is for.
+/// Say at startup which keys exist and what each may do. Scopes decide who
+/// can change the mesh, so an operator should be able to read them off the
+/// log rather than infer them from the config. Names only, never a secret.
+fn announce_auth(auth: &AuthState) {
+    if !auth.is_enabled() {
+        return;
+    }
+    let scopes = auth.key_scopes();
+    tracing::info!(keys = scopes.len(), "HTTP API authentication enabled");
+    for (name, scope) in scopes {
+        tracing::info!(key = %name, scope = scope.as_str(), "API key");
+    }
+}
+
 fn host_is_loopback(host: &str) -> bool {
     match host.parse::<std::net::IpAddr>() {
         Ok(ip) => ip.is_loopback(),

@@ -198,7 +198,7 @@ When set:
 - All `/v1/*` requests must include `Authorization: Bearer <key>`.
 - Requests without a valid key receive `401 Unauthorized` with an OpenAI-format error body.
 - `/health` is always unauthenticated. It carries nothing and is what a load balancer polls.
-- `/metrics` follows `[auth]` by default: it requires the same Bearer token once any key is configured. See **Metrics exposure** below.
+- `/metrics` follows `[auth]` by default: it requires a Bearer token with the admin scope once any key is configured. See **Metrics exposure** below.
 
 **Multiple named keys.** For a node shared by several callers, define named keys instead of (or alongside) the single `api_key`:
 
@@ -215,11 +215,29 @@ key = "sk-bob-secret"
 
 Each key identifies a distinct caller, so one person can be revoked without rotating everyone's key, usage is attributed per key (request counts and prompt/completion token totals on `/v1/status` `auth_keys`, plus the `infermesh_http_requests_by_key_total` and `infermesh_http_tokens_by_key_total` metrics), and a key with `rate_per_minute` set is throttled by a per-key token-bucket limiter that returns `429 Too Many Requests` when the quota is exceeded. All configured keys are compared in constant time on every request, so timing does not reveal which key (if any) matched. The single `api_key` form is still accepted and behaves as a key named `default`.
 
+**Key scopes.** Being able to run a completion and being able to change the mesh are different privileges, and a key carries one of two scopes accordingly:
+
+- `inference` may call `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings` and `GET /v1/models`, and reads a reduced `/v1/status`.
+- `admin` may additionally use the management routes: mint invites (`POST /v1/invite`), add and remove peers (`POST /v1/peers`, `DELETE /v1/peers/{fingerprint}`), read and rewrite the trust policy (`/v1/trust`), make a peer pull a model (`POST /v1/models/pull`), read the full `/v1/status`, and scrape `/metrics`.
+
+A `[[auth.keys]]` entry is `inference` unless it sets `scope = "admin"`. The single `api_key` is always `admin`. A valid key without the scope is refused with `403`.
+
+The default is the restrictive one because of what the management routes are worth to someone who should not have them. Under trust-on-first-use, an invite admits whoever redeems it as a trusted peer; the trust policy is the only thing limiting what a peer may ask for; removing peers takes the mesh away from every other user of the node. A key given to a colleague so they can use a model should not be able to do any of that, and before scopes existed it could.
+
+What an inference key can still learn: this node's name, whether the mesh is up, and the names of the models reachable from here, including ones served by peers. It is not told which peer serves a model, how many peers there are, their names, addresses or fingerprints, the routing log, or the names, quotas and usage of other keys. Those are withheld from `/v1/status` for such a key, and `/metrics`, which carries the same facts as labels, is refused outright.
+
+Limits of the scope split:
+
+- It separates inference from administration. It does not separate one administrator from another: every `admin` key can do everything, including read every key's usage.
+- It governs the HTTP API only. Anyone who can read `infermesh.toml` has every key, and anyone who can write `trust.toml` or `peers.json` in the data directory administers the node without the API.
+- A node with no keys configured has no scopes. Every caller that can reach the port is an administrator.
+- The web console keeps the key it is given in `sessionStorage`, so script running on the console's origin acts with that key's scope. Use an inference key in the console unless you are there to administer the node. See **Rendering Peer Content**.
+
 **Without an API key configured**, anyone who can reach the HTTP port can call the API. By default, InferMesh binds to `127.0.0.1`, so only local processes can reach it. If you bind to `0.0.0.0`, set an API key.
 
 **Metrics exposure.** `/metrics` is not just throughput numbers. It labels counters with the configured API-key *names*, each key's admitted-request and `429` totals, the names of every connected peer, and the current routing scores. That enumerates who has access to a shared node and how much each of them uses it, and it maps the surrounding fleet including which peers are degraded. None of it is reachable through the authenticated API without credentials.
 
-So `/metrics` requires a key whenever one is configured. Scraping unauthenticated is a normal deployment when the endpoint sits on a private interface, so it stays configurable:
+So `/metrics` requires an admin-scoped key whenever one is configured. Scraping unauthenticated is a normal deployment when the endpoint sits on a private interface, so it stays configurable:
 
 ```toml
 [metrics]
