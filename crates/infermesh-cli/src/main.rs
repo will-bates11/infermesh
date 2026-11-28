@@ -803,6 +803,10 @@ async fn run() -> Result<()> {
             let peer_timeout = Duration::from_secs(config.timeouts.peer_connect_secs);
 
             let identity = load_identity(&identity_path)?;
+            // Claimed before anything is bound or written, and held until the
+            // daemon exits. A second `start` on this directory would be a
+            // second node with the same identity.
+            let _instance = daemon::InstanceLock::acquire(&data_dir)?;
             eprintln!("Node fingerprint: {}", identity.fingerprint());
 
             // Resolve the backend kind and URL with the following
@@ -1324,6 +1328,15 @@ async fn run() -> Result<()> {
             let port = port.unwrap_or(config.proxy.port);
             let host = host.unwrap_or(config.proxy.host);
             let ollama_url = ollama_url.unwrap_or_else(|| config.ollama.url.clone());
+            // The proxy records itself in daemon.json like `start` does, so it
+            // claims the directory the same way. A directory that does not
+            // exist has no record and no state to protect, and `proxy` does
+            // not need one, so that case runs unlocked as it always has.
+            let _instance = if data_dir.is_dir() {
+                Some(daemon::InstanceLock::acquire(&data_dir)?)
+            } else {
+                None
+            };
             // Proxy mode has no mesh, but the identity is still consulted for
             // the friendly fallback name if node_name.txt is absent.
             let identity_for_name = NodeIdentity::load(&identity_path).ok();
