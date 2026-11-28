@@ -39,11 +39,17 @@ pub struct OllamaBackend {
 }
 
 impl OllamaBackend {
-    pub fn new(base_url: &str) -> Self {
+    /// Fails only if the HTTP client cannot be built, which in practice means
+    /// the system has no CA certificates. See
+    /// [`crate::backend::build_http_client`].
+    pub fn new(base_url: &str) -> Result<Self, crate::backend::BackendError> {
         Self::with_timeout(base_url, 300)
     }
 
-    pub fn with_timeout(base_url: &str, timeout_secs: u64) -> Self {
+    pub fn with_timeout(
+        base_url: &str,
+        timeout_secs: u64,
+    ) -> Result<Self, crate::backend::BackendError> {
         // Inference calls (chat/generate) stream for an unbounded total
         // time, so the client carries no total `.timeout()` (that deadline
         // spans the whole streamed body and would abort long generations
@@ -51,17 +57,17 @@ impl OllamaBackend {
         // idle timeout that only fires when the backend goes silent for
         // `timeout_secs`. The quick metadata calls re-apply a total
         // deadline per request.
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-            .read_timeout(Duration::from_secs(timeout_secs))
-            .build()
-            .expect("failed to build HTTP client");
-        Self {
+        let client = crate::backend::build_http_client(
+            Client::builder()
+                .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+                .read_timeout(Duration::from_secs(timeout_secs)),
+        )?;
+        Ok(Self {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
             timeout_secs,
             context_cache: Arc::new(Mutex::new(HashMap::new())),
-        }
+        })
     }
 
     /// Fetch a model's context length from `/api/show`. Returns `None` on any
