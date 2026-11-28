@@ -437,6 +437,15 @@ unverifiable download. See `RELEASE_PUBLIC_KEY_HEX` in
 `crates/infermesh-cli/src/self_update.rs` for how to provision release
 signing.
 
+Self-update is for binaries you installed yourself. A binary that a package
+manager installed (Homebrew, Scoop, winget) is upgraded through that package
+manager, and `self-update` refuses to replace it, naming the command to run
+instead. The package manager keeps its own record of the installed version;
+replacing the binary underneath it would leave that record wrong, and its next
+upgrade could put an older binary back. `self-update --check` still reports
+whether a newer release exists. A binary under `~/.cargo/bin` is not treated as
+managed and can self-update.
+
 ### `infermesh --version`
 
 Print the version and exit.
