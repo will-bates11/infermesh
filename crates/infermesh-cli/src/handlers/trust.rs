@@ -140,6 +140,10 @@ pub async fn edit_trust(
         )
     })?;
 
+    // What each peer may use just changed, so what each peer is told has to
+    // change with it. Sends only to peers whose advertisement differs.
+    mesh.broadcast_capabilities_if_changed().await;
+
     Ok(Json(view(mesh).await))
 }
 

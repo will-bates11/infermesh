@@ -1178,13 +1178,19 @@ async fn test_relay_denied_by_responder_trust_policy() {
 
     let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
 
-    // B uses a deny-all policy with no grants. Peer A's pubkey is not
-    // listed, so every relay attempt from A is refused.
-    let deny_policy = Arc::new(infermesh_core::trust::TrustPolicy::deny_all());
+    // B starts open, so A learns that B serves the model. B is switched to
+    // deny-all further down, after A has that advertisement.
+    //
+    // The order matters. A node only advertises to a peer what the policy
+    // lets that peer use, so a B that denied A from the start would never
+    // tell A about the model and A would answer 404 without asking (see
+    // denied_peer_is_not_told_what_it_may_not_use). The refusal this test
+    // is about happens in the window where the advertisement A holds is
+    // older than B's policy, which is exactly when request-time enforcement
+    // is the only thing standing.
     let backend_b: Arc<dyn infermesh_core::backend::Backend> =
         Arc::new(OllamaBackend::new(&format!("http://{ollama_b}")));
-    let (mesh_b, addr_b) =
-        make_mesh_node_with_backend_and_trust("node-b", backend_b, Some(deny_policy)).await;
+    let (mesh_b, addr_b) = make_mesh_node_with_backend_and_trust("node-b", backend_b, None).await;
 
     mesh_a
         .update_capabilities(vec![infermesh_core::capability::ModelCapability {
@@ -1207,6 +1213,11 @@ async fn test_relay_denied_by_responder_trust_policy() {
         infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
     mesh_a.connect_to_peer(&invite).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    // Deny everyone, without re-advertising: A still believes B will serve.
+    mesh_b
+        .set_and_save_trust_policy(infermesh_core::trust::TrustPolicy::deny_all())
+        .unwrap();
 
     let state = AppState {
         backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
@@ -3942,4 +3953,138 @@ async fn trust_view_identifies_each_granted_peer() {
         .await
         .unwrap();
     assert_eq!(r.status(), 400);
+}
+
+/// B's `/v1/models` view of what node A offers, by model id.
+async fn models_from(client: &reqwest::Client, proxy: SocketAddr, provider: &str) -> Vec<String> {
+    let body: serde_json::Value = client
+        .get(format!("http://{proxy}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // With nothing local and nothing on the mesh the listing is a 503 with
+    // no `data`, which for this purpose is an empty list.
+    let mut ids: Vec<String> = body["data"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|m| {
+            m["infermesh"]["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == provider)
+        })
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The trust policy was enforced only when a request arrived. A peer with no
+/// grant was still sent the whole catalogue, listed it as available, and
+/// routed requests that could only be refused (#146). A node now tells a peer
+/// only about the models that peer may use, and updates that when the policy
+/// changes.
+#[tokio::test]
+async fn denied_peer_is_not_told_what_it_may_not_use() {
+    init_crypto();
+    let ollama_a = mock_ollama(vec!["alpha", "llama-small", "llama-big"], "from-a").await;
+    let backend_a: Arc<dyn infermesh_core::backend::Backend> =
+        Arc::new(OllamaBackend::new(&format!("http://{ollama_a}")));
+    // A denies every peer it has no grant for, from the start.
+    let (mesh_a, addr_a) = make_mesh_node_with_backend_and_trust(
+        "node-a",
+        backend_a,
+        Some(Arc::new(infermesh_core::trust::TrustPolicy::deny_all())),
+    )
+    .await;
+    mesh_a
+        .update_capabilities(
+            ["alpha", "llama-small", "llama-big"]
+                .into_iter()
+                .map(|name| infermesh_core::capability::ModelCapability {
+                    name: name.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+        .await;
+
+    let (mesh_b, _addr_b) = make_mesh_node("node-b", "http://127.0.0.1:1".to_string()).await;
+    let b_hex = infermesh_core::trust::hex_encode_32(&mesh_b.identity().public_key_bytes());
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_a, mesh_a.identity().public_key_bytes());
+    mesh_b.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    let proxy_b = serve_node_proxy(Arc::clone(&mesh_b), "node-b").await;
+    let proxy_a = serve_node_proxy(Arc::clone(&mesh_a), "node-a").await;
+    let client = reqwest::Client::new();
+    let seen = || models_from(&client, proxy_b, "mesh:node-a");
+
+    // Denied outright: B is connected to A and is told nothing about it,
+    // including on first contact.
+    assert_eq!(mesh_b.peer_count().await, 1);
+    assert!(seen().await.is_empty(), "a denied peer must see no models");
+    let status: serde_json::Value = client
+        .get(format!("http://{proxy_b}/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["peers"][0]["model_count"], 0);
+    assert_eq!(status["peers"][0]["loaded_models"], serde_json::json!([]));
+    // And so B does not send A a request that could only be refused.
+    let r = client
+        .post(format!("http://{proxy_b}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "alpha", "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(r.status(), 403, "B should not have asked A at all");
+
+    // A grant for a pattern, made through A's API while both are running.
+    // B is told about the matching models and no others, with no reconnect.
+    let edit = |body: serde_json::Value| {
+        client
+            .post(format!("http://{proxy_a}/v1/trust"))
+            .json(&body)
+            .send()
+    };
+    let r = edit(serde_json::json!({
+        "action": "add", "peer": b_hex, "models": ["llama*"]
+    }))
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 200);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(seen().await, ["llama-big", "llama-small"]);
+
+    // What B is told matches what B can do.
+    let r = client
+        .post(format!("http://{proxy_b}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "llama-small", "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "a granted model is served");
+
+    // Revoked again: the models disappear from B's view.
+    let r = edit(serde_json::json!({ "action": "revoke", "peer": b_hex }))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(seen().await.is_empty(), "a revoked peer must see no models");
 }
