@@ -46,6 +46,10 @@ If your goal is "share the models my machines can each already run, across all o
 
 - [Rust](https://rustup.rs/) 1.88 or later (stable; 2024 edition)
 - [Ollama](https://ollama.com/) running locally with at least one model pulled
+- To run the binary: the system's CA certificates (the `ca-certificates` package
+  on Debian, Ubuntu and Alpine). Present on any ordinary desktop or server
+  install; a minimal container image usually lacks them, and the daemon will
+  not start without them
 
 ### Build
 

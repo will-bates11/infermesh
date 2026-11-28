@@ -43,7 +43,7 @@ async fn streaming_generation_outlives_the_total_timeout() {
         let _ = sock.shutdown().await;
     });
 
-    let backend = OllamaBackend::with_timeout(&format!("http://{addr}"), 2);
+    let backend = OllamaBackend::with_timeout(&format!("http://{addr}"), 2).unwrap();
     let req = OllamaGenerateRequest {
         model: "m".into(),
         prompt: "hi".into(),

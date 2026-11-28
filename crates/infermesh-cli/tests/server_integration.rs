@@ -14,7 +14,7 @@ fn init_crypto() {
 
 fn no_mesh_state(ollama_url: &str) -> AppState {
     AppState {
-        backend: Arc::new(OllamaBackend::new(ollama_url)),
+        backend: Arc::new(OllamaBackend::new(ollama_url).unwrap()),
         mesh: None,
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "test-node".to_string(),
@@ -279,7 +279,7 @@ async fn make_mesh_node(
     ollama_url: String,
 ) -> (Arc<infermesh_net::mesh::Mesh>, SocketAddr) {
     let backend: Arc<dyn infermesh_core::backend::Backend> =
-        Arc::new(OllamaBackend::new(&ollama_url));
+        Arc::new(OllamaBackend::new(&ollama_url).unwrap());
     make_mesh_node_with_backend(name, backend).await
 }
 
@@ -367,7 +367,7 @@ async fn test_chat_falls_back_to_mesh_peer_when_local_lacks_model() {
 
     // Build A's HTTP server with mesh attached.
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}")).unwrap()),
         mesh: Some(Arc::clone(&mesh_a)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
@@ -433,7 +433,7 @@ async fn test_chat_falls_back_to_mesh_when_local_ollama_down() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1").unwrap()),
         mesh: Some(Arc::clone(&mesh_a)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
@@ -960,7 +960,7 @@ async fn test_chat_fails_over_to_second_peer_when_first_is_broken() {
 
     // Build origin's HTTP proxy.
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1").unwrap()),
         mesh: Some(Arc::clone(&mesh_origin)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "origin".to_string(),
@@ -1096,7 +1096,7 @@ async fn test_relay_works_across_heterogeneous_backends() {
     // path rather than re-issuing them against /api/chat.
     let (mesh_a, _addr_a) = make_mesh_node("node-a", format!("http://{ollama_a}")).await;
     let openai_backend: Arc<dyn infermesh_core::backend::Backend> = Arc::new(
-        infermesh_core::backend_openai::OpenAiBackend::new(&format!("http://{openai_b}")),
+        infermesh_core::backend_openai::OpenAiBackend::new(&format!("http://{openai_b}")).unwrap(),
     );
     let (mesh_b, addr_b) = make_mesh_node_with_backend("node-b", openai_backend).await;
 
@@ -1123,7 +1123,7 @@ async fn test_relay_works_across_heterogeneous_backends() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}")).unwrap()),
         mesh: Some(Arc::clone(&mesh_a)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
@@ -1189,7 +1189,7 @@ async fn test_relay_denied_by_responder_trust_policy() {
     // older than B's policy, which is exactly when request-time enforcement
     // is the only thing standing.
     let backend_b: Arc<dyn infermesh_core::backend::Backend> =
-        Arc::new(OllamaBackend::new(&format!("http://{ollama_b}")));
+        Arc::new(OllamaBackend::new(&format!("http://{ollama_b}")).unwrap());
     let (mesh_b, addr_b) = make_mesh_node_with_backend_and_trust("node-b", backend_b, None).await;
 
     mesh_a
@@ -1220,7 +1220,7 @@ async fn test_relay_denied_by_responder_trust_policy() {
         .unwrap();
 
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}")).unwrap()),
         mesh: Some(Arc::clone(&mesh_a)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
@@ -1318,7 +1318,7 @@ async fn test_relay_rate_limit_returns_429_after_quota() {
         }],
     };
     let backend_b: Arc<dyn infermesh_core::backend::Backend> =
-        Arc::new(OllamaBackend::new(&format!("http://{ollama_b}")));
+        Arc::new(OllamaBackend::new(&format!("http://{ollama_b}")).unwrap());
     let (mesh_b, addr_b) =
         make_mesh_node_with_backend_and_trust("node-b", backend_b, Some(Arc::new(policy))).await;
 
@@ -1337,7 +1337,7 @@ async fn test_relay_rate_limit_returns_429_after_quota() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1").unwrap()),
         mesh: Some(Arc::clone(&mesh_a)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
@@ -1430,7 +1430,7 @@ async fn test_relay_allowed_by_explicit_grant() {
         }],
     };
     let backend_b: Arc<dyn infermesh_core::backend::Backend> =
-        Arc::new(OllamaBackend::new(&format!("http://{ollama_b}")));
+        Arc::new(OllamaBackend::new(&format!("http://{ollama_b}")).unwrap());
     let (mesh_b, addr_b) =
         make_mesh_node_with_backend_and_trust("node-b", backend_b, Some(Arc::new(policy))).await;
 
@@ -1449,7 +1449,7 @@ async fn test_relay_allowed_by_explicit_grant() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}")).unwrap()),
         mesh: Some(Arc::clone(&mesh_a)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
@@ -1513,7 +1513,7 @@ async fn test_models_catalog_exposes_mesh_providers_and_capabilities() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}")).unwrap()),
         mesh: Some(Arc::clone(&mesh_a)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
@@ -1628,7 +1628,7 @@ async fn test_status_records_mesh_routing_decision() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}")).unwrap()),
         mesh: Some(Arc::clone(&mesh_a)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
@@ -1719,7 +1719,7 @@ async fn auth_server_with_metrics(
     let auth_state = Arc::new(AuthState::from_config(&auth));
     let metrics_require_auth = metrics.requires_auth(auth_state.is_enabled());
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new(ollama_url)),
+        backend: Arc::new(OllamaBackend::new(ollama_url).unwrap()),
         mesh: None,
         auth: auth_state,
         node_name: "test-node".to_string(),
@@ -2022,7 +2022,7 @@ async fn test_hub_relays_to_spoke_that_dialed_it() {
 
     // A's HTTP server.
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}")).unwrap()),
         mesh: Some(Arc::clone(&mesh_a)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
@@ -2117,7 +2117,7 @@ async fn test_streaming_relay_empty_peer_is_error_not_broken_stream() {
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}")).unwrap()),
         mesh: Some(Arc::clone(&mesh_a)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
@@ -2191,7 +2191,7 @@ async fn test_models_pull_relays_progress_from_peer() {
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1").unwrap()),
         mesh: Some(Arc::clone(&mesh_a)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
@@ -2265,7 +2265,7 @@ async fn test_models_pull_unknown_peer_is_404() {
 
     let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1").unwrap()),
         mesh: Some(Arc::clone(&mesh_a)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
@@ -2307,7 +2307,7 @@ async fn test_add_peer_at_runtime_connects_without_restart() {
     assert_eq!(mesh_a.peer_count().await, 0);
 
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1").unwrap()),
         mesh: Some(Arc::clone(&mesh_a)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
@@ -2383,7 +2383,7 @@ async fn test_add_peer_rejects_garbage_invite() {
 
     let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1").unwrap()),
         mesh: Some(Arc::clone(&mesh_a)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
@@ -2416,7 +2416,7 @@ async fn test_add_peer_rejects_garbage_invite() {
 /// address. Shared by the console-endpoint tests below.
 async fn serve_node_proxy(mesh: Arc<infermesh_net::mesh::Mesh>, name: &'static str) -> SocketAddr {
     let state = AppState {
-        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1").unwrap()),
         mesh: Some(mesh),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: name.to_string(),
@@ -2832,7 +2832,7 @@ async fn test_unknown_model_still_fails_with_forwarding_enabled() {
     // backend failure instead (see
     // local_backend_failure_is_not_reported_as_model_not_found).
     let proxy_b = serve(AppState {
-        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_b}"))),
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_b}")).unwrap()),
         mesh: Some(Arc::clone(&spoke_b)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "spoke-b".to_string(),
@@ -2886,7 +2886,7 @@ async fn models_lists_a_model_reachable_only_through_another_peer() {
     // B's proxy with B's real backend, so its own model is in the catalog as
     // local and the test can check it is not also offered as a detour.
     let proxy_b = serve(AppState {
-        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_b}"))),
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_b}")).unwrap()),
         mesh: Some(Arc::clone(&spoke_b)),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "spoke-b".to_string(),
@@ -3256,7 +3256,7 @@ async fn inference_key_gets_a_reduced_status_with_no_topology() {
         ],
     };
     let addr = serve(AppState {
-        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}"))),
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_a}")).unwrap()),
         mesh: Some(Arc::clone(&mesh_a)),
         auth: Arc::new(AuthState::from_config(&auth)),
         node_name: "node-a".to_string(),
@@ -3388,7 +3388,7 @@ async fn local_backend_failure_is_not_reported_as_model_not_found() {
     // A mesh with no peers: the fallback runs and finds nobody to ask.
     let (mesh, _addr) = make_mesh_node("node-a", url.clone()).await;
     let addr = serve(AppState {
-        backend: Arc::new(OllamaBackend::new(&url)),
+        backend: Arc::new(OllamaBackend::new(&url).unwrap()),
         mesh: Some(mesh),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-a".to_string(),
@@ -3444,7 +3444,7 @@ async fn local_backend_failure_is_not_reported_as_model_not_found() {
     let url = format!("http://{missing}");
     let (mesh, _addr) = make_mesh_node("node-b", url.clone()).await;
     let addr = serve(AppState {
-        backend: Arc::new(OllamaBackend::new(&url)),
+        backend: Arc::new(OllamaBackend::new(&url).unwrap()),
         mesh: Some(mesh),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-b".to_string(),
@@ -3468,7 +3468,7 @@ async fn local_backend_failure_is_not_reported_as_model_not_found() {
     // no help, instead of claiming the model does not exist.
     let (mesh, _addr) = make_mesh_node("node-c", "http://127.0.0.1:1".to_string()).await;
     let addr = serve(AppState {
-        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1")),
+        backend: Arc::new(OllamaBackend::new("http://127.0.0.1:1").unwrap()),
         mesh: Some(mesh),
         auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
         node_name: "node-c".to_string(),
@@ -3995,7 +3995,7 @@ async fn denied_peer_is_not_told_what_it_may_not_use() {
     init_crypto();
     let ollama_a = mock_ollama(vec!["alpha", "llama-small", "llama-big"], "from-a").await;
     let backend_a: Arc<dyn infermesh_core::backend::Backend> =
-        Arc::new(OllamaBackend::new(&format!("http://{ollama_a}")));
+        Arc::new(OllamaBackend::new(&format!("http://{ollama_a}")).unwrap());
     // A denies every peer it has no grant for, from the start.
     let (mesh_a, addr_a) = make_mesh_node_with_backend_and_trust(
         "node-a",

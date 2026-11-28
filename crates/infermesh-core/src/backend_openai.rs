@@ -52,30 +52,36 @@ pub struct OpenAiBackend {
 }
 
 impl OpenAiBackend {
-    pub fn new(base_url: &str) -> Self {
+    /// Fails only if the HTTP client cannot be built. See
+    /// [`crate::backend::build_http_client`].
+    pub fn new(base_url: &str) -> Result<Self, BackendError> {
         Self::with_timeout(base_url, 300)
     }
 
-    pub fn with_timeout(base_url: &str, timeout_secs: u64) -> Self {
+    pub fn with_timeout(base_url: &str, timeout_secs: u64) -> Result<Self, BackendError> {
         Self::with_timeout_and_key(base_url, timeout_secs, "")
     }
 
-    pub fn with_timeout_and_key(base_url: &str, timeout_secs: u64, api_key: &str) -> Self {
+    pub fn with_timeout_and_key(
+        base_url: &str,
+        timeout_secs: u64,
+        api_key: &str,
+    ) -> Result<Self, BackendError> {
         // See OllamaBackend::with_timeout: no total `.timeout()` so streamed
         // chat/completions are not aborted mid-generation; a connect timeout
         // plus a per-read idle timeout bound the failure modes that matter,
         // and the quick metadata calls re-apply a total deadline per request.
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-            .read_timeout(Duration::from_secs(timeout_secs))
-            .build()
-            .expect("failed to build HTTP client");
-        Self {
+        let client = crate::backend::build_http_client(
+            Client::builder()
+                .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+                .read_timeout(Duration::from_secs(timeout_secs)),
+        )?;
+        Ok(Self {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
             timeout_secs,
-        }
+        })
     }
 
     fn authed(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
