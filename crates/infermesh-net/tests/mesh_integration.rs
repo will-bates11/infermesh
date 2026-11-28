@@ -1201,3 +1201,50 @@ async fn routing_candidates_share_the_peers_advertisement() {
         "an earlier candidate is not changed underneath its holder"
     );
 }
+
+/// A change in what one peer offers reaches a node two hops away at once,
+/// not at the intermediate node's next refresh tick. Found by stopping a node
+/// in a live three-node line: the hub dropped its model immediately, but the
+/// node beyond the hub kept routing toward it for seconds.
+#[tokio::test]
+async fn a_peers_change_is_passed_on_to_the_next_hop_immediately() {
+    use infermesh_core::capability::ModelCapability;
+
+    init_crypto();
+    let hub = Arc::new(make_mesh("hub").await);
+    let near = Arc::new(make_mesh("near").await);
+    let far = Arc::new(make_mesh("far").await);
+    far.update_capabilities(vec![ModelCapability {
+        name: "far-model".to_string(),
+        ..Default::default()
+    }])
+    .await;
+    let listener = Arc::clone(&hub);
+    tokio::spawn(async move { listener.accept_connections().await });
+    let invite = infermesh_crypto::invite::InviteData::new(
+        hub.local_addr(),
+        hub.identity().public_key_bytes(),
+    );
+    near.connect_to_peer(&invite).await.unwrap();
+    far.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // One explicit push so `near` has learned the route; from here on no
+    // test code prompts the hub to advertise anything.
+    hub.broadcast_capabilities().await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        near.find_peers_for_model("far-model").await.len(),
+        1,
+        "near can reach far's model through the hub"
+    );
+
+    // `far` starts shutting down and tells the hub. Nothing calls the hub's
+    // refresh; it has to pass the change on by itself.
+    far.begin_drain().await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    assert!(
+        near.find_peers_for_model("far-model").await.is_empty(),
+        "the node two hops away must stop routing toward a draining node at once"
+    );
+}
