@@ -119,6 +119,44 @@ mod tests {
         assert!(INDEX_HTML.contains(r#"href="/dashboard/app.css""#));
     }
 
+    /// `style-src 'self'` discards every inline style attribute, both in the
+    /// served markup and in HTML the script assigns to `innerHTML`. Nothing
+    /// errors: the browser logs a violation and the element is unstyled, which
+    /// is how the Stop button came to sit beside Send while idle and every
+    /// meter rendered empty (#141). Styling is a class in app.css, or a
+    /// `data-w` / `data-h` value the script applies through the CSSOM.
+    #[test]
+    fn nothing_relies_on_an_inline_style_attribute() {
+        assert!(CSP.contains("style-src 'self'"));
+        for (name, src) in [
+            ("index.html", INDEX_HTML),
+            ("app.js", APP_JS),
+            ("md.js", MD_JS),
+        ] {
+            for needle in ["style=", "setAttribute('style'", "cssText"] {
+                assert!(
+                    !src.contains(needle),
+                    "{name} contains `{needle}`, which the content security policy blocks"
+                );
+            }
+        }
+        // The data-driven sizes have to be applied by script after painting,
+        // or they are inert attributes.
+        assert!(APP_JS.contains("querySelectorAll('[data-w]')"));
+        assert!(APP_JS.contains("querySelectorAll('[data-h]')"));
+        // Controls that start hidden do so by class, which the script then
+        // toggles. A leftover `.style.display` write would lose to
+        // `.hide { display: none !important }`.
+        assert!(!APP_JS.contains(".style.display"));
+        for id in ["pg-stop", "trust-card", "keys-card"] {
+            let tag = INDEX_HTML
+                .split('<')
+                .find(|t| t.contains(&format!("id=\"{id}\"")))
+                .unwrap_or_else(|| panic!("#{id} missing"));
+            assert!(tag.contains("hide"), "#{id} must start hidden: <{tag}");
+        }
+    }
+
     /// Inline event-handler attributes are inline script by another name and
     /// are equally blocked, so a control wired that way would silently stop
     /// working.

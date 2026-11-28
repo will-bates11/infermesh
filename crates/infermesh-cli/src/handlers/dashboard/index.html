@@ -92,7 +92,7 @@
                    stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M4 12h15M13 6l6 6-6 6"/></svg>
             </button>
-            <button id="pg-stop" type="button" class="send stop" style="display:none" aria-label="Stop generating">
+            <button id="pg-stop" type="button" class="send stop hide" aria-label="Stop generating">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor">
                 <rect x="6" y="6" width="12" height="12" rx="2"/></svg>
             </button>
@@ -135,7 +135,7 @@
           <div class="panel-body">
             <label class="sr-only" for="model-filter">Filter models</label>
             <input id="model-filter" type="search" autocomplete="off" placeholder="Filter models">
-            <div id="models" style="margin-top:11px"></div>
+            <div id="models" class="below-filter"></div>
           </div>
         </section>
 
@@ -172,7 +172,7 @@
               <input id="peer-invite" type="text" autocomplete="off"
                 placeholder="Paste a peer invite (mesh3-...)">
             </div>
-            <button id="peer-add" type="button" style="align-self:flex-end">Add peer</button>
+            <button id="peer-add" type="button" class="align-end">Add peer</button>
           </div>
           <p id="peer-add-out" class="note muted hide"></p>
           <p id="invite-out" class="note muted hide"></p>
@@ -180,7 +180,7 @@
         <div class="panel-body flush scroll-x" id="peer-admin"></div>
       </section>
 
-      <section class="panel" id="trust-card" style="display:none">
+      <section class="panel hide" id="trust-card">
         <div class="panel-head">
           <h2>Trust policy</h2>
           <span class="spacer"></span>
@@ -191,7 +191,7 @@
         <div class="panel-body flush scroll-x" id="trust-grants"></div>
       </section>
 
-      <section class="panel" id="keys-card" style="display:none">
+      <section class="panel hide" id="keys-card">
         <div class="panel-head"><h2>API keys</h2></div>
         <div class="panel-body flush scroll-x" id="keys"></div>
       </section>
