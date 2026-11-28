@@ -30,7 +30,14 @@ type PeerTable = Arc<HashMap<[u8; 32], ConnectedPeer>>;
 #[derive(Clone)]
 pub struct ConnectedPeer {
     pub connection: Connection,
-    pub capabilities: CapabilityMessage,
+    /// What the peer last advertised. Shared, not owned: routing clones a
+    /// `ConnectedPeer` for every candidate on every request, and an owned
+    /// message meant deep-copying that peer's whole model catalogue each
+    /// time, several allocations per model, whichever one model the request
+    /// was for. The cost grew with the size of every candidate's library and
+    /// was invisible on a test mesh of small ones. A refresh replaces the
+    /// `Arc`; nothing mutates a message in place.
+    pub capabilities: Arc<CapabilityMessage>,
     pub public_key: [u8; 32],
     pub addr: SocketAddr,
     pub metrics: Arc<PeerMetrics>,
@@ -827,7 +834,7 @@ impl Mesh {
             return false;
         };
         let mut refreshed = existing.clone();
-        refreshed.capabilities = capabilities;
+        refreshed.capabilities = Arc::new(capabilities);
         let mut map = (**guard).clone();
         map.insert(*key, refreshed);
         *guard = Arc::new(map);
@@ -1141,7 +1148,7 @@ impl Mesh {
 
         let connected_peer = ConnectedPeer {
             connection: connection.clone(),
-            capabilities: peer_caps,
+            capabilities: Arc::new(peer_caps),
             public_key: invite.public_key,
             addr: invite.addr,
             metrics: Arc::new(PeerMetrics::new()),
@@ -1614,7 +1621,7 @@ impl Mesh {
 
                                         let connected_peer = ConnectedPeer {
                                             connection: conn_clone,
-                                            capabilities: peer_caps,
+                                            capabilities: Arc::new(peer_caps),
                                             public_key: peer_key,
                                             addr: saved_addr,
                                             metrics: Arc::new(PeerMetrics::new()),
