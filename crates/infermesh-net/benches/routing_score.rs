@@ -62,10 +62,50 @@ fn bench_score_many_peers(c: &mut Criterion) {
     });
 }
 
+/// What routing pays per candidate peer to hold that peer's advertisement.
+///
+/// A candidate used to own a `CapabilityMessage`, so building the candidate
+/// list deep-copied the whole model catalogue of every peer that matched.
+/// It now holds an `Arc` to it. The two are measured side by side at a
+/// catalogue size a real Ollama library reaches.
+fn bench_candidate_advertisement(c: &mut Criterion) {
+    use infermesh_core::capability::{CapabilityMessage, ModelCapability};
+    use std::sync::Arc;
+
+    let message = CapabilityMessage {
+        kind: "capability".to_string(),
+        node_name: "peer".to_string(),
+        models: (0..200)
+            .map(|i| ModelCapability {
+                name: format!("model-{i}:latest"),
+                family: Some("llama".to_string()),
+                parameter_size: Some("8B".to_string()),
+                quantization: Some("Q4_K_M".to_string()),
+                capabilities: vec!["completion".to_string()],
+                ..Default::default()
+            })
+            .collect(),
+        accepting_requests: true,
+        version: 1,
+        listen_port: Some(9990),
+        reachable: Vec::new(),
+        resources: None,
+    };
+    let shared = Arc::new(message.clone());
+
+    c.bench_function("candidate advertisement, 200 models: owned clone", |b| {
+        b.iter(|| black_box(message.clone()))
+    });
+    c.bench_function("candidate advertisement, 200 models: shared (Arc)", |b| {
+        b.iter(|| black_box(Arc::clone(&shared)))
+    });
+}
+
 criterion_group!(
     benches,
     bench_score_default,
     bench_score_custom_weights,
-    bench_score_many_peers
+    bench_score_many_peers,
+    bench_candidate_advertisement
 );
 criterion_main!(benches);
