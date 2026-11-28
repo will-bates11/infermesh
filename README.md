@@ -205,15 +205,17 @@ Generate an invite code for other nodes to connect.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--addr` | `127.0.0.1:9990` | Advertised address in invite. With `--via-rendezvous`, the rendezvous peer's address (the redeemer looks up the real target there) |
-| `--expires-hours` | `1` | Hours until the invite expires |
+| `--addr` | `127.0.0.1:<mesh port>` | Address the invite tells a peer to dial. The default is loopback on this node's mesh port (the running daemon's, otherwise `[mesh] port`), which only works for a node on the same machine. With `--via-rendezvous`, the rendezvous peer's address (the redeemer looks up the real target there) |
+| `--expires-hours` | `1` | Hours until the invite expires. At least 1 |
 | `--via-rendezvous` | off | Emit a `mesh3r-` rendezvous-brokered invite. The redeemer connects to the rendezvous first, looks up this node's current address, then dials it directly. Requires the rendezvous peer to run with `--enable-directory` |
 
-For LAN use, set `--addr` to your machine's LAN IP:
+For a peer on another machine, set `--addr` to an address of this machine that the peer can reach, such as its LAN IP:
 
 ```bash
 infermesh invite create --addr 192.168.1.100:9990
 ```
+
+The code is printed on stdout and nothing else is, so `INVITE=$(infermesh invite create ...)` works. The address it advertises is printed on stderr. If that address is loopback, a warning says the invite only works on this machine and gives the `--addr` to use instead.
 
 ### `infermesh invite accept <CODE>`
 

@@ -14,6 +14,8 @@ pub enum InviteError {
     UnknownFamily(u8),
     #[error("Invite expiry out of range (maximum {max} hours)")]
     ExpiryOutOfRange { max: u64 },
+    #[error("Invite expiry must be at least 1 hour")]
+    ExpiryZero,
 }
 
 /// Largest accepted invite lifetime, in hours. The wire format stores the
@@ -29,7 +31,14 @@ pub const MAX_EXPIRY_HOURS: u64 = 24 * 365 * 100;
 /// and produced a timestamp in the past, which meant the caller was handed a
 /// perfectly well-formed invite that every peer immediately rejected as
 /// expired (and the same expression panicked in debug builds).
+///
+/// Zero is refused for the same reason from the other end: it yields an
+/// expiry of "now", so the invite is dead by the time it has been pasted
+/// anywhere, and the peer redeeming it sees only "expired".
 pub fn expiry_from_hours(now_unix: u64, hours: u64) -> Result<u64, InviteError> {
+    if hours == 0 {
+        return Err(InviteError::ExpiryZero);
+    }
     let out_of_range = || InviteError::ExpiryOutOfRange {
         max: MAX_EXPIRY_HOURS,
     };
@@ -662,7 +671,16 @@ mod tests {
     fn expiry_from_hours_computes_normal_lifetimes() {
         assert_eq!(expiry_from_hours(1_000, 1).unwrap(), 1_000 + 3_600);
         assert_eq!(expiry_from_hours(1_000, 24).unwrap(), 1_000 + 86_400);
-        assert_eq!(expiry_from_hours(0, 0).unwrap(), 0);
+        assert_eq!(expiry_from_hours(0, 1).unwrap(), 3_600);
+    }
+
+    #[test]
+    fn expiry_from_hours_rejects_zero() {
+        // Zero hours is an invite that has already expired.
+        assert!(matches!(
+            expiry_from_hours(1_787_273_000, 0),
+            Err(InviteError::ExpiryZero)
+        ));
     }
 
     #[test]
