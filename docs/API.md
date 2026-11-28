@@ -712,10 +712,11 @@ That is enough to pick a model and see whether the mesh is up. It leaves out `pe
 | `node_name` | string | This node's configured name (from `--name` or hostname) |
 | `mesh_active` | bool | Whether mesh networking is enabled |
 | `peer_count` | int | Number of connected peers |
+| `total_mesh_requests` | int | Requests this node has routed to a peer since the daemon started, successful or not. Counts attempts, so a request that failed over to a second peer counts twice. Does not fall when a peer disconnects |
 | `peers` | array | Per-peer details |
 | `peers[].routing_score` | int | Current routing score (lower = better) |
-| `peers[].metrics.successes` | int | Total successful requests routed to this peer |
-| `peers[].metrics.failures` | int | Total failed requests |
+| `peers[].metrics.successes` | int | Successful requests routed to this peer over the current connection. The `metrics` block starts from zero each time the peer connects, so that a routing score does not carry failures from before a restart; a peer showing no traffic may still have been used earlier |
+| `peers[].metrics.failures` | int | Failed requests over the current connection |
 | `peers[].metrics.active_requests` | int | Currently in-flight requests |
 | `peers[].metrics.avg_latency_ms` | int | Exponential moving average latency |
 | `local_models` | array | Models available on local Ollama |

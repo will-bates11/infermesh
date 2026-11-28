@@ -139,6 +139,10 @@ async fn mesh_embeddings(
         }
 
         let node = peer.capabilities.node_name.as_str();
+        // Taken before the request starts, as chat and completions do, so the
+        // logged score is the one the routing decision was made on.
+        let score = peer.metrics.score();
+        let model = ollama_req.model.as_str();
 
         let guard = peer.metrics.start_request();
         let started = std::time::Instant::now();
@@ -148,6 +152,7 @@ async fn mesh_embeddings(
             Ok(r) => r,
             Err(e) => {
                 peer.metrics.record_failure(guard);
+                mesh.record_route(model, node, score, false);
                 infermesh_net::prom::record_peer_relay(
                     node,
                     "failure",
@@ -167,6 +172,7 @@ async fn mesh_embeddings(
             Ok(d) => d,
             Err(e) => {
                 peer.metrics.record_failure(guard);
+                mesh.record_route(model, node, score, false);
                 let err = map_relay_read_to_end_error(node, &e);
                 infermesh_net::prom::record_peer_relay(
                     node,
@@ -181,6 +187,7 @@ async fn mesh_embeddings(
         match serde_json::from_slice::<OllamaEmbedResponse>(&data) {
             Ok(result) => {
                 peer.metrics.record_success(guard);
+                mesh.record_route(model, node, score, true);
                 infermesh_net::prom::record_peer_relay(
                     node,
                     "success",
@@ -190,6 +197,7 @@ async fn mesh_embeddings(
             }
             Err(e) => {
                 peer.metrics.record_failure(guard);
+                mesh.record_route(model, node, score, false);
                 infermesh_net::prom::record_peer_relay(
                     node,
                     "failure",
