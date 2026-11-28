@@ -29,6 +29,7 @@ All notable changes to InferMesh are documented here.
 
 ### Changed
 
+- CLI commands that talk to a daemon (`status`, `models`, `models pull`, `peers add`) no longer need the API key on the command line. The key is taken from `--api-key`, then the `INFERMESH_API_KEY` environment variable, then this data directory's own `infermesh.toml`. The flag was the only way, which put the secret in the process list and in shell history, and made someone who could already read the config copy the key out of it by hand. The config key is sent only to that data directory's own daemon, never to a `--host` or `--port` given on the command line.
 - `infermesh trust add` and `trust revoke` accept a peer's fingerprint or node name, as shown by `peers list`, as well as the 64-hex public key. They accepted only the key, which no command printed: the help pointed at `peers list --json`, whose output did not contain it. A node name must match exactly one saved peer; an ambiguous one is refused with the candidates listed. `peers list --json` now includes `public_key`, and `trust list` shows each grant by fingerprint and node name instead of a truncated hex prefix. `GET /v1/trust` returns a `peers` array giving the fingerprint and node name for each granted key, and the console's trust table shows those.
 - An `--expires-hours` on `trust add`, or `expires_hours` on `POST /v1/trust`, too large to represent is refused. It wrapped and stored a grant that had already expired.
 - HTTP conformance fixes on the API surface:
