@@ -159,3 +159,66 @@ fn a_malformed_connect_invite_is_still_a_startup_error() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+fn health(data_dir: &Path, extra: &[&str]) -> std::process::Output {
+    Command::new(BIN)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("health")
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+/// `infermesh health` is the container health check (#153): the exit status
+/// is the answer, and it has to work without a key on a node that needs one
+/// for everything else.
+#[test]
+fn health_command_reports_liveness_through_its_exit_status() {
+    let dir = tempfile::TempDir::new().unwrap();
+    init(dir.path(), "probed");
+    // Every /v1 route on this node needs a key. The probe must not.
+    std::fs::write(
+        dir.path().join("infermesh.toml"),
+        "[auth]\napi_key = \"s3cret\"\n",
+    )
+    .unwrap();
+
+    // Nothing running yet.
+    let down = health(dir.path(), &[]);
+    assert!(!down.status.success(), "no daemon must be unhealthy");
+    assert!(
+        !down.stderr.is_empty(),
+        "a failed probe should say why, for the container log"
+    );
+
+    let (daemon, port) = start(dir.path(), &[]);
+    time_to_healthy(port);
+
+    // Found through the daemon's own record: no --port given, and the port
+    // is not the configured default.
+    let up = health(dir.path(), &[]);
+    assert!(up.status.success(), "{up:?}");
+    assert!(up.stdout.is_empty(), "a passing probe prints nothing");
+
+    // An explicit address works too, and a wrong one fails.
+    assert!(
+        health(dir.path(), &["--port", &port.to_string()])
+            .status
+            .success()
+    );
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    assert!(
+        !health(dir.path(), &["--port", &closed.to_string()])
+            .status
+            .success()
+    );
+
+    // And it notices the daemon going away.
+    drop(daemon);
+    assert!(!health(dir.path(), &[]).status.success());
+}
