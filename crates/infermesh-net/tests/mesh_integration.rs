@@ -1248,3 +1248,53 @@ async fn a_peers_change_is_passed_on_to_the_next_hop_immediately() {
         "the node two hops away must stop routing toward a draining node at once"
     );
 }
+
+/// A peer whose connection has closed stops counting at once, without
+/// waiting for the health monitor's periodic sweep to remove it. Found by
+/// killing the hub of a live mesh: the node next to it kept listing the
+/// hub's models, and kept routing to it, for the rest of the sweep interval.
+#[tokio::test]
+async fn a_peer_with_a_closed_connection_is_not_offered_or_routed_to() {
+    use infermesh_core::capability::ModelCapability;
+
+    init_crypto();
+    let serving = Arc::new(make_mesh("serving").await);
+    let asking = Arc::new(make_mesh("asking").await);
+    serving
+        .update_capabilities(vec![ModelCapability {
+            name: "m1".to_string(),
+            ..Default::default()
+        }])
+        .await;
+    let listener = Arc::clone(&serving);
+    let accept = tokio::spawn(async move { listener.accept_connections().await });
+    let invite = infermesh_crypto::invite::InviteData::new(
+        serving.local_addr(),
+        serving.identity().public_key_bytes(),
+    );
+    asking.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let before = asking.find_peers_for_model("m1").await;
+    assert_eq!(before.len(), 1);
+
+    // The connection goes away. No health monitor is running in this test,
+    // so the peer is still in the table afterwards.
+    before[0].connection.close(0u32.into(), b"gone");
+    accept.abort();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        asking.peer_count().await,
+        1,
+        "the peer has not been swept yet; that is the case under test"
+    );
+
+    assert!(
+        asking.find_peers_for_model("m1").await.is_empty(),
+        "a closed connection must not be a routing candidate"
+    );
+    assert!(
+        asking.all_mesh_models().await.is_empty(),
+        "nor may its models be listed"
+    );
+    assert!(asking.outbound_capabilities().await.reachable.is_empty());
+}
