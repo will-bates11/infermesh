@@ -41,6 +41,12 @@ pub struct DaemonEndpoint {
     /// Defaulted so a record written by an older daemon still loads.
     #[serde(default)]
     pub backend_url: Option<String>,
+    /// UDP port the mesh listener bound to. `None` for `infermesh proxy`,
+    /// which has no mesh, and for a record written by an older daemon.
+    /// `invite create` reads it so the invite names the port this node is
+    /// actually listening on rather than the configured or default one.
+    #[serde(default)]
+    pub mesh_port: Option<u16>,
 }
 
 impl DaemonEndpoint {
@@ -56,6 +62,7 @@ impl DaemonEndpoint {
         port: u16,
         node_name: &str,
         backend_url: &str,
+        mesh_port: Option<u16>,
     ) -> io::Result<()> {
         let record = Self {
             host: host.to_string(),
@@ -63,6 +70,7 @@ impl DaemonEndpoint {
             pid: std::process::id(),
             node_name: node_name.to_string(),
             backend_url: Some(backend_url.to_string()),
+            mesh_port,
         };
         let body = serde_json::to_string_pretty(&record)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -254,7 +262,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn write_record(dir: &Path, port: u16, name: &str) {
-        DaemonEndpoint::write(dir, "127.0.0.1", port, name, "http://127.0.0.1:11434")
+        DaemonEndpoint::write(dir, "127.0.0.1", port, name, "http://127.0.0.1:11434", None)
             .expect("write record");
     }
 
@@ -300,6 +308,7 @@ mod tests {
             8081,
             "node-b",
             "http://127.0.0.1:11435",
+            None,
         )
         .expect("write");
 
@@ -351,6 +360,7 @@ mod tests {
             8081,
             "node-b",
             "http://127.0.0.1:11435",
+            None,
         )
         .expect("write");
 
@@ -398,6 +408,7 @@ mod tests {
             8082,
             "node-c",
             "http://127.0.0.1:11434",
+            None,
         )
         .expect("write");
         assert_eq!(
@@ -405,8 +416,15 @@ mod tests {
             "127.0.0.1"
         );
 
-        DaemonEndpoint::write(dir.path(), "::", 8082, "node-c", "http://127.0.0.1:11434")
-            .expect("write");
+        DaemonEndpoint::write(
+            dir.path(),
+            "::",
+            8082,
+            "node-c",
+            "http://127.0.0.1:11434",
+            None,
+        )
+        .expect("write");
         let t = resolve(dir.path(), None, None, "127.0.0.1", 8080);
         assert_eq!(t.host, "::1");
         assert_eq!(

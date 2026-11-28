@@ -993,8 +993,17 @@
             return;
           }
           out.className = 'note';
+          // A loopback address is all the node can offer by default: it does
+          // not know which of its addresses another machine can reach.
+          var caveat = j.local_only
+            ? '<span class="invite-warn">This invite advertises ' + esc(j.addr) +
+              ', a loopback address, so it only works for a node on this same machine. ' +
+              'For another machine, run <code>infermesh invite create --addr ' +
+              '&lt;this-machine-ip&gt;:' + esc(String(j.addr).split(':').pop()) +
+              '</code> on this node.</span>'
+            : '';
           out.innerHTML = 'Share this with the node you want to connect (advertises ' +
-            esc(j.addr) + '):<span class="invite-code">' + esc(j.invite) + '</span>';
+            esc(j.addr) + '):<span class="invite-code">' + esc(j.invite) + '</span>' + caveat;
         });
       })
       .catch(function (e) { note(out, 'err', 'Request failed: ' + e.message); });

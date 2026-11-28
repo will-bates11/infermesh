@@ -2383,6 +2383,24 @@ async fn test_create_invite_rejects_overflowing_expiry() {
         assert_eq!(body["error"]["type"], "invalid_request_error");
     }
 
+    // Zero is the same mistake from the other end: an invite that expires
+    // the second it is minted (#143).
+    let resp = client
+        .post(format!("http://{proxy}/v1/invite"))
+        .json(&serde_json::json!({ "expires_hours": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "a zero-hour invite is already expired");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("at least 1 hour"),
+        "{body}"
+    );
+
     // A sane lifetime still works, and lands in the future.
     let resp = client
         .post(format!("http://{proxy}/v1/invite"))
@@ -2404,6 +2422,25 @@ async fn test_create_invite_rejects_overflowing_expiry() {
     // And it must actually decode, which is what the wrapped value failed.
     let code = body["invite"].as_str().unwrap();
     infermesh_crypto::invite::InviteData::decode(code).expect("invite must be redeemable");
+
+    // With no addr the node can only offer loopback, since its listener is
+    // bound to a wildcard. It says so, on the port it really listens on.
+    assert_eq!(body["local_only"], true, "{body}");
+    assert_eq!(
+        body["addr"],
+        format!("127.0.0.1:{}", mesh_a.local_addr().port())
+    );
+    // An address another machine could dial is not flagged.
+    let body: serde_json::Value = client
+        .post(format!("http://{proxy}/v1/invite"))
+        .json(&serde_json::json!({ "addr": "192.168.1.42:9990" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["local_only"], false, "{body}");
 }
 
 /// #103: when the only peer that serves a model has a broken backend, the
