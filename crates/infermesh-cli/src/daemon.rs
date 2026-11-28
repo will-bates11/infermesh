@@ -20,6 +20,103 @@ use std::path::{Path, PathBuf};
 /// Name of the endpoint record inside the data directory.
 pub const ENDPOINT_FILE: &str = "daemon.json";
 
+/// Name of the lock file that marks a data directory as in use by a daemon.
+pub const LOCK_FILE: &str = "daemon.lock";
+
+/// Proof that this process is the only daemon running from a data directory.
+///
+/// Two daemons on one directory are two live nodes with one identity key.
+/// Peers key their connection table by public key, so the pair fight over one
+/// slot on every peer; both rewrite `peers.json` and `rate_limiter.json` from
+/// their own view; and the second overwrites `daemon.json`, so `status` and
+/// `models` silently start answering about a different process. The collision
+/// used to be caught only when both happened to want the same port.
+///
+/// The lock is an advisory lock on an open file, not the pid recorded in
+/// `daemon.json`. The kernel drops it when the process dies however it dies,
+/// so a daemon killed outright does not block the next start, and a recycled
+/// pid cannot be mistaken for a live daemon. Hold the value for as long as the
+/// daemon runs; dropping it releases the directory.
+#[derive(Debug)]
+pub struct InstanceLock {
+    // Never read. Keeping the handle open is what holds the lock.
+    _file: fs::File,
+}
+
+/// Why a data directory could not be claimed.
+#[derive(Debug, thiserror::Error)]
+pub enum InstanceLockError {
+    #[error("{}", already_running_message(.data_dir, .running.as_deref()))]
+    AlreadyRunning {
+        data_dir: PathBuf,
+        /// What the running daemon recorded about itself, when readable.
+        running: Option<Box<DaemonEndpoint>>,
+    },
+    #[error("could not lock the data directory {}: {source}", .data_dir.display())]
+    Io {
+        data_dir: PathBuf,
+        source: io::Error,
+    },
+}
+
+fn http_url(host: &str, port: u16) -> String {
+    // Bare IPv6 literals need bracketing in a URL authority.
+    if host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    }
+}
+
+fn already_running_message(data_dir: &Path, running: Option<&DaemonEndpoint>) -> String {
+    let who = match running {
+        Some(d) => format!(
+            " (node \"{}\", pid {}, {})",
+            d.node_name,
+            d.pid,
+            http_url(&d.dial_host(), d.port)
+        ),
+        None => String::new(),
+    };
+    format!(
+        "a daemon is already running in the data directory {}{who}.\n\
+         Stop it first, or use a different --data-dir.",
+        data_dir.display()
+    )
+}
+
+impl InstanceLock {
+    /// Claim `data_dir` for this process, or say who already holds it.
+    ///
+    /// Call before binding any port or touching any state file, so a refused
+    /// start has changed nothing. The directory must exist; `start` requires
+    /// an identity in it, and `proxy` has nothing to protect in a directory
+    /// that is not there.
+    pub fn acquire(data_dir: &Path) -> Result<Self, InstanceLockError> {
+        let io_err = |source| InstanceLockError::Io {
+            data_dir: data_dir.to_path_buf(),
+            source,
+        };
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(data_dir.join(LOCK_FILE))
+            .map_err(io_err)?;
+        // Called through the trait on purpose. std gained an inherent
+        // `File::try_lock` in 1.89 with its own error type; naming the trait
+        // keeps this the same call on every supported toolchain.
+        match fs4::FileExt::try_lock(&file) {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(fs4::TryLockError::WouldBlock) => Err(InstanceLockError::AlreadyRunning {
+                data_dir: data_dir.to_path_buf(),
+                running: DaemonEndpoint::load(data_dir).map(Box::new),
+            }),
+            Err(fs4::TryLockError::Error(source)) => Err(io_err(source)),
+        }
+    }
+}
+
 /// Where a running daemon can be reached, as it recorded itself.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonEndpoint {
@@ -80,7 +177,15 @@ impl DaemonEndpoint {
     /// Drop the record on shutdown. Best effort: a daemon that is killed
     /// leaves the file behind, which is why readers verify it rather than
     /// trusting it.
+    ///
+    /// Only this process's own record is removed. [`InstanceLock`] keeps a
+    /// second daemon from starting here at all, but the record is how the CLI
+    /// finds a running node, so deleting one that names another process is
+    /// never right, whatever led to it.
     pub fn remove(data_dir: &Path) {
+        if Self::load(data_dir).is_some_and(|d| d.pid != std::process::id()) {
+            return;
+        }
         let path = Self::path(data_dir);
         if let Err(e) = fs::remove_file(&path)
             && e.kind() != io::ErrorKind::NotFound
@@ -153,12 +258,7 @@ pub struct Target {
 
 impl Target {
     pub fn base_url(&self) -> String {
-        // Bare IPv6 literals need bracketing in a URL authority.
-        if self.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
-            format!("http://[{}]:{}", self.host, self.port)
-        } else {
-            format!("http://{}:{}", self.host, self.port)
-        }
+        http_url(&self.host, self.port)
     }
 
     /// One line for stderr saying which node is being queried and why that
@@ -457,5 +557,90 @@ mod tests {
             hint.contains("stale"),
             "the hint should raise staleness: {hint}"
         );
+    }
+
+    #[test]
+    fn a_data_directory_is_claimed_by_one_daemon_at_a_time() {
+        let dir = TempDir::new().unwrap();
+        let first = InstanceLock::acquire(dir.path()).expect("an unused directory can be claimed");
+
+        let err = InstanceLock::acquire(dir.path()).expect_err("a second claim must be refused");
+        assert!(
+            matches!(err, InstanceLockError::AlreadyRunning { .. }),
+            "{err:?}"
+        );
+
+        // Releasing it, which is also what the kernel does when the holder
+        // dies, frees the directory with no cleanup step.
+        drop(first);
+        InstanceLock::acquire(dir.path()).expect("released directory can be claimed again");
+    }
+
+    #[test]
+    fn a_leftover_lock_file_does_not_block_a_start() {
+        // After a daemon is killed the file stays on disk. It is the lock on
+        // an open handle that matters, not the file existing.
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join(LOCK_FILE), b"").unwrap();
+        InstanceLock::acquire(dir.path()).expect("a stale lock file is not a held lock");
+    }
+
+    #[test]
+    fn refusal_names_the_running_daemon() {
+        let dir = TempDir::new().unwrap();
+        let _held = InstanceLock::acquire(dir.path()).unwrap();
+        write_record(dir.path(), 8103, "node-c");
+
+        let msg = InstanceLock::acquire(dir.path()).unwrap_err().to_string();
+        assert!(msg.contains("already running"), "{msg}");
+        assert!(msg.contains("node-c"), "{msg}");
+        assert!(msg.contains("8103"), "{msg}");
+        assert!(msg.contains(&std::process::id().to_string()), "{msg}");
+        assert!(msg.contains("--data-dir"), "{msg}");
+    }
+
+    #[test]
+    fn refusal_still_makes_sense_without_a_record() {
+        let dir = TempDir::new().unwrap();
+        let _held = InstanceLock::acquire(dir.path()).unwrap();
+        let msg = InstanceLock::acquire(dir.path()).unwrap_err().to_string();
+        assert!(msg.contains("already running"), "{msg}");
+    }
+
+    #[test]
+    fn claiming_a_missing_directory_is_an_error_not_a_panic() {
+        let dir = TempDir::new().unwrap();
+        let err = InstanceLock::acquire(&dir.path().join("absent")).unwrap_err();
+        assert!(matches!(err, InstanceLockError::Io { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn remove_leaves_another_processes_record_alone() {
+        let dir = TempDir::new().unwrap();
+        // A record naming some other pid: ours plus one cannot be us.
+        let other = DaemonEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 8103,
+            pid: std::process::id().wrapping_add(1),
+            node_name: "node-c".to_string(),
+            backend_url: None,
+            mesh_port: None,
+        };
+        std::fs::write(
+            DaemonEndpoint::path(dir.path()),
+            serde_json::to_string(&other).unwrap(),
+        )
+        .unwrap();
+
+        DaemonEndpoint::remove(dir.path());
+        assert!(
+            DaemonEndpoint::path(dir.path()).exists(),
+            "a record written by another process must survive"
+        );
+
+        // Our own record is still removed.
+        write_record(dir.path(), 8103, "node-c");
+        DaemonEndpoint::remove(dir.path());
+        assert!(!DaemonEndpoint::path(dir.path()).exists());
     }
 }
