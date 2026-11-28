@@ -397,6 +397,7 @@ All persistent state lives in the data directory (`~/.infermesh/` by default):
 ├── trust.toml         # Optional per-peer authorization policy (infermesh trust)
 ├── rate_limiter.json  # Snapshotted per-peer rate-limiter state (survives restart)
 ├── daemon.json        # Where the running daemon is listening (written by start/proxy)
+├── daemon.lock        # Held by the running daemon so a second one cannot start here
 └── node_name.txt      # Display name set via `infermesh init --name`
 ```
 
@@ -428,9 +429,14 @@ Updated after every peer connect/disconnect. Loaded at startup for auto-reconnec
   "port": 8081,
   "pid": 40213,
   "node_name": "node-b",
-  "backend_url": "http://127.0.0.1:11435"
+  "backend_url": "http://127.0.0.1:11435",
+  "mesh_port": 9991
 }
 ```
+
+`mesh_port` is the UDP port the mesh listener bound to, which `infermesh invite
+create` reads so an invite names the port actually in use. It is `null` for
+`infermesh proxy`, which has no mesh.
 
 Written by `infermesh start` and `infermesh proxy` once the HTTP listener has
 bound, and removed on clean shutdown. It exists so the read-only commands can
@@ -438,6 +444,34 @@ resolve *which* daemon a data directory belongs to: `infermesh --data-dir <dir>
 status` and `infermesh --data-dir <dir> models` query the address recorded here
 rather than assuming `127.0.0.1:8080`. Without it, running several nodes on one
 host meant those commands answered about whichever node held the default port.
+
+A daemon only removes the record if the pid in it is its own.
+
+### `daemon.lock`
+
+A data directory hosts one daemon at a time. `infermesh start` and `infermesh
+proxy` take an exclusive advisory lock on this file before binding a port or
+writing any state, and hold it until they exit. A second daemon pointed at the
+same directory is refused, with the node name, pid and address of the one that
+is running:
+
+```
+Error: a daemon is already running in the data directory /home/me/.infermesh (node "node-b", pid 40213, http://127.0.0.1:8081).
+Stop it first, or use a different --data-dir.
+```
+
+Two daemons on one directory would be two live nodes presenting the same
+identity key. Peers track connections by public key, so the pair would contend
+for one slot on every peer; both would rewrite `peers.json` and
+`rate_limiter.json` from their own view; and the second would replace
+`daemon.json`, redirecting `status` and `models` to itself.
+
+The lock is on the open file, not on the file existing and not on the recorded
+pid. The operating system releases it when the process ends, however it ends,
+so a daemon that was killed leaves the file behind without blocking the next
+start, and a recycled pid is never mistaken for a live daemon. The file is
+empty and can be deleted when no daemon is running. To run several nodes on one
+machine, give each its own `--data-dir`.
 
 An explicit `--host`/`--port` still wins. When either is given the address is
 the operator's, so the recorded node name, pid and backend URL are dropped

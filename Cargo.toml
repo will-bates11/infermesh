@@ -63,6 +63,12 @@ anyhow = "1"
 # Sync primitives
 parking_lot = "0.12"
 
+# Advisory file lock, so one data directory hosts at most one daemon. std
+# gained File::try_lock in 1.89, one release past the MSRV; this covers the
+# gap without raising it, and adds nothing to the tree beyond itself (rustix
+# and windows-sys are already resolved). Drop it for std when the MSRV moves.
+fs4 = { version = "1", default-features = false, features = ["sync"] }
+
 # Byte buffers
 bytes = "1"
 
