@@ -127,10 +127,14 @@ pub struct Mesh {
     /// Liveness settings reused when dialing out, so outbound connections
     /// match the listener's.
     transport_timeouts: transport::TransportTimeouts,
-    /// The advertisement we last pushed. Our reachable set changes whenever a
-    /// peer connects or leaves, not only when our own models change, so
-    /// comparing the whole advertisement is what catches those.
-    last_advertised: Mutex<Option<CapabilityMessage>>,
+    /// The advertisement we last pushed to each peer.
+    ///
+    /// Per peer, because no two peers are necessarily told the same thing:
+    /// routes learned from a peer are left out of what it is sent, and so is
+    /// anything the trust policy does not let it use. What a peer should hear
+    /// therefore changes for reasons a single shared advertisement cannot
+    /// see: a grant edited, a grant expiring, another peer joining.
+    last_advertised: Mutex<HashMap<[u8; 32], CapabilityMessage>>,
     /// Authorization policy applied to incoming relay requests. Defaults
     /// to allow-all so upgrading nodes do not silently lock out their
     /// existing LAN peers; operators harden by editing `trust.toml`,
@@ -638,7 +642,7 @@ impl Mesh {
             directory_registry: None,
             max_relay_hops: DEFAULT_MAX_RELAY_HOPS,
             transport_timeouts,
-            last_advertised: Mutex::new(None),
+            last_advertised: Mutex::new(HashMap::new()),
             trust_policy: PlRwLock::new(
                 trust_policy
                     .unwrap_or_else(|| Arc::new(infermesh_core::trust::TrustPolicy::allow_all())),
@@ -839,10 +843,80 @@ impl Mesh {
     /// Matching is by public key, not node name: names are not unique, and
     /// suppressing the wrong peer's routes because two nodes share a name
     /// would silently shrink what the mesh can reach.
+    ///
+    /// The trust policy applies too. A peer is told only about models it is
+    /// allowed to use, see [`Mesh::withhold_what_recipient_may_not_use`].
     pub async fn outbound_capabilities_for(&self, recipient: &[u8; 32]) -> CapabilityMessage {
         let mut caps = self.our_capabilities.read().await.clone();
         caps.reachable = self.compute_reachable(&caps, Some(recipient)).await;
+        self.withhold_what_recipient_may_not_use(&mut caps, recipient);
         caps
+    }
+
+    /// What we advertise over a connection whose peer key is `key`.
+    ///
+    /// A connection with no verifiable key has no grant to look up, so it is
+    /// shown what a peer without a grant may use: everything when the policy
+    /// allows ungranted peers, and nothing when it does not. It must never
+    /// fall back to the unfiltered advertisement, or failing to identify
+    /// itself would be how a peer sees past the policy.
+    async fn outbound_capabilities_for_connection(
+        &self,
+        key: Option<&[u8; 32]>,
+    ) -> CapabilityMessage {
+        match key {
+            Some(k) => self.outbound_capabilities_for(k).await,
+            None => {
+                let mut caps = self.outbound_capabilities().await;
+                if !self.trust_policy().default_allow {
+                    caps.models.clear();
+                    caps.reachable.clear();
+                    caps.resources = None;
+                    caps.accepting_requests = false;
+                }
+                caps
+            }
+        }
+    }
+
+    /// Remove from `caps` everything the trust policy would refuse `recipient`.
+    ///
+    /// The policy used to be enforced only when a request arrived. A peer
+    /// with no grant, or a grant for a few models, was still sent the whole
+    /// catalogue: every model's name, size, quantization and context length,
+    /// which of them were loaded, and whether an accelerator was in use. It
+    /// listed all of them as available, re-advertised them to its own
+    /// neighbours as reachable, and routed requests here that could only be
+    /// refused, each one recorded against this node as a failure.
+    ///
+    /// Request-time enforcement is unchanged and remains the control. This
+    /// only stops the node describing what it will not serve.
+    ///
+    /// A peer left with nothing is also told the node is not accepting
+    /// requests, so it stops considering it, and is sent no residency
+    /// information at all: "nothing loaded" would still be a fact about this
+    /// machine. Such a peer cannot tell a denial from a node with no models,
+    /// which is intended.
+    fn withhold_what_recipient_may_not_use(
+        &self,
+        caps: &mut CapabilityMessage,
+        recipient: &[u8; 32],
+    ) {
+        use infermesh_core::trust::TrustDecision;
+        let policy = self.trust_policy();
+        let allowed =
+            |model: &str| matches!(policy.evaluate(recipient, model), TrustDecision::Allow);
+
+        let had_something = !caps.models.is_empty() || !caps.reachable.is_empty();
+        caps.models.retain(|m| allowed(&m.name));
+        caps.reachable.retain(|r| allowed(&r.name));
+        if let Some(resources) = caps.resources.as_mut() {
+            resources.loaded.retain(|l| allowed(&l.name));
+        }
+        if had_something && caps.models.is_empty() && caps.reachable.is_empty() {
+            caps.accepting_requests = false;
+            caps.resources = None;
+        }
     }
 
     /// Models we cannot serve ourselves but can reach through a peer.
@@ -909,19 +983,35 @@ impl Mesh {
     /// reachable set changing because a peer joined or left. Returns whether a
     /// push happened, which is mostly useful for logging.
     pub async fn broadcast_capabilities_if_changed(self: &Arc<Self>) -> bool {
-        let caps = self.outbound_capabilities().await;
+        let snapshot = self.peers_snapshot().await;
+        let mut due = Vec::new();
+        for (key, peer) in snapshot.iter() {
+            let caps = self.outbound_capabilities_for(key).await;
+            due.push((*key, peer.clone(), caps));
+        }
         {
             let mut last = self.last_advertised.lock().await;
-            let unchanged = last
-                .as_ref()
-                .is_some_and(|l| l.models == caps.models && l.reachable == caps.reachable);
-            if unchanged {
-                return false;
-            }
-            *last = Some(caps);
+            // Forget peers that have gone, so the map tracks the peer table
+            // and a peer that returns is sent a fresh advertisement.
+            last.retain(|key, _| snapshot.contains_key(key));
+            due.retain(|(key, _, caps)| {
+                let unchanged = last.get(key).is_some_and(|sent| {
+                    sent.models == caps.models
+                        && sent.reachable == caps.reachable
+                        && sent.resources == caps.resources
+                        && sent.accepting_requests == caps.accepting_requests
+                });
+                if !unchanged {
+                    last.insert(*key, caps.clone());
+                }
+                !unchanged
+            });
         }
-        self.broadcast_capabilities().await;
-        true
+        let any = !due.is_empty();
+        for (key, peer, caps) in due {
+            self.push_capabilities(key, &peer, caps);
+        }
+        any
     }
 
     /// Re-exchange capabilities with every connected peer.
@@ -932,25 +1022,36 @@ impl Mesh {
     pub async fn broadcast_capabilities(self: &Arc<Self>) {
         for (key, peer) in self.peers_snapshot().await.iter() {
             let caps = self.outbound_capabilities_for(key).await;
-            let (key, conn) = (*key, peer.connection.clone());
-            let name = peer.capabilities.node_name.clone();
-            let mesh = Arc::clone(self);
-            tokio::spawn(async move {
-                match peer::exchange_capabilities(&conn, &caps).await {
-                    Ok(peer_caps) => {
-                        let models = peer_caps.models.len();
-                        if mesh.update_peer_capabilities(&key, peer_caps).await {
-                            tracing::debug!(peer = %name, models, "refreshed peer capabilities");
-                        }
-                    }
-                    // A peer that is going away will fail here; the health
-                    // monitor owns eviction, so this only logs.
-                    Err(e) => {
-                        tracing::debug!(peer = %name, error = %e, "capability refresh failed")
+            self.last_advertised.lock().await.insert(*key, caps.clone());
+            self.push_capabilities(*key, peer, caps);
+        }
+    }
+
+    /// Send `caps` to one peer in the background and adopt what it sends back.
+    fn push_capabilities(
+        self: &Arc<Self>,
+        key: [u8; 32],
+        peer: &ConnectedPeer,
+        caps: CapabilityMessage,
+    ) {
+        let conn = peer.connection.clone();
+        let name = peer.capabilities.node_name.clone();
+        let mesh = Arc::clone(self);
+        tokio::spawn(async move {
+            match peer::exchange_capabilities(&conn, &caps).await {
+                Ok(peer_caps) => {
+                    let models = peer_caps.models.len();
+                    if mesh.update_peer_capabilities(&key, peer_caps).await {
+                        tracing::debug!(peer = %name, models, "refreshed peer capabilities");
                     }
                 }
-            });
-        }
+                // A peer that is going away will fail here; the health
+                // monitor owns eviction, so this only logs.
+                Err(e) => {
+                    tracing::debug!(peer = %name, error = %e, "capability refresh failed")
+                }
+            }
+        });
     }
 
     /// Get the local endpoint's address.
@@ -1146,13 +1247,12 @@ impl Mesh {
         // the routes we learned from them. This is the path a refresh loop
         // runs on, so it is where a route reflected back at its source would
         // otherwise be re-established every cycle. An unverifiable peer is
-        // still answered, with the unfiltered set since there is no identity
-        // to suppress against, and still not stored.
+        // still answered, with what a peer holding no grant may see, and
+        // still not stored.
         let key = connection_peer_key(connection);
-        let our_caps = match key.as_ref() {
-            Some(k) => self.outbound_capabilities_for(k).await,
-            None => self.outbound_capabilities().await,
-        };
+        let our_caps = self
+            .outbound_capabilities_for_connection(key.as_ref())
+            .await;
         let peer_caps = match peer::handle_capability_exchange_data(send, data, &our_caps).await {
             Ok(caps) => caps,
             Err(e) => {
@@ -1404,7 +1504,15 @@ impl Mesh {
                             }
 
                             {
-                                let our_caps = mesh_clone.outbound_capabilities().await;
+                                // First contact on an inbound connection.
+                                // This is the first thing a new peer learns
+                                // about us, so it is filtered like every
+                                // later advertisement, not sent whole.
+                                let our_caps = mesh_clone
+                                    .outbound_capabilities_for_connection(
+                                        connection_peer_key(&conn_clone).as_ref(),
+                                    )
+                                    .await;
                                 match peer::handle_capability_exchange_data(send, &data, &our_caps)
                                     .await
                                 {
