@@ -261,6 +261,12 @@ The peer resets the relay stream with a code that the caller decodes:
 A peer running a build that predates these codes closes the stream without
 one, which still falls back to a generic `502` naming the peer.
 
+The table holds whether or not the request set `"stream": true`. A refusal
+arrives before any output, so a streaming request receives it as an ordinary
+JSON error response with the status above, not as a server-sent event. Only a
+failure after output has started is reported in-band, as an `event: error`
+frame on the stream.
+
 These codes survive a forward. If the peer you are connected to does not have
 the model but can reach a node that does, it forwards the request and passes
 the far node's refusal back with its reason intact, so a trust denial two hops
