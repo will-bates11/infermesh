@@ -9,8 +9,14 @@ on:
   # against an unchanged dependency is caught on an idle repo, not only on
   # the next push. Only the `audit` job runs on this trigger (the others are
   # gated below), so a scheduled run is cheap.
-  schedule:
-    - cron: "0 6 * * *"
+  #
+  # Disabled while hosted runners are unavailable to this repository (#149):
+  # every scheduled run was failing before a job started, so a red run said
+  # nothing about advisories. Run `cargo audit` through scripts/local-gate.sh
+  # until then. Restore these two lines once a CI run on main has executed
+  # again; the `schedule` gating on the other jobs is left in place for that.
+  # schedule:
+  #   - cron: "0 6 * * *"
 
 env:
   CARGO_TERM_COLOR: always
