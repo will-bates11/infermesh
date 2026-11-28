@@ -18,6 +18,10 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
+    # Room for the daemon to finish replies already in flight when it is
+    # stopped. It waits up to [timeouts] shutdown_drain_secs (30 by default);
+    # Docker's own default of 10 seconds would kill it partway through.
+    stop_grace_period: 35s
     # Same probe the image defines; repeated here so it is visible and easy to
     # tune, and so `depends_on: condition: service_healthy` works for a
     # service layered on top (a chat UI pointed at this node, for instance).
