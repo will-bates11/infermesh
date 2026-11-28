@@ -84,6 +84,12 @@ Ollama backend on the host. See [`docker-compose.yml`](docker-compose.yml).
 Mount a volume at `/home/infermesh/.infermesh` to persist the identity, saved
 peers, and trust policy across restarts. The QUIC mesh port (`9990`) is UDP.
 
+The image defines a health check (`infermesh health`), so `docker ps` shows
+`healthy` once the node is answering and a service that depends on it can wait
+with `depends_on: condition: service_healthy`. It reports that the node is
+serving HTTP, not that its inference backend is reachable: a node whose backend
+is down still routes to the mesh.
+
 ### Single node (local proxy only)
 
 ```bash
@@ -342,6 +348,26 @@ infermesh peers add mesh3-...
 ### `infermesh peers remove <FINGERPRINT>`
 
 Remove a saved peer by fingerprint.
+
+### `infermesh health`
+
+Check that the daemon is answering. Exits `0` if `GET /health` returns `200`
+and non-zero otherwise, printing nothing on success and the reason on stderr
+on failure. It needs no API key, because `/health` is outside the auth layer.
+
+```bash
+infermesh health && echo up
+infermesh --data-dir ./node-b health     # the node in that data directory
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--host` | recorded address | Proxy host to probe. Defaults to the address `infermesh start` recorded in the data directory, then `[proxy]` in the config |
+| `--port` | recorded port | Proxy port to probe |
+
+This is the probe the container image uses. It is a liveness check: it says
+the process is serving HTTP, and deliberately nothing about whether the local
+inference backend is reachable, since restarting the node would not fix that.
 
 ### `infermesh trust`
 
