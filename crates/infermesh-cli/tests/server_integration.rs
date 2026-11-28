@@ -628,6 +628,11 @@ async fn test_out_of_range_sampling_is_rejected() {
         ("temperature", 2.5),
         ("top_p", -0.1),
         ("top_p", 1.5),
+        // These two were forwarded unchecked while the two above were
+        // refused, and max_tokens: 0 was accepted and then ignored (#115).
+        ("frequency_penalty", 99.0),
+        ("presence_penalty", -50.0),
+        ("max_tokens", 0.0),
     ] {
         let mut body = serde_json::json!({"model": "m", "messages": msgs});
         body[field] = serde_json::json!(value);
@@ -3371,4 +3376,128 @@ async fn local_backend_failure_is_not_reported_as_model_not_found() {
             .ends_with("no mesh peer serves this model either"),
         "{err}"
     );
+}
+
+/// The sampling checks apply to `/v1/completions` exactly as to chat, and a
+/// refused request never reaches a backend (#115).
+#[tokio::test]
+async fn invalid_sampling_is_refused_on_completions_before_any_backend_call() {
+    init_crypto();
+    // A working backend: if validation let the request through it would be
+    // served with 200, so a 400 here can only have come from validation.
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let addr = serve(no_mesh_state(&format!("http://{ollama}"))).await;
+    let client = reqwest::Client::new();
+
+    for (field, value) in [
+        ("frequency_penalty", serde_json::json!(99)),
+        ("presence_penalty", serde_json::json!(-50)),
+        ("max_tokens", serde_json::json!(0)),
+        ("temperature", serde_json::json!(9)),
+    ] {
+        for stream in [false, true] {
+            let mut body = serde_json::json!({"model": "m1", "prompt": "hi", "stream": stream});
+            body[field] = value.clone();
+            let r = client
+                .post(format!("http://{addr}/v1/completions"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 400, "{field}={value} stream={stream}");
+        }
+    }
+
+    // `max_completion_tokens` is the newer name for the same limit and is
+    // held to the same rule; it used to be dropped as an unknown field.
+    let r = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "m1",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_completion_tokens": 0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400, "max_completion_tokens: 0");
+
+    // The boundaries are valid and are served.
+    let r = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "m1",
+            "messages": [{"role": "user", "content": "hi"}],
+            "frequency_penalty": 2, "presence_penalty": -2, "max_completion_tokens": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "in-range values must be served");
+}
+
+/// `/v1/embeddings` forwarded `""` and `null`, returning a vector for nothing
+/// (#123). Chat and completions already refused the equivalents.
+#[tokio::test]
+async fn embeddings_refuses_empty_and_null_input() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let addr = serve(no_mesh_state(&format!("http://{ollama}"))).await;
+    let client = reqwest::Client::new();
+
+    for input in [
+        serde_json::json!(""),
+        serde_json::json!(null),
+        serde_json::json!([]),
+        serde_json::json!(["a", ""]),
+    ] {
+        let r = client
+            .post(format!("http://{addr}/v1/embeddings"))
+            .json(&serde_json::json!({"model": "m1", "input": input}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "input={input}");
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+    }
+}
+
+/// A body over the limit was refused with 400 while the threat model
+/// documented 413 (#123). 413 is what a client branches on.
+#[tokio::test]
+async fn oversize_body_is_413() {
+    init_crypto();
+    let addr = serve(no_mesh_state("http://127.0.0.1:1")).await;
+    let client = reqwest::Client::new();
+    let prompt = "a".repeat(33 * 1024 * 1024);
+
+    for path in ["/v1/completions", "/v1/chat/completions", "/v1/embeddings"] {
+        let r = client
+            .post(format!("http://{addr}{path}"))
+            .json(&serde_json::json!({"model": "m1", "prompt": prompt, "input": "x"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 413, "{path}");
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error", "{path}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("32 MiB"),
+            "{path}: {body}"
+        );
+    }
+
+    // Malformed JSON is still a 400, not swept into the new status.
+    let r = client
+        .post(format!("http://{addr}/v1/completions"))
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
 }

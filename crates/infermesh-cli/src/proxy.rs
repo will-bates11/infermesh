@@ -57,6 +57,25 @@ where
             .await
             .map(|Json(v)| OaiJson(v))
             .map_err(|e| {
+                // A body over the limit is 413, which is what clients branch
+                // on and what the threat model documents. Every other
+                // rejection (malformed JSON, wrong content type, a missing
+                // field) stays 400 as before.
+                if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    return (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        Json(ErrorResponse {
+                            error: ErrorBody {
+                                message: format!(
+                                    "Request body exceeds the {} MiB limit",
+                                    MAX_REQUEST_BODY_BYTES / (1024 * 1024)
+                                ),
+                                r#type: "invalid_request_error".to_string(),
+                                code: Some("request_too_large".to_string()),
+                            },
+                        }),
+                    );
+                }
                 (
                     StatusCode::BAD_REQUEST,
                     Json(ErrorResponse {
