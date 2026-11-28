@@ -1055,6 +1055,10 @@
         d.className = 'tag ' + (trustDefaultAllow ? 'warn' : 'ok');
         d.textContent = trustDefaultAllow ? 'ungranted peers allowed' : 'ungranted peers denied';
         var grants = p.grants || [];
+        // Who each granted key belongs to, in the fingerprint and name the
+        // peers table uses, so a grant can be matched to a peer by eye.
+        var who = {};
+        (p.peers || []).forEach(function (x) { who[x.peer] = x; });
         if (!grants.length) {
           paint($('trust-grants'), '<div class="empty"><p class="empty-t">No per-peer grants</p>' +
             '<p class="empty-h">Every peer is judged by the default above.</p></div>');
@@ -1062,7 +1066,10 @@
         }
         paint($('trust-grants'), table([
           { label: 'Peer', cell: function (g) {
-              return '<span class="mono c-muted">' + esc((g.peer || '').slice(0, 16)) + '…</span>';
+              var w = who[g.peer];
+              if (!w) return '<span class="mono c-muted">' + esc((g.peer || '').slice(0, 16)) + '…</span>';
+              return (w.node_name ? '<span class="nm">' + esc(w.node_name) + '</span> ' : '') +
+                '<span class="mono c-muted">' + esc(w.fingerprint) + '</span>';
             } },
           { label: 'Models', cell: function (g) {
               return (g.models && g.models.length)

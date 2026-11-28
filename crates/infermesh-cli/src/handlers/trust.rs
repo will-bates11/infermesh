@@ -2,7 +2,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use infermesh_core::trust::TrustPolicy;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,11 +12,60 @@ use crate::proxy::{AppState, OaiJson};
 /// `GET /v1/trust`: the node's live per-peer authorization policy. This is the
 /// same policy the relay enforces on inbound requests (the browser-console
 /// equivalent of `infermesh trust show`).
-pub async fn get_trust(
-    State(state): State<AppState>,
-) -> Result<Json<TrustPolicy>, OaiErrorResponse> {
+pub async fn get_trust(State(state): State<AppState>) -> Result<Json<TrustView>, OaiErrorResponse> {
     let mesh = mesh_or_err(&state)?;
-    Ok(Json((*mesh.trust_policy()).clone()))
+    Ok(Json(view(mesh).await))
+}
+
+/// The trust policy as served: the policy itself, unchanged at the top level,
+/// plus `peers`, which says who each grant's key belongs to.
+///
+/// A grant stores a 64-hex public key. Everything else identifies a peer by
+/// its short fingerprint and node name, so on its own a grant could not be
+/// matched to a peer by eye.
+#[derive(Serialize)]
+pub struct TrustView {
+    #[serde(flatten)]
+    pub policy: TrustPolicy,
+    pub peers: Vec<GrantPeer>,
+}
+
+/// Identity of one granted key, in the terms the rest of the API uses.
+#[derive(Serialize)]
+pub struct GrantPeer {
+    /// The grant's `peer` value, to join on.
+    pub peer: String,
+    /// First 8 bytes of the key, base58: the handle `/v1/status` and
+    /// `infermesh peers list` show.
+    pub fingerprint: String,
+    /// Name the peer advertises, when it is connected right now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+}
+
+async fn view(mesh: &Arc<infermesh_net::mesh::Mesh>) -> TrustView {
+    let policy = (*mesh.trust_policy()).clone();
+    let connected = mesh.connected_peers().await;
+    let peers = policy
+        .grants
+        .iter()
+        // A grant whose key is not valid hex (a hand-edited file) has no
+        // fingerprint to show; it is still listed in `grants` as written.
+        .filter_map(|g| {
+            let key = infermesh_core::trust::hex_decode_32(&g.peer)?;
+            let fingerprint = bs58::encode(&key[..8]).into_string();
+            let node_name = connected
+                .iter()
+                .find(|p| p.fingerprint == fingerprint)
+                .map(|p| p.node_name.clone());
+            Some(GrantPeer {
+                peer: g.peer.clone(),
+                fingerprint,
+                node_name,
+            })
+        })
+        .collect();
+    TrustView { policy, peers }
 }
 
 /// One edit to the trust policy, tagged by `action`. Mirrors the
@@ -47,7 +96,7 @@ pub enum TrustEdit {
 pub async fn edit_trust(
     State(state): State<AppState>,
     OaiJson(edit): OaiJson<TrustEdit>,
-) -> Result<Json<TrustPolicy>, OaiErrorResponse> {
+) -> Result<Json<TrustView>, OaiErrorResponse> {
     let mesh = mesh_or_err(&state)?;
     let mut policy = (*mesh.trust_policy()).clone();
 
@@ -66,7 +115,16 @@ pub async fn edit_trust(
                     "a grant needs at least one model glob".to_string(),
                 ));
             }
-            let expires_at = expires_hours.map(|h| now_secs() + h * 3600);
+            // Checked: an enormous value wrapped to a time in the past and
+            // stored a grant that had already expired.
+            let expires_at = match expires_hours {
+                None => None,
+                Some(h) => Some(
+                    h.checked_mul(3600)
+                        .and_then(|secs| now_secs().checked_add(secs))
+                        .ok_or_else(|| bad_request("expires_hours is too large".to_string()))?,
+                ),
+            };
             policy
                 .upsert_grant(&peer, models, rate, expires_at, note)
                 .map_err(bad_request)?;
@@ -82,7 +140,7 @@ pub async fn edit_trust(
         )
     })?;
 
-    Ok(Json((*mesh.trust_policy()).clone()))
+    Ok(Json(view(mesh).await))
 }
 
 fn mesh_or_err(state: &AppState) -> Result<&Arc<infermesh_net::mesh::Mesh>, OaiErrorResponse> {

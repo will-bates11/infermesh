@@ -3874,3 +3874,72 @@ fn uuid_like() -> String {
         .as_nanos();
     format!("{nanos:x}-{}", std::process::id())
 }
+
+/// A grant stores a 64-hex key, and nothing else in the API identifies a peer
+/// that way. `GET /v1/trust` now also says which peer each key is (#152).
+#[tokio::test]
+async fn trust_view_identifies_each_granted_peer() {
+    init_crypto();
+    let ollama_b = mock_ollama(vec!["m1"], "hi").await;
+    let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{ollama_b}")).await;
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
+    mesh_a.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let proxy = serve_node_proxy(Arc::clone(&mesh_a), "node-a").await;
+    let client = reqwest::Client::new();
+    let b_hex = infermesh_core::trust::hex_encode_32(&mesh_b.identity().public_key_bytes());
+    let stranger_hex = "ab".repeat(32);
+
+    for peer in [&b_hex, &stranger_hex] {
+        let r = client
+            .post(format!("http://{proxy}/v1/trust"))
+            .json(&serde_json::json!({ "action": "add", "peer": peer, "models": ["*"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+
+    let view: serde_json::Value = client
+        .get(format!("http://{proxy}/v1/trust"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // The policy itself is still at the top level, as before.
+    assert_eq!(view["grants"].as_array().unwrap().len(), 2);
+    let who = |hex: &str| {
+        view["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["peer"] == hex)
+            .unwrap_or_else(|| panic!("no identity for {hex}: {view}"))
+            .clone()
+    };
+    // A connected peer is named, with the fingerprint status shows for it.
+    let b = who(&b_hex);
+    assert_eq!(b["fingerprint"], mesh_b.identity().fingerprint());
+    assert_eq!(b["node_name"], "node-b");
+    // A key granted ahead of any connection still has a fingerprint.
+    let stranger = who(&stranger_hex);
+    assert!(stranger["fingerprint"].is_string());
+    assert!(stranger.get("node_name").is_none(), "{stranger}");
+
+    // An expiry too large to represent is refused instead of wrapping into
+    // the past.
+    let r = client
+        .post(format!("http://{proxy}/v1/trust"))
+        .json(&serde_json::json!({
+            "action": "add", "peer": b_hex, "models": ["*"], "expires_hours": u64::MAX
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+}

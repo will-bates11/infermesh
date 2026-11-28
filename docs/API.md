@@ -639,9 +639,23 @@ Mint a fresh invite code for this node so an operator can hand it to a peer (the
 
 View and edit the node's per-peer authorization policy, the same policy the relay enforces on inbound relay requests. Edits are persisted to `trust.toml` and take effect on the next relay without a restart. Edits made outside this endpoint, with `infermesh trust` or by editing `trust.toml` directly, are picked up by a running node within a few seconds. Both methods require a key with the `admin` [scope](#key-scopes) when authentication is configured.
 
-**`GET`** returns the current policy: `{ "default_allow": true, "grants": [ ... ] }`.
+**`GET`** returns the current policy, plus who each granted key belongs to:
 
-**`POST`** applies one edit (tagged by `action`) and returns the updated policy:
+```json
+{
+  "default_allow": false,
+  "grants": [
+    { "peer": "d6994ddb...c98530", "models": ["llama*"], "rate_per_minute": 60 }
+  ],
+  "peers": [
+    { "peer": "d6994ddb...c98530", "fingerprint": "ctsuGZShfHz", "node_name": "workstation" }
+  ]
+}
+```
+
+A grant stores the peer's 64-hex public key. `peers` gives the same key's `fingerprint`, the short handle `/v1/status` and `infermesh peers list` use, and its `node_name` when that peer is connected right now. Join the two on `peer`.
+
+**`POST`** applies one edit (tagged by `action`) and returns the updated policy in the same shape as `GET`:
 
 ```json
 { "action": "set_default", "allow": false }
@@ -655,7 +669,9 @@ View and edit the node's per-peer authorization policy, the same policy the rela
 | `revoke` | `peer` | Replace a peer's entry with deny-all |
 | `add` | `peer`, `models`, optional `rate`/`expires_hours`/`note` | Grant a peer access to model globs |
 
-Errors: `400` (mesh disabled, malformed peer key, or empty `models` on `add`). These mirror the `infermesh trust` subcommands.
+`peer` must be the 64-hex public key here; the fingerprint and node-name shorthand is a convenience of the `infermesh trust` command, which resolves it against the peers this node has saved.
+
+Errors: `400` (mesh disabled, malformed peer key, empty `models` on `add`, or an `expires_hours` too large to represent). These mirror the `infermesh trust` subcommands.
 
 ---
 
