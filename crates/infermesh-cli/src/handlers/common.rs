@@ -26,6 +26,47 @@ pub fn oai_error(
     )
 }
 
+/// Error type the mesh fallback returns when no peer serves or can reach the
+/// requested model. Shared so [`after_mesh_fallback`] recognizes exactly the
+/// error the handlers produce.
+pub const MODEL_NOT_FOUND: &str = "model_not_found";
+
+/// Decide what the caller sees after the local backend failed and the mesh
+/// was tried instead.
+///
+/// The mesh result normally stands: a success is a success, and a peer's
+/// failure is the most recent thing that went wrong. The exception is the
+/// mesh having had nobody to ask. That comes back as 404 `model_not_found`,
+/// which is only true if the local backend also said the model is missing.
+/// When the local backend has the model and failed to run it (out of memory,
+/// a crashed runner, an unreachable server), reporting "not found" sends the
+/// caller to pull a model they already have and hides the real failure, so
+/// the local error is returned instead, with a note that the mesh was tried.
+///
+/// This also covers a node whose backend is unreachable being asked for a
+/// model nobody serves. With the backend down the node cannot say the model
+/// does not exist locally, so it reports what it knows: the backend did not
+/// answer, and no peer has it.
+pub fn after_mesh_fallback<T>(
+    local_err: OaiErrorResponse,
+    mesh_result: Result<T, OaiErrorResponse>,
+) -> Result<T, OaiErrorResponse> {
+    match mesh_result {
+        Err(mesh_err)
+            if mesh_err.0 == StatusCode::NOT_FOUND
+                && mesh_err.1.error.r#type == MODEL_NOT_FOUND
+                && local_err.0 != StatusCode::NOT_FOUND =>
+        {
+            let (status, mut body) = local_err;
+            body.error
+                .message
+                .push_str("; no mesh peer serves this model either");
+            Err((status, body))
+        }
+        other => other,
+    }
+}
+
 /// Build the OpenAI-format error for a relay stream reset by `peer`.
 ///
 /// `kind` is `None` when the stream failed without a recognized reset code,
@@ -270,6 +311,71 @@ mod tests {
         for p in [-0.1, 1.5, f64::NEG_INFINITY, f64::NAN] {
             let err = validate_sampling(None, Some(p)).expect_err("top_p must fail");
             assert_eq!(err.0, StatusCode::BAD_REQUEST, "top_p {p}");
+        }
+    }
+
+    #[test]
+    fn fallback_keeps_the_local_failure_when_the_mesh_had_nobody_to_ask() {
+        let local = oai_error(
+            StatusCode::BAD_GATEWAY,
+            "CUDA out of memory",
+            "upstream_error",
+            None,
+        );
+        let mesh: Result<(), _> = Err(oai_error(
+            StatusCode::NOT_FOUND,
+            "not available locally or on mesh",
+            MODEL_NOT_FOUND,
+            None,
+        ));
+        let err = after_mesh_fallback(local, mesh).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+        assert_eq!(err.1.error.r#type, "upstream_error");
+        assert_eq!(
+            err.1.error.message,
+            "CUDA out of memory; no mesh peer serves this model either"
+        );
+    }
+
+    #[test]
+    fn fallback_reports_not_found_when_local_also_lacked_the_model() {
+        let local = oai_error(StatusCode::NOT_FOUND, "not pulled", "upstream_error", None);
+        let mesh: Result<(), _> = Err(oai_error(
+            StatusCode::NOT_FOUND,
+            "not available locally or on mesh",
+            MODEL_NOT_FOUND,
+            None,
+        ));
+        let err = after_mesh_fallback(local, mesh).unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        assert_eq!(err.1.error.r#type, MODEL_NOT_FOUND);
+    }
+
+    #[test]
+    fn fallback_lets_a_peer_result_stand() {
+        let local = || {
+            oai_error(
+                StatusCode::BAD_GATEWAY,
+                "local down",
+                "upstream_error",
+                None,
+            )
+        };
+        // A peer that served the request wins outright.
+        assert_eq!(after_mesh_fallback(local(), Ok(7)).unwrap(), 7);
+        // A peer that was tried and failed is the more recent failure. This
+        // includes a peer's own 404 of another type, which is not the
+        // "nobody to ask" case.
+        for (status, kind) in [
+            (StatusCode::BAD_GATEWAY, "mesh_error"),
+            (StatusCode::FORBIDDEN, "permission_denied"),
+            (StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded"),
+            (StatusCode::NOT_FOUND, "mesh_error"),
+        ] {
+            let mesh: Result<(), _> = Err(oai_error(status, "from peer", kind, None));
+            let err = after_mesh_fallback(local(), mesh).unwrap_err();
+            assert_eq!(err.0, status);
+            assert_eq!(err.1.error.message, "from peer");
         }
     }
 
