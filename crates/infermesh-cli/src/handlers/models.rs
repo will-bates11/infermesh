@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
-use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::{Extension, Json};
 use infermesh_core::capability::ModelCapability;
 use infermesh_core::openai_types::{Model, ModelProvenance};
 use infermesh_core::translate::ollama_models_to_openai;
 
+use crate::auth::CallerId;
 use crate::handlers::common::{OaiErrorResponse, oai_error};
 use crate::proxy::AppState;
 
@@ -34,8 +35,14 @@ fn merge_meta(entry: &mut ModelProvenance, cap: &ModelCapability) {
 
 pub async fn list_models(
     State(state): State<AppState>,
+    Extension(caller): Extension<CallerId>,
 ) -> Result<Json<serde_json::Value>, OaiErrorResponse> {
     let backend_result = state.backend.list_models().await;
+    // An inference-scoped key learns that a model is on the mesh, not which
+    // node serves it. Peer names are topology, and the reduced /v1/status
+    // withholds them for the same reason; naming them here would hand them
+    // back through the other door.
+    let name_peers = state.auth.is_admin(caller);
 
     // Build a catalog keyed by model id: which nodes serve it and the merged
     // capability metadata. A model available both locally and on a peer lists
@@ -56,7 +63,14 @@ pub async fn list_models(
     if let Some(mesh) = &state.mesh {
         for (node, cap) in mesh.mesh_models_detailed().await {
             let entry = catalog.entry(cap.name.clone()).or_default();
-            entry.providers.push(format!("mesh:{node}"));
+            let provider = if name_peers {
+                format!("mesh:{node}")
+            } else {
+                "mesh".to_string()
+            };
+            if !entry.providers.contains(&provider) {
+                entry.providers.push(provider);
+            }
             merge_meta(entry, &cap);
         }
     }

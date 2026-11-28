@@ -3047,6 +3047,38 @@ async fn inference_key_gets_a_reduced_status_with_no_topology() {
         "a mesh model is named without the peer that serves it"
     );
 
+    // /v1/models is the other place a peer's name used to appear, as the
+    // `mesh:<node>` provider. An inference key is told the model is on the
+    // mesh and no more; an admin key still sees which node.
+    let models = |token: &'static str| {
+        client
+            .get(format!("http://{addr}/v1/models"))
+            .bearer_auth(token)
+            .send()
+    };
+    let listing = models("sk-alice").await.unwrap().text().await.unwrap();
+    assert!(
+        !listing.contains("secret-peer-b"),
+        "/v1/models must not name the peer to an inference key: {listing}"
+    );
+    let listed: serde_json::Value = serde_json::from_str(&listing).unwrap();
+    let remote = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "only-on-b")
+        .expect("the mesh model is still listed");
+    assert_eq!(
+        remote["infermesh"]["providers"],
+        serde_json::json!(["mesh"])
+    );
+    assert_eq!(remote["owned_by"], "mesh");
+    let admin_listing = models("sk-ops").await.unwrap().text().await.unwrap();
+    assert!(
+        admin_listing.contains("mesh:secret-peer-b"),
+        "an admin key still sees the serving node: {admin_listing}"
+    );
+
     // And nothing identifying the peer or the other keys anywhere in the
     // body, whatever field it might have been nested under.
     let peer_fingerprint = full["peers"][0]["fingerprint"].as_str().unwrap();

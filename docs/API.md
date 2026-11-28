@@ -204,7 +204,7 @@ List all available models - both local (from Ollama) and remote (from mesh peers
 
 **Fields:**
 - `owned_by: "ollama"` - Model is available on the local Ollama instance.
-- `owned_by: "mesh:<node_name>"` - Model is available on a mesh peer.
+- `owned_by: "mesh:<node_name>"` - Model is available on a mesh peer. An API key with the `inference` [scope](#key-scopes) sees `mesh` here and in `infermesh.providers`, without the node name.
 
 **Error:** `503 Service Unavailable` if Ollama is unreachable and no mesh models are available.
 
@@ -646,7 +646,7 @@ An `inference` key is served a reduced view, with exactly these fields:
 }
 ```
 
-That is enough to pick a model and see whether the mesh is up. It leaves out `peers`, `peer_count`, `recent_routes`, `total_mesh_requests` and `auth_keys`, and a mesh model is named without the peer that serves it: who else is in the mesh, where they are, and how much each key is used are not an inference caller's to know. Read `scope` to decide what to offer rather than probing a management route for a `403`.
+That is enough to pick a model and see whether the mesh is up. It leaves out `peers`, `peer_count`, `recent_routes`, `total_mesh_requests` and `auth_keys`, and a mesh model is named without the peer that serves it (likewise on `GET /v1/models`, where its `infermesh.providers` entry and `owned_by` read `mesh` in place of `mesh:<node>`): who else is in the mesh, where they are, and how much each key is used are not an inference caller's to know. Read `scope` to decide what to offer rather than probing a management route for a `403`.
 
 ### Response
 
