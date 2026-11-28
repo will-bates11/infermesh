@@ -1298,3 +1298,61 @@ async fn a_peer_with_a_closed_connection_is_not_offered_or_routed_to() {
     );
     assert!(asking.outbound_capabilities().await.reachable.is_empty());
 }
+
+/// A peer that restarts dials back in on a new connection. The node it
+/// reaches may still hold the old, closed one, and used to keep it, ignoring
+/// the live connection until its health monitor next swept: up to thirty
+/// seconds of treating a peer that was back as gone. Found by restarting the
+/// hub of a live mesh.
+#[tokio::test]
+async fn an_inbound_connection_replaces_a_dead_entry_for_the_same_peer() {
+    use infermesh_core::capability::ModelCapability;
+
+    init_crypto();
+    let stays = Arc::new(make_mesh("stays").await);
+    let restarts = Arc::new(make_mesh("restarts").await);
+    restarts
+        .update_capabilities(vec![ModelCapability {
+            name: "m1".to_string(),
+            ..Default::default()
+        }])
+        .await;
+    for mesh in [&stays, &restarts] {
+        let listener = Arc::clone(mesh);
+        tokio::spawn(async move { listener.accept_connections().await });
+    }
+    let invite_to = |mesh: &Arc<Mesh>| {
+        infermesh_crypto::invite::InviteData::new(
+            mesh.local_addr(),
+            mesh.identity().public_key_bytes(),
+        )
+    };
+
+    stays.connect_to_peer(&invite_to(&restarts)).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let held = stays.find_peers_for_model("m1").await;
+    assert_eq!(held.len(), 1);
+
+    // The connection dies. `restarts` forgets `stays`, as a restarted process
+    // would have, and no health monitor runs here, so `stays` is left holding
+    // the closed entry.
+    held[0].connection.close(0u32.into(), b"restart");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let fingerprint = stays.identity().fingerprint();
+    restarts.remove_peer_by_fingerprint(&fingerprint).await;
+    assert!(stays.find_peers_for_model("m1").await.is_empty());
+    assert_eq!(stays.peer_count().await, 1, "the dead entry is still held");
+
+    // It comes back and dials in.
+    restarts.connect_to_peer(&invite_to(&stays)).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    let back = stays.find_peers_for_model("m1").await;
+    assert_eq!(
+        back.len(),
+        1,
+        "the live inbound connection must replace the dead entry at once"
+    );
+    assert!(back[0].connection.close_reason().is_none());
+    assert_eq!(stays.peer_count().await, 1, "replaced, not duplicated");
+}
