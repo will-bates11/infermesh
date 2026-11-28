@@ -163,6 +163,13 @@ infermesh_mesh_peer_routing_score{peer="node-b"} 120
 infermesh_mesh_peer_routing_score{peer="node-c"} 640
 ```
 
+The `path` label on `infermesh_http_requests_total` and
+`infermesh_http_request_duration_seconds` is the route that matched, written as
+its template (`/v1/peers/{fingerprint}`, `/v1/models/{*id}`), never the
+caller's own URL. A request that matches no route is counted under
+`path="unmatched"`. This keeps the number of series fixed no matter what paths
+are requested.
+
 Outcome labels on `infermesh_mesh_peer_relay_total` are `success`, `failure`,
 `timeout`, `denied` (peer trust policy rejected the request), and
 `rate_limited` (peer quota exhausted).

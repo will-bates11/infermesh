@@ -3820,3 +3820,57 @@ async fn unknown_routes_return_the_error_envelope() {
         200
     );
 }
+
+/// Request metrics were labelled with the raw request path, so every distinct
+/// URL anyone asked for became a permanent counter and histogram. That is
+/// unbounded memory from unauthenticated requests. The label is now the
+/// matched route, and everything unmatched shares one.
+#[tokio::test]
+async fn request_metrics_are_labelled_by_route_not_by_url() {
+    init_crypto();
+    let ollama = mock_ollama(vec!["m1"], "hi").await;
+    let addr = serve(no_mesh_state(&format!("http://{ollama}"))).await;
+    let client = reqwest::Client::new();
+
+    // Unique per test run: the Prometheus registry is shared by every test in
+    // this binary, so the assertions below look for these strings only.
+    let tag = uuid_like();
+    for i in 0..25 {
+        for url in [
+            format!("http://{addr}/probe-{tag}-{i}"),
+            format!("http://{addr}/v1/models/model-{tag}-{i}"),
+        ] {
+            client.get(url).send().await.unwrap();
+        }
+    }
+
+    let metrics = client
+        .get(format!("http://{addr}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !metrics.contains(&tag),
+        "a caller-chosen path must never become a label value"
+    );
+    assert!(
+        metrics.contains("path=\"unmatched\""),
+        "unmatched requests are counted under one shared label"
+    );
+    assert!(
+        metrics.contains("path=\"/v1/models/{*id}\""),
+        "a parameterized route is counted under its template"
+    );
+}
+
+/// Distinct enough to tell this run's requests apart in the shared registry.
+fn uuid_like() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{nanos:x}-{}", std::process::id())
+}
