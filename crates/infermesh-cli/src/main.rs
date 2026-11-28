@@ -153,6 +153,11 @@ enum Commands {
         #[arg(short, long)]
         port: Option<u16>,
         /// API key to present if the daemon has authentication configured.
+        /// Prefer the INFERMESH_API_KEY environment variable: an argument is
+        /// visible to other users in the process list and lands in shell
+        /// history. With neither, the key in this data directory's
+        /// infermesh.toml is used when talking to this directory's own
+        /// daemon.
         #[arg(long)]
         api_key: Option<String>,
         /// Skip the daemon and list only what the local backend serves.
@@ -171,6 +176,11 @@ enum Commands {
         #[arg(short, long)]
         port: Option<u16>,
         /// API key to present if the daemon has authentication configured.
+        /// Prefer the INFERMESH_API_KEY environment variable: an argument is
+        /// visible to other users in the process list and lands in shell
+        /// history. With neither, the key in this data directory's
+        /// infermesh.toml is used when talking to this directory's own
+        /// daemon.
         #[arg(long)]
         api_key: Option<String>,
     },
@@ -221,6 +231,11 @@ enum ModelsAction {
         #[arg(short, long)]
         port: Option<u16>,
         /// API key to present if the daemon has authentication configured.
+        /// Prefer the INFERMESH_API_KEY environment variable: an argument is
+        /// visible to other users in the process list and lands in shell
+        /// history. With neither, the key in this data directory's
+        /// infermesh.toml is used when talking to this directory's own
+        /// daemon.
         #[arg(long)]
         api_key: Option<String>,
     },
@@ -325,6 +340,11 @@ enum PeersAction {
         #[arg(short, long)]
         port: Option<u16>,
         /// API key to present if the daemon has authentication configured.
+        /// Prefer the INFERMESH_API_KEY environment variable: an argument is
+        /// visible to other users in the process list and lands in shell
+        /// history. With neither, the key in this data directory's
+        /// infermesh.toml is used when talking to this directory's own
+        /// daemon.
         #[arg(long)]
         api_key: Option<String>,
     },
@@ -1443,6 +1463,7 @@ async fn run() -> Result<()> {
             let config = Config::load(&data_dir).context("failed to load infermesh.toml")?;
             let target =
                 daemon::resolve(&data_dir, host, port, &config.proxy.host, config.proxy.port);
+            let api_key = cli_api_key(api_key, &target, &config.auth);
             if let Some(note) = target.note() {
                 eprintln!("{note}");
             }
@@ -1467,6 +1488,7 @@ async fn run() -> Result<()> {
             let config = Config::load(&data_dir).context("failed to load infermesh.toml")?;
             let target =
                 daemon::resolve(&data_dir, host, port, &config.proxy.host, config.proxy.port);
+            let api_key = cli_api_key(api_key, &target, &config.auth);
 
             // The daemon is the only component that knows the mesh half of the
             // catalogue, so it is asked first. The backend is the fallback, not
@@ -1561,6 +1583,7 @@ async fn run() -> Result<()> {
             let config = Config::load(&data_dir).context("failed to load infermesh.toml")?;
             let target =
                 daemon::resolve(&data_dir, host, port, &config.proxy.host, config.proxy.port);
+            let api_key = cli_api_key(api_key, &target, &config.auth);
             if let Some(note) = target.note() {
                 eprintln!("{note}");
             }
@@ -1635,6 +1658,7 @@ async fn run() -> Result<()> {
                         &config.proxy.host,
                         config.proxy.port,
                     );
+                    let api_key = cli_api_key(api_key, &target, &config.auth);
                     if let Some(note) = target.note() {
                         eprintln!("{note}");
                     }
@@ -1676,8 +1700,10 @@ enum DaemonQueryError {
     #[error("no daemon answered")]
     Unreachable(#[source] reqwest::Error),
     #[error(
-        "the daemon at {url} requires an API key. Pass --api-key, or the key \
-         named in [auth] in infermesh.toml."
+        "the daemon at {url} did not accept an API key, or none was presented. Set \
+         INFERMESH_API_KEY or pass --api-key. With neither, the key in this data \
+         directory's infermesh.toml is used, but only for this directory's own daemon, \
+         not for a --host or --port you chose."
     )]
     Unauthorized { url: String },
     #[error("daemon at {url} returned HTTP {status}")]
@@ -1737,6 +1763,65 @@ fn announce_metrics_exposure(
 /// Whether a bind host keeps traffic on this machine. A hostname is treated as
 /// exposed: guessing that it resolves to loopback would suppress the warning
 /// in exactly the case it is for.
+/// Environment variable the CLI reads an API key from.
+const API_KEY_ENV: &str = "INFERMESH_API_KEY";
+
+/// The key the CLI should present to `target`.
+fn cli_api_key(
+    flag: Option<String>,
+    target: &daemon::Target,
+    auth: &infermesh_core::config::AuthConfig,
+) -> Option<String> {
+    choose_api_key(flag, std::env::var(API_KEY_ENV).ok(), target.origin, auth)
+}
+
+/// Pick the API key for a CLI request, in order: the `--api-key` flag, the
+/// environment, then this data directory's own config.
+///
+/// The flag used to be the only way, which put the secret in the process
+/// list and the shell history. The environment avoids both.
+///
+/// The config key is the convenience: someone who can read this directory's
+/// infermesh.toml already holds the key, so making them copy it onto a
+/// command line added exposure and no protection. It is offered only to the
+/// daemon that config belongs to. When the operator named a host or port
+/// themselves the target may be any machine at all, and sending it this
+/// node's secret would hand the key to whatever answers there.
+fn choose_api_key(
+    flag: Option<String>,
+    env: Option<String>,
+    origin: daemon::Origin,
+    auth: &infermesh_core::config::AuthConfig,
+) -> Option<String> {
+    let present = |k: Option<String>| k.filter(|k| !k.is_empty());
+    if let Some(key) = present(flag).or_else(|| present(env)) {
+        return Some(key);
+    }
+    if origin == daemon::Origin::Flags {
+        return None;
+    }
+    // The commands that need a key are mostly management ones, so prefer a
+    // key that can do them: the single api_key is always admin, then a named
+    // admin key, and only then an inference key, which still serves `models`
+    // and a reduced `status`.
+    present(auth.api_key.clone())
+        .or_else(|| {
+            auth.keys
+                .iter()
+                .find(|k| {
+                    !k.key.is_empty()
+                        && k.resolved_scope() == Ok(infermesh_core::config::KeyScope::Admin)
+                })
+                .map(|k| k.key.clone())
+        })
+        .or_else(|| {
+            auth.keys
+                .iter()
+                .find(|k| !k.key.is_empty())
+                .map(|k| k.key.clone())
+        })
+}
+
 /// Say at startup which keys exist and what each may do. Scopes decide who
 /// can change the mesh, so an operator should be able to read them off the
 /// log rather than infer them from the config. Names only, never a secret.
@@ -2526,6 +2611,93 @@ mod cli_parse_tests {
         let mut fp = peer_fingerprint(&peers[0].public_key);
         fp.pop();
         assert!(resolve_trust_peer(&fp, &peers).is_err());
+    }
+
+    fn auth_with(
+        api_key: Option<&str>,
+        keys: &[(&str, &str, Option<&str>)],
+    ) -> infermesh_core::config::AuthConfig {
+        infermesh_core::config::AuthConfig {
+            api_key: api_key.map(str::to_string),
+            keys: keys
+                .iter()
+                .map(|(name, key, scope)| infermesh_core::config::ApiKeyConfig {
+                    name: name.to_string(),
+                    key: key.to_string(),
+                    rate_per_minute: None,
+                    scope: scope.map(str::to_string),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn cli_key_prefers_flag_then_environment_then_config() {
+        use daemon::Origin;
+        let auth = auth_with(Some("from-config"), &[]);
+        let pick = |flag: Option<&str>, env: Option<&str>| {
+            choose_api_key(
+                flag.map(str::to_string),
+                env.map(str::to_string),
+                Origin::Record,
+                &auth,
+            )
+        };
+        assert_eq!(pick(Some("flag"), Some("env")).as_deref(), Some("flag"));
+        assert_eq!(pick(None, Some("env")).as_deref(), Some("env"));
+        assert_eq!(pick(None, None).as_deref(), Some("from-config"));
+        // An empty value is absent, not a key: an unset-but-exported variable
+        // must not shadow the config.
+        assert_eq!(pick(Some(""), Some("")).as_deref(), Some("from-config"));
+    }
+
+    /// This node's key must never be offered to an address the operator typed
+    /// in, which may be any machine at all.
+    #[test]
+    fn cli_never_sends_the_config_key_to_an_explicit_host() {
+        use daemon::Origin;
+        let auth = auth_with(Some("from-config"), &[("ops", "sk-ops", Some("admin"))]);
+        assert_eq!(choose_api_key(None, None, Origin::Flags, &auth), None);
+        // A key the operator supplied themselves is theirs to send anywhere.
+        assert_eq!(
+            choose_api_key(None, Some("env".into()), Origin::Flags, &auth).as_deref(),
+            Some("env")
+        );
+        // The daemon recorded in this directory, or the address this
+        // directory's own config names, is the node the key belongs to.
+        for origin in [Origin::Record, Origin::Config] {
+            assert_eq!(
+                choose_api_key(None, None, origin, &auth).as_deref(),
+                Some("from-config")
+            );
+        }
+    }
+
+    #[test]
+    fn cli_picks_an_admin_key_from_config_when_there_is_one() {
+        use daemon::Origin;
+        let named = auth_with(
+            None,
+            &[
+                ("alice", "sk-alice", None),
+                ("ops", "sk-ops", Some("admin")),
+            ],
+        );
+        assert_eq!(
+            choose_api_key(None, None, Origin::Record, &named).as_deref(),
+            Some("sk-ops"),
+            "an admin key is preferred over an earlier inference key"
+        );
+        let inference_only = auth_with(None, &[("", "", None), ("alice", "sk-alice", None)]);
+        assert_eq!(
+            choose_api_key(None, None, Origin::Record, &inference_only).as_deref(),
+            Some("sk-alice"),
+            "an inference key still serves models and a reduced status"
+        );
+        assert_eq!(
+            choose_api_key(None, None, Origin::Record, &auth_with(None, &[])),
+            None
+        );
     }
 
     #[test]

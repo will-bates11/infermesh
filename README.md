@@ -199,6 +199,18 @@ Start HTTP proxy only (no mesh networking).
 | `--host` | `127.0.0.1` | HTTP proxy bind address |
 | `--ollama-url` | `http://localhost:11434` | Ollama server URL |
 
+### API key for CLI commands
+
+`status`, `models`, `models pull` and `peers add` talk to a running daemon over HTTP. If that daemon has `[auth]` configured they need a key, taken from the first of these that is set:
+
+1. `--api-key <KEY>`.
+2. The `INFERMESH_API_KEY` environment variable.
+3. The key in this data directory's `infermesh.toml`: `[auth] api_key` if set, otherwise a named key with `scope = "admin"`, otherwise the first named key.
+
+Prefer the environment variable or the config over the flag. A command-line argument is visible to other users of the machine in the process list for as long as the command runs, and is saved in shell history.
+
+The third source means that on the machine running the node, `infermesh status` needs no key at all: anyone who can read that directory's config already has it. It is used only when the command is talking to that directory's own daemon. If you pass `--host` or `--port`, the target may be a different machine, so the config key is not sent and you must supply one with the flag or the environment variable.
+
 ### `infermesh invite create`
 
 Generate an invite code for other nodes to connect.
@@ -236,7 +248,7 @@ than presenting a local subset as the whole picture.
 | `--json` | off | Emit machine-readable JSON instead of a human-formatted list |
 | `--host` | recorded, then `[proxy]` | Daemon host to query (see `--data-dir`, below) |
 | `--port` | recorded, then `[proxy]` | Daemon port to query |
-| `--api-key` | (none) | API key to present if the daemon has auth configured |
+| `--api-key` | see below | API key to present if the daemon has auth configured. See [API key for CLI commands](#api-key-for-cli-commands) |
 | `--local-only` | off | Skip the daemon and list only what the local backend serves |
 | `--ollama-url` | `[ollama] url` | Backend URL to fall back to when no daemon answers |
 
@@ -272,7 +284,7 @@ infermesh models pull llama3.1:8b --anywhere
 | `--anywhere` | off | Pull on any one connected peer |
 | `--host` | `127.0.0.1` | Local daemon host |
 | `--port` | `8080` | Local daemon port |
-| `--api-key` | (none) | API key to present if the daemon has auth configured |
+| `--api-key` | see below | API key to present if the daemon has auth configured. See [API key for CLI commands](#api-key-for-cli-commands) |
 
 ### `infermesh status`
 
@@ -282,7 +294,7 @@ Query a running daemon's mesh state.
 |------|---------|-------------|
 | `--port` | recorded, then `[proxy]` | Port of the running daemon |
 | `--host` | recorded, then `[proxy]` | Host of the running daemon |
-| `--api-key` | (none) | API key to present if the daemon has auth configured |
+| `--api-key` | see below | API key to present if the daemon has auth configured. See [API key for CLI commands](#api-key-for-cli-commands) |
 
 ### Which node these commands talk to
 
@@ -325,7 +337,7 @@ infermesh peers add mesh3-...
 |------|---------|-------------|
 | `--host` | `127.0.0.1` | Local daemon host |
 | `--port` | `8080` | Local daemon port |
-| `--api-key` | (none) | API key to present if the daemon has auth configured |
+| `--api-key` | see below | API key to present if the daemon has auth configured. See [API key for CLI commands](#api-key-for-cli-commands) |
 
 ### `infermesh peers remove <FINGERPRINT>`
 
