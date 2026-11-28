@@ -1352,6 +1352,15 @@ impl Mesh {
         let models = peer_caps.models.len();
         if self.update_peer_capabilities(&key, peer_caps).await {
             tracing::debug!(peer = %name, models, "applied capability refresh from peer");
+            // What this peer offers is part of what we can reach, so its
+            // change may change what our other peers should hear. Pass it on
+            // now instead of at the next refresh tick: a node two hops from
+            // one that is shutting down otherwise keeps routing toward it for
+            // up to a whole refresh interval. Only peers whose advertisement
+            // actually differs are sent anything, and the peer that told us
+            // is never told its own routes back, so this settles in one pass
+            // along each path and cannot echo.
+            self.broadcast_capabilities_if_changed().await;
         }
     }
 
