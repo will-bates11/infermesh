@@ -201,6 +201,41 @@ async fn auth_middleware(
     }
 }
 
+/// Refuse a caller whose key does not carry the admin scope.
+///
+/// Layered inside `auth_middleware`, which has already authenticated the
+/// request and recorded who it is. Answers 403 rather than 401 so a client can
+/// tell that its key is valid and the action is what is not permitted.
+async fn require_admin_middleware(
+    State(state): State<AppState>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    // A missing extension means the request did not pass through
+    // `auth_middleware`. That is a wiring mistake, and it must fail closed:
+    // defaulting to "unauthenticated node" here would grant admin.
+    let admitted = request
+        .extensions()
+        .get::<CallerId>()
+        .is_some_and(|caller| state.auth.is_admin(*caller));
+    if admitted {
+        return next.run(request).await;
+    }
+    (
+        StatusCode::FORBIDDEN,
+        Json(ErrorResponse {
+            error: ErrorBody {
+                message: "This API key is limited to inference. This endpoint needs a key \
+                          with scope = \"admin\"."
+                    .to_string(),
+                r#type: "permission_error".to_string(),
+                code: Some("insufficient_scope".to_string()),
+            },
+        }),
+    )
+        .into_response()
+}
+
 /// Build a CORS layer from a list of allowed origin strings.
 ///
 /// Semantics:
@@ -240,14 +275,10 @@ pub struct RouterConfig {
 }
 
 pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Router {
-    let api_routes = Router::new()
-        .route("/v1/models", get(handlers::models::list_models))
-        .route(
-            "/v1/chat/completions",
-            post(handlers::chat_completions::chat_completions),
-        )
-        .route("/v1/completions", post(handlers::completions::completions))
-        .route("/v1/embeddings", post(handlers::embeddings::embeddings))
+    // Routes that decide who is in the mesh and what they may use. Any valid
+    // key used to reach these; they now need the admin scope. A new
+    // management route belongs here, not in `api_routes` below.
+    let admin_routes = Router::new()
         .route("/v1/models/pull", post(handlers::pull::pull_model))
         .route("/v1/peers", post(handlers::peers::add_peer))
         .route(
@@ -259,7 +290,25 @@ pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Route
             "/v1/trust",
             get(handlers::trust::get_trust).post(handlers::trust::edit_trust),
         )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_admin_middleware,
+        ));
+
+    let api_routes = Router::new()
+        .route("/v1/models", get(handlers::models::list_models))
+        .route(
+            "/v1/chat/completions",
+            post(handlers::chat_completions::chat_completions),
+        )
+        .route("/v1/completions", post(handlers::completions::completions))
+        .route("/v1/embeddings", post(handlers::embeddings::embeddings))
+        // Open to every key, but the handler serves an inference key a
+        // reduced view.
         .route("/v1/status", get(handlers::status::status))
+        .merge(admin_routes)
+        // Added last so it is outermost: it authenticates the request and
+        // sets `CallerId` before `require_admin_middleware` reads it.
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -270,10 +319,18 @@ pub fn create_router_with_config(state: AppState, config: RouterConfig) -> Route
     // behind a key as well.
     let mut metrics_route = Router::new().route("/metrics", get(handlers::metrics::metrics));
     if config.metrics_require_auth {
-        metrics_route = metrics_route.layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth_middleware,
-        ));
+        // Admin as well as authenticated: the endpoint names every key and
+        // every peer, which is exactly what the reduced status view withholds
+        // from an inference key.
+        metrics_route = metrics_route
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                require_admin_middleware,
+            ))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ));
     }
 
     Router::new()

@@ -42,6 +42,45 @@ Requests without a valid token receive `401 Unauthorized`:
 }
 ```
 
+### Key scopes
+
+A node shared by several people defines named keys with `[[auth.keys]]`. Every key has a scope that decides what it may do:
+
+| Scope | Routes |
+|-------|--------|
+| `inference` | `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `GET /v1/models`, and a reduced [`GET /v1/status`](#get-v1status) |
+| `admin` | Everything above, plus the management routes: `POST /v1/invite`, `POST /v1/peers`, `DELETE /v1/peers/{fingerprint}`, `GET` and `POST /v1/trust`, `POST /v1/models/pull`, the full `GET /v1/status`, and `GET /metrics` |
+
+```toml
+[[auth.keys]]
+name = "alice"
+key = "sk-alice-secret"      # no scope: inference only
+
+[[auth.keys]]
+name = "ops"
+key = "sk-ops-secret"
+scope = "admin"
+```
+
+- A `[[auth.keys]]` entry with no `scope` is `inference`. The management routes decide who is in the mesh and what they may use, so a key handed out to run completions does not carry them unless you say so.
+- The single `[auth] api_key` is always `admin`. A node with one key behaves as it always has.
+- Any other `scope` value is refused at startup, naming the key. It is not guessed at.
+- A node with no keys configured has no scopes: every caller can use every route.
+
+A valid key that lacks the scope for a route receives `403`, not `401`, so a client can tell the key is good and the action is what is not permitted:
+
+```json
+{
+  "error": {
+    "message": "This API key is limited to inference. This endpoint needs a key with scope = \"admin\".",
+    "type": "permission_error",
+    "code": "insufficient_scope"
+  }
+}
+```
+
+The daemon logs each key's name and scope at startup.
+
 `/health` is always unauthenticated. `/metrics` requires the same Bearer token whenever an API key is configured, because it discloses key names and per-key volumes; see [GET /metrics](#get-metrics).
 
 ---
@@ -61,7 +100,7 @@ ok
 
 Prometheus metrics endpoint. Exposes HTTP request counters, latency histograms, and connected peer counts.
 
-**Authentication.** This endpoint labels counters with configured API-key names, each key's admitted-request and `429` totals, connected peer names, and routing scores, so it requires the same Bearer token as `/v1/*` whenever any key is configured. On a node with no keys the whole API is open and this endpoint is too, unchanged.
+**Authentication.** This endpoint labels counters with configured API-key names, each key's admitted-request and `429` totals, connected peer names, and routing scores, so it requires a Bearer token with the `admin` [scope](#key-scopes) whenever any key is configured. An `inference` key receives `403`. On a node with no keys the whole API is open and this endpoint is too, unchanged.
 
 Override with `[metrics] require_auth` in `infermesh.toml`: `false` keeps an existing scraper working against an authenticated node on a trusted network. `true` without any configured key is rejected at startup, since with no keys nothing could present one.
 
@@ -464,7 +503,7 @@ Generate embeddings for one or more inputs. Requests route to the local Ollama i
 
 ## POST /v1/models/pull
 
-Ask a mesh peer to provision (download or warm) a model and stream the peer's pull progress back. The proxy relays the request over the mesh to the target peer, which runs the pull on its own backend (Ollama `POST /api/pull`). Backends that cannot provision models (OpenAI-compatible servers) return an error. The peer gates the request through its trust policy, so a `403`/`429` means the peer refused or rate-limited it. Subject to the same optional API-key auth as the rest of `/v1/*`.
+Ask a mesh peer to provision (download or warm) a model and stream the peer's pull progress back. The proxy relays the request over the mesh to the target peer, which runs the pull on its own backend (Ollama `POST /api/pull`). Backends that cannot provision models (OpenAI-compatible servers) return an error. The peer gates the request through its trust policy, so a `403`/`429` means the peer refused or rate-limited it. Requires a key with the `admin` [scope](#key-scopes) when authentication is configured.
 
 ### Request
 
@@ -499,7 +538,7 @@ CLI: `infermesh models pull <model> --peer <node>` or `--anywhere` drives this e
 
 ## POST /v1/peers
 
-Connect a running daemon to a new peer at runtime, without a restart. The daemon decodes the invite, dials and mTLS-verifies the peer, and persists it to `peers.json` (so it is reconnected on the next restart), exactly as `infermesh start --connect <invite>` does at startup. The peer is admitted through the node's existing trust model. Subject to the same optional API-key auth as the rest of `/v1/*`.
+Connect a running daemon to a new peer at runtime, without a restart. The daemon decodes the invite, dials and mTLS-verifies the peer, and persists it to `peers.json` (so it is reconnected on the next restart), exactly as `infermesh start --connect <invite>` does at startup. The peer is admitted through the node's existing trust model. Requires a key with the `admin` [scope](#key-scopes) when authentication is configured.
 
 ### Request
 
@@ -533,7 +572,7 @@ CLI: `infermesh peers add <invite>` drives this endpoint.
 
 ## DELETE /v1/peers/{fingerprint}
 
-Forget a peer at runtime: close its connection and drop it from `peers.json` so it is not reconnected on restart. The `fingerprint` is the value shown per peer in `/v1/status` (first 8 bytes of the public key, base58). Behind the same optional API-key auth as the rest of `/v1/*`.
+Forget a peer at runtime: close its connection and drop it from `peers.json` so it is not reconnected on restart. The `fingerprint` is the value shown per peer in `/v1/status` (first 8 bytes of the public key, base58). Requires a key with the `admin` [scope](#key-scopes) when authentication is configured.
 
 ### Response
 
@@ -567,7 +606,7 @@ Mint a fresh invite code for this node so an operator can hand it to a peer (the
 
 ## GET / POST /v1/trust
 
-View and edit the node's per-peer authorization policy, the same policy the relay enforces on inbound relay requests. Edits are persisted to `trust.toml` and take effect on the next relay without a restart. Edits made outside this endpoint, with `infermesh trust` or by editing `trust.toml` directly, are picked up by a running node within a few seconds. Behind the same optional API-key auth as the rest of `/v1/*`.
+View and edit the node's per-peer authorization policy, the same policy the relay enforces on inbound relay requests. Edits are persisted to `trust.toml` and take effect on the next relay without a restart. Edits made outside this endpoint, with `infermesh trust` or by editing `trust.toml` directly, are picked up by a running node within a few seconds. Both methods require a key with the `admin` [scope](#key-scopes) when authentication is configured.
 
 **`GET`** returns the current policy: `{ "default_allow": true, "grants": [ ... ] }`.
 
@@ -592,6 +631,22 @@ Errors: `400` (mesh disabled, malformed peer key, or empty `models` on `add`). T
 ## GET /v1/status
 
 InferMesh-specific endpoint that returns the current mesh state, peer list, and routing metrics. Requires authentication if an API key is configured.
+
+What it returns depends on the [scope](#key-scopes) of the key presented. The response below is the full view, served to an `admin` key and to any caller on a node with no keys. Its `scope` field is `"admin"`.
+
+An `inference` key is served a reduced view, with exactly these fields:
+
+```json
+{
+  "node_name": "my-machine",
+  "scope": "inference",
+  "mesh_active": true,
+  "local_models": ["llama3.2:latest"],
+  "mesh_models": [{ "model": "mistral:latest" }]
+}
+```
+
+That is enough to pick a model and see whether the mesh is up. It leaves out `peers`, `peer_count`, `recent_routes`, `total_mesh_requests` and `auth_keys`, and a mesh model is named without the peer that serves it: who else is in the mesh, where they are, and how much each key is used are not an inference caller's to know. Read `scope` to decide what to offer rather than probing a management route for a `403`.
 
 ### Response
 
@@ -676,6 +731,7 @@ All error responses follow the OpenAI error format:
 |-------------|------|------|
 | `400` | `invalid_request_error` | Malformed or missing request body |
 | `401` | `authentication_error` | Missing or invalid API key |
+| `403` | `permission_error` | Valid key without the `admin` scope on a management route (`code: "insufficient_scope"`) |
 | `404` | `model_not_found` | Model not available locally or on any mesh peer |
 | `502` | `upstream_error` | Local Ollama returned an error |
 | `502` | `mesh_error` | Mesh relay failed (all peers tried) |

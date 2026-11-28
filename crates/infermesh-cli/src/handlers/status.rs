@@ -1,13 +1,19 @@
-use axum::Json;
 use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use infermesh_net::metrics::MetricsSnapshot;
 use serde::Serialize;
 
+use crate::auth::CallerId;
 use crate::proxy::AppState;
 
 #[derive(Serialize)]
 pub struct StatusResponse {
     pub node_name: String,
+    /// Scope of the key this response was served to: always `"admin"` here,
+    /// since an inference key gets [`InferenceStatusResponse`] instead. Lets a
+    /// client decide what to offer without probing for a 403.
+    pub scope: &'static str,
     pub mesh_active: bool,
     pub peer_count: usize,
     /// Sum of successful + failed mesh requests across every connected peer.
@@ -51,11 +57,57 @@ pub struct MeshModelEntry {
     pub peer: String,
 }
 
-pub async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
+/// What an inference-scoped key is shown: enough to pick a model and tell
+/// whether the mesh is up, and nothing about who else is in it.
+///
+/// This is its own type on purpose. Serializing [`StatusResponse`] and
+/// removing fields would mean a field added there later reaches inference
+/// keys unless someone remembers to strip it. Here a new field is withheld
+/// until it is deliberately added.
+#[derive(Serialize)]
+pub struct InferenceStatusResponse {
+    pub node_name: String,
+    pub scope: &'static str,
+    pub mesh_active: bool,
+    pub local_models: Vec<String>,
+    pub mesh_models: Vec<InferenceMeshModelEntry>,
+}
+
+/// A mesh model as an inference key sees it: the name only. Which peer serves
+/// it is topology.
+#[derive(Serialize)]
+pub struct InferenceMeshModelEntry {
+    pub model: String,
+}
+
+pub async fn status(
+    State(state): State<AppState>,
+    Extension(caller): Extension<CallerId>,
+) -> Response {
     let local_models = match state.backend.list_models().await {
         Ok(tags) => tags.models.iter().map(|m| m.name.clone()).collect(),
         Err(_) => Vec::new(),
     };
+
+    if !state.auth.is_admin(caller) {
+        let mesh_models = match &state.mesh {
+            Some(mesh) => mesh
+                .all_mesh_models()
+                .await
+                .into_iter()
+                .map(|(model, _peer)| InferenceMeshModelEntry { model })
+                .collect(),
+            None => Vec::new(),
+        };
+        return Json(InferenceStatusResponse {
+            node_name: state.node_name,
+            scope: infermesh_core::config::KeyScope::Inference.as_str(),
+            mesh_active: state.mesh.is_some(),
+            local_models,
+            mesh_models,
+        })
+        .into_response();
+    }
 
     let (mesh_active, peer_count, peers, mesh_models, total_mesh_requests) =
         if let Some(mesh) = &state.mesh {
@@ -101,6 +153,7 @@ pub async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
 
     Json(StatusResponse {
         node_name: state.node_name,
+        scope: infermesh_core::config::KeyScope::Admin.as_str(),
         mesh_active,
         peer_count,
         total_mesh_requests,
@@ -110,4 +163,5 @@ pub async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
         recent_routes,
         auth_keys,
     })
+    .into_response()
 }

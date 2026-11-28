@@ -6,6 +6,11 @@
 //! `[auth] api_key` form is still accepted and is treated as a key named
 //! `"default"`.
 //!
+//! Every key has a scope. A named key is limited to inference unless its
+//! config entry says `scope = "admin"`; the legacy `api_key` is always admin,
+//! so a node with one key behaves as it always has. The scope decides whether
+//! the key may use the management routes, see [`AuthState::is_admin`].
+//!
 //! The token comparison is constant-time per key (via `subtle`). All
 //! configured keys are compared on every request so total comparison time does
 //! not depend on which key (if any) matched.
@@ -15,7 +20,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use infermesh_core::config::AuthConfig;
+use infermesh_core::config::{AuthConfig, KeyScope};
 use subtle::ConstantTimeEq;
 
 use crate::prom_metrics;
@@ -27,6 +32,7 @@ struct ApiKey {
     name: String,
     secret: String,
     rate_per_minute: Option<u32>,
+    scope: KeyScope,
     requests: AtomicU64,
     prompt_tokens: AtomicU64,
     completion_tokens: AtomicU64,
@@ -48,6 +54,7 @@ pub enum AuthOutcome {
 #[derive(serde::Serialize)]
 pub struct KeyUsage {
     pub name: String,
+    pub scope: &'static str,
     pub rate_per_minute: Option<u32>,
     pub requests: u64,
     pub prompt_tokens: u64,
@@ -103,6 +110,9 @@ impl AuthState {
                 name: "default".to_string(),
                 secret: secret.clone(),
                 rate_per_minute: None,
+                // The single-key form predates scopes and is how a one-person
+                // node is administered, so it keeps full access.
+                scope: KeyScope::Admin,
                 requests: AtomicU64::new(0),
                 prompt_tokens: AtomicU64::new(0),
                 completion_tokens: AtomicU64::new(0),
@@ -114,10 +124,22 @@ impl AuthState {
                 tracing::warn!(name = %k.name, "skipping API key with empty secret");
                 continue;
             }
+            // `Config::load` refuses an unrecognized scope before the daemon
+            // gets here. A config built some other way falls to the lesser
+            // privilege rather than the greater one.
+            let scope = k.resolved_scope().unwrap_or_else(|raw| {
+                tracing::warn!(
+                    name = %k.name,
+                    scope = %raw,
+                    "unrecognized API key scope; treating the key as inference-only"
+                );
+                KeyScope::Inference
+            });
             keys.push(ApiKey {
                 name: k.name.clone(),
                 secret: k.key.clone(),
                 rate_per_minute: k.rate_per_minute,
+                scope,
                 requests: AtomicU64::new(0),
                 prompt_tokens: AtomicU64::new(0),
                 completion_tokens: AtomicU64::new(0),
@@ -198,6 +220,32 @@ impl AuthState {
         }
     }
 
+    /// Whether a caller may use the management routes.
+    ///
+    /// `CallerId(None)` only ever comes from a node with no keys configured,
+    /// where every caller already has the whole API, so it counts as admin.
+    /// An index that matches no key is refused: it cannot be produced by the
+    /// auth middleware, and "unknown caller" must never resolve to the higher
+    /// privilege.
+    pub fn is_admin(&self, caller: CallerId) -> bool {
+        match caller.0 {
+            None => true,
+            Some(idx) => self
+                .keys
+                .get(idx)
+                .is_some_and(|k| k.scope == KeyScope::Admin),
+        }
+    }
+
+    /// Name and scope of every configured key, for the startup log. Never
+    /// includes a secret.
+    pub fn key_scopes(&self) -> Vec<(&str, KeyScope)> {
+        self.keys
+            .iter()
+            .map(|k| (k.name.as_str(), k.scope))
+            .collect()
+    }
+
     /// The name of the key at `idx`, for logging/errors.
     pub fn key_name(&self, idx: usize) -> &str {
         self.keys.get(idx).map(|k| k.name.as_str()).unwrap_or("")
@@ -209,6 +257,7 @@ impl AuthState {
             .iter()
             .map(|k| KeyUsage {
                 name: k.name.clone(),
+                scope: k.scope.as_str(),
                 rate_per_minute: k.rate_per_minute,
                 requests: k.requests.load(Ordering::Relaxed),
                 prompt_tokens: k.prompt_tokens.load(Ordering::Relaxed),
@@ -298,7 +347,87 @@ mod tests {
             name: name.to_string(),
             key: secret.to_string(),
             rate_per_minute: rate,
+            scope: None,
         }
+    }
+
+    fn scoped(name: &str, secret: &str, scope: &str) -> ApiKeyConfig {
+        ApiKeyConfig {
+            scope: Some(scope.to_string()),
+            ..key(name, secret, None)
+        }
+    }
+
+    fn caller(auth: &AuthState, token: &str) -> CallerId {
+        match auth.authenticate(Some(token)) {
+            AuthOutcome::Authorized(idx) => CallerId(Some(idx)),
+            _ => panic!("{token} did not authenticate"),
+        }
+    }
+
+    #[test]
+    fn named_key_defaults_to_inference_scope() {
+        let auth = AuthState::from_config(&cfg(None, vec![key("alice", "sk-alice", None)]));
+        let alice = caller(&auth, "sk-alice");
+        assert!(!auth.is_admin(alice));
+    }
+
+    #[test]
+    fn named_key_with_admin_scope_is_admin() {
+        let auth = AuthState::from_config(&cfg(None, vec![scoped("ops", "sk-ops", "admin")]));
+        assert!(auth.is_admin(caller(&auth, "sk-ops")));
+    }
+
+    #[test]
+    fn legacy_api_key_is_admin_alongside_inference_keys() {
+        let auth =
+            AuthState::from_config(&cfg(Some("master"), vec![key("alice", "sk-alice", None)]));
+        assert!(auth.is_admin(caller(&auth, "master")));
+        assert!(!auth.is_admin(caller(&auth, "sk-alice")));
+    }
+
+    #[test]
+    fn unauthenticated_node_treats_every_caller_as_admin() {
+        let auth = AuthState::from_config(&cfg(None, vec![]));
+        assert!(auth.is_admin(CallerId(None)));
+    }
+
+    #[test]
+    fn unknown_caller_index_is_never_admin() {
+        let auth = AuthState::from_config(&cfg(None, vec![scoped("ops", "sk-ops", "admin")]));
+        assert!(!auth.is_admin(CallerId(Some(99))));
+    }
+
+    #[test]
+    fn unrecognized_scope_degrades_to_inference_not_admin() {
+        // Config::load rejects this; the fallback only matters for a config
+        // assembled in code, and must still pick the lesser privilege.
+        let auth = AuthState::from_config(&cfg(None, vec![scoped("ops", "sk-ops", "Admin")]));
+        assert!(!auth.is_admin(caller(&auth, "sk-ops")));
+    }
+
+    #[test]
+    fn key_usage_reports_each_scope() {
+        let auth = AuthState::from_config(&cfg(
+            Some("master"),
+            vec![
+                key("alice", "sk-alice", None),
+                scoped("ops", "sk-ops", "admin"),
+            ],
+        ));
+        let scopes: Vec<(String, &str)> = auth
+            .key_usage()
+            .into_iter()
+            .map(|k| (k.name, k.scope))
+            .collect();
+        assert_eq!(
+            scopes,
+            vec![
+                ("default".to_string(), "admin"),
+                ("alice".to_string(), "inference"),
+                ("ops".to_string(), "admin"),
+            ]
+        );
     }
 
     #[test]

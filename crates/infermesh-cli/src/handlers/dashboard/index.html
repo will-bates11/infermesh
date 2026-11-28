@@ -111,7 +111,13 @@
 
   <!-- ── Mesh ─────────────────────────────────────────────────────────── -->
   <section class="view view-scroll" id="view-mesh" role="tabpanel" tabindex="0">
-    <div class="page">
+    <div class="page page-narrow noaccess">
+      <div class="empty">
+        <p class="empty-t">This API key is limited to inference</p>
+        <p class="empty-h">Viewing the mesh needs a key with admin scope. Chat is available with this one.</p>
+      </div>
+    </div>
+    <div class="page admin-only">
       <section class="stats" id="stats" aria-label="Mesh summary"></section>
 
       <div class="grid">
@@ -145,7 +151,13 @@
 
   <!-- ── Settings ─────────────────────────────────────────────────────── -->
   <section class="view view-scroll" id="view-settings" role="tabpanel" tabindex="0">
-    <div class="page page-narrow">
+    <div class="page page-narrow noaccess">
+      <div class="empty">
+        <p class="empty-t">This API key is limited to inference</p>
+        <p class="empty-h">Managing peers and the trust policy needs a key with admin scope. Chat is available with this one.</p>
+      </div>
+    </div>
+    <div class="page page-narrow admin-only">
 
       <section class="panel">
         <div class="panel-head">

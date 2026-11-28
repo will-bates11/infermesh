@@ -37,7 +37,7 @@ If your goal is "share the models my machines can each already run, across all o
 - **True streaming** - Token-by-token SSE streaming works through mesh relay, not buffered.
 - **Persistent mesh** - Peers are saved to disk and automatically reconnected on restart.
 - **Local-first** - Always tries local Ollama first. Routes to the mesh only when local can't serve the request: the model is not pulled locally, or the local backend is unreachable.
-- **Prometheus metrics** - Request counters, latency histograms, and peer count at `/metrics`. Behind the API key when one is configured, since the endpoint labels counters with key names and peer names.
+- **Prometheus metrics** - Request counters, latency histograms, and peer count at `/metrics`. Behind an admin-scoped API key when one is configured, since the endpoint labels counters with key names and peer names.
 - **Web console** - A self-contained page at `/dashboard`, in three parts. **Chat** is a full client over the mesh: multi-turn conversations kept in the browser, streaming replies with markdown and syntax highlighting, a per-conversation system prompt, regenerate, and token usage. **Mesh** shows connected peers with their health, routing scores and traffic, what models are reachable and through which peer, and a live log of recent routing decisions. **Settings** adds and removes peers at runtime, shows this node's invite, and views and edits the trust policy. Open `http://localhost:8080/dashboard`, or just `http://localhost:8080`.
 
 ## Quick Start
@@ -405,7 +405,7 @@ InferMesh exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for t
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/health` | Health check (returns `"ok"`) |
-| `GET` | `/metrics` | Prometheus metrics (needs the API key when one is configured; see `[metrics] require_auth`) |
+| `GET` | `/metrics` | Prometheus metrics (needs an admin-scoped API key when one is configured; see `[metrics] require_auth`) |
 | `GET` | `/dashboard` | Self-contained web console (chat, mesh health, settings) |
 | `GET` | `/v1/models` | List available models (local + mesh), each with a `infermesh` catalog extension |
 | `POST` | `/v1/chat/completions` | Chat completion (streaming and non-streaming) |
@@ -539,7 +539,7 @@ All persistent state is stored in `~/.infermesh/` (configurable with `--data-dir
 - **Public key pinning** - Invite codes contain the peer's public key. Connections are rejected if the certificate does not match.
 - **No central authority** - No certificate authority, no token server, no cloud dependency.
 - **Transport encryption** - All mesh traffic is encrypted via QUIC (TLS 1.3).
-- **Optional API auth** - Protect the HTTP API with a Bearer token via `[auth] api_key`, or define multiple named keys (`[[auth.keys]]`) for a shared node so usage is attributed per caller and each key can carry its own per-minute request quota.
+- **Optional API auth** - Protect the HTTP API with a Bearer token via `[auth] api_key`, or define multiple named keys (`[[auth.keys]]`) for a shared node so usage is attributed per caller and each key can carry its own per-minute request quota. Named keys are limited to inference unless given `scope = "admin"`, so a key handed out to run completions cannot invite machines into the mesh, remove peers, or edit the trust policy.
 
 See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the full security model including what is and is not in scope.
 
