@@ -51,6 +51,13 @@ pub struct PeerStatusEntry {
     /// starts generating instead of waiting on a load. Empty when the peer
     /// reports no residency at all.
     pub loaded_models: Vec<String>,
+    /// False once the connection to the peer has closed. The peer stays
+    /// listed until the health monitor has tried to reconnect, but nothing is
+    /// routed to it and none of its models are offered.
+    pub connected: bool,
+    /// False while the peer is shutting down, or when its trust policy allows
+    /// this node nothing. Not routed to in either case.
+    pub accepting_requests: bool,
 }
 
 #[derive(Serialize)]
@@ -127,6 +134,8 @@ pub async fn status(
                     metrics: p.metrics.clone(),
                     accelerator: p.accelerator,
                     loaded_models: p.loaded_models.clone(),
+                    connected: p.connected,
+                    accepting_requests: p.accepting_requests,
                 })
                 .collect();
 

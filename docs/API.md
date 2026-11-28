@@ -761,6 +761,8 @@ That is enough to pick a model and see whether the mesh is up. It leaves out `pe
 | `peer_count` | int | Number of connected peers |
 | `total_mesh_requests` | int | Requests this node has routed to a peer since the daemon started, successful or not. Counts attempts, so a request that failed over to a second peer counts twice. Does not fall when a peer disconnects |
 | `peers` | array | Per-peer details |
+| `peers[].connected` | bool | `false` once the connection to the peer has closed. The peer stays listed until this node has tried to reconnect, but nothing is routed to it and its models are not offered |
+| `peers[].accepting_requests` | bool | `false` while the peer is shutting down, or when its trust policy allows this node nothing. Not routed to in either case |
 | `peers[].routing_score` | int | Current routing score (lower = better) |
 | `peers[].metrics.successes` | int | Successful requests routed to this peer over the current connection. The `metrics` block starts from zero each time the peer connects, so that a routing score does not carry failures from before a restart; a peer showing no traffic may still have been used earlier |
 | `peers[].metrics.failures` | int | Failed requests over the current connection |
