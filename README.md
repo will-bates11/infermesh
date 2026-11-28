@@ -349,7 +349,8 @@ for the full model.
 
 ```bash
 # Allow one peer to use only llama models, capped at 60 requests/minute
-infermesh trust add <peer-hex> --model "llama*" --rate 60
+# <peer> is a fingerprint or node name from `infermesh peers list`
+infermesh trust add <peer> --model "llama*" --rate 60
 
 # Refuse everyone without an explicit grant
 infermesh trust default --deny

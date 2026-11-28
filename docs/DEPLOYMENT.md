@@ -264,14 +264,16 @@ brother's workstation can call on the server), edit `~/.infermesh/trust.toml`
 or use the `infermesh trust` subcommand:
 
 ```bash
-# Find a peer's 64-hex public key from peers list --json.
-infermesh peers list --json
+# Peers are named the way `peers list` shows them: by fingerprint or node name.
+infermesh peers list
+#   ctsuGZShfHz -- workstation (192.168.1.50:9990)
 
 # Grant that peer access to llama* models, capped at 60 requests/min:
-infermesh trust add <64-hex-key> --model 'llama*' --rate 60
+infermesh trust add ctsuGZShfHz --model 'llama*' --rate 60
 
-# Multiple model patterns, with a 30-day expiry and a note:
-infermesh trust add <key> --model qwen3:8b --model 'mistral*' \
+# Multiple model patterns, with a 30-day expiry and a note. A node name works
+# too, as long as only one saved peer has it:
+infermesh trust add workstation --model qwen3:8b --model 'mistral*' \
   --expires-hours 720 --note "workstation"
 
 # Switch to deny-by-default (only listed peers may invoke anything):
@@ -282,10 +284,16 @@ infermesh trust list
 infermesh trust show     # full TOML
 
 # Revoke a peer (rewrites their entry to deny-all):
-infermesh trust revoke <key>
+infermesh trust revoke ctsuGZShfHz
 ```
 
-Policy changes are picked up on daemon restart. The file format is:
+A peer can also be given as its full 64-hex public key, which is what
+`trust.toml` stores and what `peers list --json` prints as `public_key`. Use
+that form to grant a peer before it has ever connected, since a fingerprint or
+name can only be resolved for a peer this node has saved.
+
+A running daemon picks up policy changes within a few seconds; no restart is
+needed. The file format is:
 
 ```toml
 default_allow = false
