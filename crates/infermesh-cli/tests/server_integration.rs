@@ -2663,6 +2663,97 @@ async fn test_unknown_model_still_fails_with_forwarding_enabled() {
     assert_eq!(resp.status(), 404, "an unroutable model must still 404");
 }
 
+/// A model reachable only through an intermediate peer was served on request
+/// and listed by `/v1/status`, but missing from `/v1/models` (#139). That is
+/// the listing OpenAI clients build their model picker from, so the model was
+/// usable and invisible.
+#[tokio::test]
+async fn models_lists_a_model_reachable_only_through_another_peer() {
+    init_crypto();
+
+    let ollama_hub = mock_ollama(vec!["on-hub"], "from-hub").await;
+    let ollama_b = mock_ollama(vec!["on-b"], "from-b").await;
+    let ollama_c = mock_ollama(vec!["on-c"], "from-c").await;
+
+    let (hub, hub_addr) = make_mesh_node("hub", format!("http://{ollama_hub}")).await;
+    let (spoke_b, _) = make_mesh_node("spoke-b", format!("http://{ollama_b}")).await;
+    let (spoke_c, _) = make_mesh_node("spoke-c", format!("http://{ollama_c}")).await;
+
+    for (mesh, model) in [(&hub, "on-hub"), (&spoke_b, "on-b"), (&spoke_c, "on-c")] {
+        mesh.update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: model.to_string(),
+            ..Default::default()
+        }])
+        .await;
+    }
+
+    let invite =
+        infermesh_crypto::invite::InviteData::new(hub_addr, hub.identity().public_key_bytes());
+    spoke_b.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    spoke_c.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    hub.broadcast_capabilities_if_changed().await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    // B's proxy with B's real backend, so its own model is in the catalog as
+    // local and the test can check it is not also offered as a detour.
+    let proxy_b = serve(AppState {
+        backend: Arc::new(OllamaBackend::new(&format!("http://{ollama_b}"))),
+        mesh: Some(Arc::clone(&spoke_b)),
+        auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+        node_name: "spoke-b".to_string(),
+    })
+    .await;
+
+    let body: serde_json::Value = reqwest::get(format!("http://{proxy_b}/v1/models"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let providers = |id: &str| -> Vec<String> {
+        body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("{id} missing from /v1/models: {body}"))["infermesh"]
+            ["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap().to_string())
+            .collect()
+    };
+
+    assert_eq!(
+        providers("on-c"),
+        ["via:hub"],
+        "the far spoke's model is listed, naming the next hop"
+    );
+    assert_eq!(
+        providers("on-hub"),
+        ["mesh:hub"],
+        "a model the hub serves itself stays a direct provider"
+    );
+    assert_eq!(
+        providers("on-b"),
+        ["local"],
+        "B's own model must not come back as reachable through the hub"
+    );
+
+    // The same in the other direction, and the listing agrees with routing.
+    let proxy_c = serve_node_proxy(Arc::clone(&spoke_c), "spoke-c").await;
+    let listing = reqwest::get(format!("http://{proxy_c}/v1/models"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(listing.contains("\"on-b\""), "C lists B's model: {listing}");
+}
+
 /// `/metrics` labels its counters with configured API-key names, each key's
 /// request and 429 totals, connected peer names and routing scores. On a node
 /// that requires a key for `/v1/status`, serving that unauthenticated was the
