@@ -143,30 +143,44 @@ infermesh status --port 8080
 ```json
 {
   "node_name": "machine-a",
+  "scope": "admin",
   "mesh_active": true,
   "peer_count": 1,
   "total_mesh_requests": 47,
   "peers": [
     {
       "node_name": "machine-b",
-      "addr": "192.168.1.50:9990",
-      "model_count": 3,
+      "addr": "192.168.1.50:9991",
+      "fingerprint": "aapCSs3sYU7",
+      "model_count": 2,
       "routing_score": 142,
       "metrics": {
         "successes": 47,
         "failures": 0,
         "active_requests": 0,
-        "avg_latency_ms": 142
-      }
+        "avg_latency_ms": 142,
+        "consecutive_failures": 0
+      },
+      "accelerator": true,
+      "loaded_models": ["mistral:latest"],
+      "connected": true,
+      "accepting_requests": true
     }
   ],
   "local_models": ["llama3.2:latest"],
   "mesh_models": [
     { "model": "mistral:latest", "peer": "machine-b" },
     { "model": "codellama:latest", "peer": "machine-b" }
+  ],
+  "recent_routes": [
+    { "model": "mistral:latest", "peer": "machine-b", "score": 142, "ok": true, "unix_secs": 1795922181 }
   ]
 }
 ```
+
+This is the full view. With API keys configured it is served to an admin key;
+an inference key gets a reduced view without the peer list. Every field is
+described in [docs/API.md](docs/API.md#get-v1status).
 
 ## CLI Reference
 
@@ -296,8 +310,8 @@ infermesh models pull llama3.1:8b --anywhere
 |------|---------|-------------|
 | `--peer` | (none) | Node name of the peer to pull on (exclusive with `--anywhere`) |
 | `--anywhere` | off | Pull on any one connected peer |
-| `--host` | `127.0.0.1` | Local daemon host |
-| `--port` | `8080` | Local daemon port |
+| `--host` | recorded, then `[proxy]` | Local daemon host (see [Which node these commands talk to](#which-node-these-commands-talk-to)) |
+| `--port` | recorded, then `[proxy]` | Local daemon port |
 | `--api-key` | see below | API key to present if the daemon has auth configured. See [API key for CLI commands](#api-key-for-cli-commands) |
 
 ### `infermesh status`
@@ -312,13 +326,10 @@ Query a running daemon's mesh state.
 
 ### Which node these commands talk to
 
-`status`, `models` and `peers add` reach a daemon over HTTP, so `--data-dir`
-alone did not use to select one: they queried `127.0.0.1:8080` whatever
-directory you named, which on a host running several nodes meant a well-formed
-answer about the wrong node.
-
-`infermesh start` (and `infermesh proxy`) now record their listening address in
-`daemon.json` inside the data directory, and these commands read it back:
+`status`, `models`, `models pull`, `peers add` and `health` reach a daemon over
+HTTP. `infermesh start` (and `infermesh proxy`) record their listening address
+in `daemon.json` inside the data directory, and these commands read it back, so
+`--data-dir` selects the node on a host running several:
 
 ```bash
 infermesh --data-dir ./node-b status     # queries node-b, wherever it is listening
@@ -326,8 +337,7 @@ infermesh --data-dir ./node-b models     # node-b's local models, and its mesh
 ```
 
 Resolution order is the explicit flag, then the record, then `[proxy]` in
-`infermesh.toml`. Passing `--host` or `--port` still pins the address exactly as
-before. If a command falls back to config and the node that answers is not the
+`infermesh.toml`. Passing `--host` or `--port` pins the address. If a command falls back to config and the node that answers is not the
 one the data directory belongs to, it says so instead of letting the answer
 pass as correct.
 
@@ -337,7 +347,7 @@ List saved peers from `peers.json`.
 
 | Flag | Description |
 |------|-------------|
-| `--json` | Emit machine-readable JSON instead of a human-formatted list |
+| `--json` | Emit machine-readable JSON instead of a human-formatted list. Each peer carries `fingerprint`, `node_name`, `addr`, and the full `public_key` (64 hex characters) |
 
 ### `infermesh peers add <INVITE>`
 
@@ -349,8 +359,8 @@ infermesh peers add mesh3-...
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--host` | `127.0.0.1` | Local daemon host |
-| `--port` | `8080` | Local daemon port |
+| `--host` | recorded, then `[proxy]` | Local daemon host (see [Which node these commands talk to](#which-node-these-commands-talk-to)) |
+| `--port` | recorded, then `[proxy]` | Local daemon port |
 | `--api-key` | see below | API key to present if the daemon has auth configured. See [API key for CLI commands](#api-key-for-cli-commands) |
 
 ### `infermesh peers remove <FINGERPRINT>`
@@ -419,11 +429,16 @@ infermesh completions fish > ~/.config/fish/completions/infermesh.fish
 
 ### `infermesh self-update`
 
-Download the latest released binary for this platform from the
-[Releases page](https://github.com/will-bates11/infermesh/releases),
-verify its sha256 (transit integrity) **and its Ed25519 signature against
-the public key embedded in the binary** (authenticity), then replace the
-running executable in place.
+> **Not usable yet.** No release has been published, and no release public
+> key is embedded in the source, so every current build refuses to install
+> an update. Until the first signed release, update by rebuilding from source
+> (`cargo install --path crates/infermesh-cli`). The rest of this section
+> describes how the command behaves once releases exist.
+
+Download the latest released binary for this platform from the project's
+GitHub Releases, verify its sha256 (transit integrity) **and its Ed25519
+signature against the public key embedded in the binary** (authenticity),
+then replace the running executable in place.
 
 | Flag | Description |
 |------|-------------|
@@ -436,12 +451,14 @@ it never has to unpack archives. Restart any running daemon after updating
 to pick up the new code.
 
 Self-update **fails closed**: a build with no embedded release public key
-(the default for source builds) refuses to install rather than trust an
-unverifiable download. See `RELEASE_PUBLIC_KEY_HEX` in
+(every build today) refuses to install rather than trust an unverifiable
+download. See `RELEASE_PUBLIC_KEY_HEX` in
 `crates/infermesh-cli/src/self_update.rs` for how to provision release
 signing.
 
-Self-update is for binaries you installed yourself. A binary that a package
+Self-update is for binaries you installed yourself. No Homebrew, Scoop or
+winget package of InferMesh exists yet; the check below is in place for when
+one does. A binary that a package
 manager installed (Homebrew, Scoop, winget) is upgraded through that package
 manager, and `self-update` refuses to replace it, naming the command to run
 instead. The package manager keeps its own record of the installed version;
@@ -555,7 +572,7 @@ crates/
 1. Client sends a request to the local InferMesh proxy.
 2. Proxy tries the local Ollama instance first.
 3. If local can't serve it (model not pulled, or the local backend is unreachable), it queries the mesh for peers that have the model.
-4. Peers are ranked by routing score: `latency + (active_load * 200) + lifetime_failure_penalty + (consecutive_failures * 500)` (weights configurable in `[mesh]`).
+4. Peers are ranked by routing score, lower being better: `latency + (active_load * 200) + lifetime_failure_penalty + (consecutive_failures * 500)`, plus 5000 if the peer reports the model is not currently loaded and 2000 if it reports nothing on an accelerator (weights configurable in `[mesh.routing]`). A peer that has not served a request yet is ranked at the median of those that have. A peer that serves the model itself is always tried before one that would forward the request a further hop.
 5. Request is sent to the best peer via encrypted QUIC relay.
 6. If that peer fails, the next-best peer is tried automatically.
 7. Response streams back to the client in real-time.
@@ -585,10 +602,14 @@ All persistent state is stored in `~/.infermesh/` (configurable with `--data-dir
 
 ```
 ~/.infermesh/
-  identity.key     # 32-byte Ed25519 secret key (mode 0o600 on Unix)
-  node_name.txt    # Display name (written by infermesh init --name)
-  peers.json       # Saved peer connections for auto-reconnect
+  identity.key       # 32-byte Ed25519 secret key (mode 0o600 on Unix)
+  node_name.txt      # Display name (written by infermesh init --name)
+  peers.json         # Saved peer connections for auto-reconnect
   infermesh.toml     # Optional config file
+  trust.toml         # Per-peer trust policy (written by infermesh trust; absent until first used)
+  rate_limiter.json  # Per-peer relay quota state, so a restart does not reset a peer's quota
+  daemon.json        # Address of the running daemon, read by status/models/health; removed on exit
+  daemon.lock        # Held while a daemon runs, so a second one cannot start on the same directory
 ```
 
 ## Security
@@ -636,18 +657,25 @@ cargo build --release
 
 ## Prebuilt Binaries
 
-Each tagged release produces binaries for Linux (x86_64), macOS (x86_64 and aarch64), and Windows (x86_64). The raw binaries are signed with the project's Ed25519 release key, which `infermesh self-update` verifies. Pull the latest from the [Releases page](https://github.com/will-bates11/infermesh/releases) or grab a specific version:
+**None are published yet.** There is no tagged release, so for now the only
+way to get a binary is to [build from source](#building-from-source) or use the
+[Docker image](#docker) built from this repository.
 
-```bash
-curl -L -o infermesh.tar.gz \
-  https://github.com/will-bates11/infermesh/releases/latest/download/infermesh-linux-x86_64.tar.gz
-tar -xzf infermesh.tar.gz
-./infermesh --version
-```
+The release pipeline is in place (`.github/workflows/release.yml`) and has not
+been run. When a `v*.*.*` tag is pushed it is set up to build binaries for
+Linux (x86_64), macOS (x86_64 and aarch64), and Windows (x86_64), and to
+publish for each platform:
 
-A `.sha256` companion file is uploaded alongside each archive for integrity checking, and each raw binary additionally ships a detached `.sig` Ed25519 signature for authenticity (used by `infermesh self-update`).
+- an archive (`infermesh-linux-x86_64.tar.gz`, `infermesh-macos-aarch64.tar.gz`,
+  `infermesh-macos-x86_64.tar.gz`, `infermesh-windows-x86_64.zip`) with a
+  `.sha256` companion;
+- the raw binary with its own `.sha256` and a detached Ed25519 `.sig`, which is
+  what `infermesh self-update` downloads and verifies.
 
-To cut a new release, push a `v*.*.*` tag and the `release.yml` workflow does the rest. Signing requires the `INFERMESH_RELEASE_SIGNING_KEY` repository secret; the release fails closed if it is unset.
+Signing requires the `INFERMESH_RELEASE_SIGNING_KEY` repository secret, and the
+matching public key has to be embedded as `RELEASE_PUBLIC_KEY_HEX` in
+`crates/infermesh-cli/src/self_update.rs` before the tag is cut. The workflow
+fails closed if the secret is unset rather than publishing unsigned binaries.
 
 ## Benchmarks
 
