@@ -60,5 +60,10 @@ pub async fn run_health_monitor(mesh: Arc<Mesh>, interval: Duration) {
                 mesh.retain_peer_in_file(addr, public_key, &node_name).await;
             }
         }
+
+        // Dial every saved peer that is not connected: one that just failed
+        // above, one that was already down on an earlier cycle, and one that
+        // was unreachable when this node started.
+        Arc::clone(&mesh).retry_saved_peers(RECONNECT_TIMEOUT).await;
     }
 }

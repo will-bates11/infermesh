@@ -1364,3 +1364,99 @@ async fn an_inbound_connection_replaces_a_dead_entry_for_the_same_peer() {
     assert!(back[0].connection.close_reason().is_none());
     assert_eq!(stays.peer_count().await, 1, "replaced, not duplicated");
 }
+
+/// A saved peer that is offline must stay in `peers.json`.
+///
+/// Every save used to rewrite the file from the peers connected at that
+/// moment, so a peer that was down when the node started was erased as soon
+/// as the startup reconnect finished: never dialed again, and under
+/// `--no-tofu` no longer admitted either.
+#[tokio::test]
+async fn offline_saved_peer_is_kept_in_the_peers_file() {
+    use infermesh_net::peers_file::{PeersFile, SavedPeer};
+
+    init_crypto();
+    let dir = tempfile::tempdir().unwrap();
+    let peers_path = PeersFile::default_path(dir.path());
+
+    // A saved peer nobody is listening for.
+    let offline_key = NodeIdentity::generate().public_key_bytes();
+    let mut file = PeersFile::default();
+    file.add_peer(SavedPeer {
+        addr: "127.0.0.1:1".parse().unwrap(),
+        public_key: offline_key,
+        node_name: "offline".into(),
+    });
+    file.save(&peers_path).await.unwrap();
+
+    let mesh = Arc::new(make_mesh_in("node", dir.path(), false).await);
+    Arc::clone(&mesh)
+        .reconnect_saved_peers(std::time::Duration::from_millis(150))
+        .await;
+    assert_eq!(mesh.peer_count().await, 0, "the dial cannot have succeeded");
+
+    let after = PeersFile::load(&peers_path).await.unwrap();
+    assert!(
+        after.peers.iter().any(|p| p.public_key == offline_key),
+        "a failed reconnect must not erase the saved peer"
+    );
+
+    // Another peer connecting causes a save. That must add the new peer
+    // without dropping the one that is still offline.
+    let other = Arc::new(make_mesh("other").await);
+    let other_key = other.identity().public_key_bytes();
+    let invite = InviteData::new(other.local_addr(), other_key);
+    let listener = Arc::clone(&other);
+    tokio::spawn(async move {
+        listener.accept_connections().await;
+    });
+    mesh.connect_to_peer(&invite).await.unwrap();
+
+    let after = PeersFile::load(&peers_path).await.unwrap();
+    assert!(after.peers.iter().any(|p| p.public_key == other_key));
+    assert!(
+        after.peers.iter().any(|p| p.public_key == offline_key),
+        "saving a newly connected peer must not erase an offline one"
+    );
+    assert!(mesh.is_key_trusted(&offline_key));
+}
+
+/// A saved peer that was unreachable at startup is connected by a later
+/// retry once it is up, without it having to dial in.
+#[tokio::test]
+async fn retry_connects_a_saved_peer_that_came_up_later() {
+    use infermesh_net::peers_file::{PeersFile, SavedPeer};
+
+    init_crypto();
+    let dir = tempfile::tempdir().unwrap();
+    let peers_path = PeersFile::default_path(dir.path());
+
+    // The peer exists but is not accepting connections yet.
+    let late = Arc::new(make_mesh("late").await);
+    let late_key = late.identity().public_key_bytes();
+    let mut file = PeersFile::default();
+    file.add_peer(SavedPeer {
+        addr: late.local_addr(),
+        public_key: late_key,
+        node_name: "late".into(),
+    });
+    file.save(&peers_path).await.unwrap();
+
+    let mesh = Arc::new(make_mesh_in("node", dir.path(), false).await);
+    Arc::clone(&mesh)
+        .reconnect_saved_peers(std::time::Duration::from_millis(200))
+        .await;
+    assert_eq!(mesh.peer_count().await, 0);
+
+    // It comes up. The next retry cycle finds it in the file and connects.
+    let listener = Arc::clone(&late);
+    tokio::spawn(async move {
+        listener.accept_connections().await;
+    });
+    Arc::clone(&mesh)
+        .retry_saved_peers(std::time::Duration::from_secs(5))
+        .await;
+
+    assert_eq!(mesh.peer_count().await, 1);
+    assert_eq!(mesh.connected_peers().await[0].node_name, "late");
+}

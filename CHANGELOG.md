@@ -86,6 +86,9 @@ All notable changes to InferMesh are documented here.
 
 ### Fixed
 
+- A saved peer that was offline is no longer forgotten. Every write of `peers.json` rebuilt the file from the peers connected at that moment, so a peer that was down when the node started was erased as soon as the startup reconnect gave up, about ten seconds in. The same happened to any offline peer whenever another peer connected, and at shutdown. The peer was then never dialed again, and under `--no-tofu` it was no longer admitted when it came back and dialed in. Saves now add connected peers to the file and keep what is there; an entry leaves only when the peer is removed with `infermesh peers remove` or `DELETE /v1/peers/{fingerprint}`.
+- A saved peer that is down is redialed until it answers. The health monitor made one reconnect attempt when a connection dropped and logged that it would retry on the next cycle, but nothing did: a peer that stayed down past that one attempt, or that was unreachable at startup, only returned if it happened to dial this node. The monitor now dials every saved peer that is not connected on each 30-second cycle. The first failure is logged as a warning and later ones at debug level, so a machine that is switched off does not fill the log.
+
 - The container image can write to its data volume. The Dockerfile declared `/home/infermesh/.infermesh` a volume without creating it, so Docker created the mount point owned by root, and the daemon, which runs as an unprivileged user, exited on first start with "failed to save identity: Permission denied". The directory is now created in the image, owned by the service user and mode 0700, before it is declared a volume. A bind-mounted host directory still has to be writable by uid 10001.
 - A peer that restarts is usable again as soon as it reconnects. When it dialed back in, a node still holding its old, closed connection kept that entry and ignored the new one until its health monitor next swept, so the returning peer stayed unusable from that node for up to 30 seconds after it was back.
 - A peer whose connection has closed stops being listed and routed to as soon as the connection is known to be dead, instead of when the health monitor's periodic sweep removes it. After a peer died without closing, its models stayed in `/v1/models` and `/v1/status`, and it stayed the first routing candidate, for up to 30 seconds past the point QUIC had given up on it; each request in that window failed against the dead connection.
@@ -142,7 +145,7 @@ All notable changes to InferMesh are documented here.
 
 ## [0.1.0]
 
-The initial release, developed across five phases.
+The initial version, developed across five phases. It was never published as a tagged release; `0.1.0` is the version the workspace has carried since.
 
 ### Added
 

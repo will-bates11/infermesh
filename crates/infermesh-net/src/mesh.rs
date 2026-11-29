@@ -557,6 +557,39 @@ async fn handle_punch_hint(
     Ok(())
 }
 
+/// Record every connected peer in `peers.json`, keeping the entries already
+/// there.
+///
+/// The file is the list of peers to dial again, so a peer stays in it while
+/// it is offline: that is exactly when the entry is needed. Writing only the
+/// connected set would forget a peer for being down at the moment something
+/// else caused a save, and under `--no-tofu` forgetting a peer also locks it
+/// out. An entry leaves the file only when the operator removes the peer.
+///
+/// The read and the write happen under `lock` so two saves cannot interleave.
+/// A file that cannot be read is left alone rather than replaced: overwriting
+/// it would turn a transient read error into the loss of every saved peer.
+async fn persist_connected_peers(path: &std::path::Path, connected: &PeerTable, lock: &Mutex<()>) {
+    let _guard = lock.lock().await;
+    let mut file = match PeersFile::load(path).await {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot read peers file; not saving peers");
+            return;
+        }
+    };
+    for peer in connected.values() {
+        file.add_peer(SavedPeer {
+            addr: peer.addr,
+            public_key: peer.public_key,
+            node_name: peer.capabilities.node_name.clone(),
+        });
+    }
+    if let Err(e) = file.save(path).await {
+        tracing::error!(error = %e, "failed to save peers");
+    }
+}
+
 /// Owns the state needed to write peers.json. Lives inside an Arc so the
 /// debounce task can be spawned without borrowing the parent Mesh.
 struct PeersFileSaver {
@@ -573,18 +606,7 @@ impl PeersFileSaver {
         };
         let path = PeersFile::default_path(data_dir);
         let snapshot = Arc::clone(&*self.peers.read().await);
-        let mut file = PeersFile::default();
-        for peer in snapshot.values() {
-            file.add_peer(SavedPeer {
-                addr: peer.addr,
-                public_key: peer.public_key,
-                node_name: peer.capabilities.node_name.clone(),
-            });
-        }
-        let _guard = self.file_lock.lock().await;
-        if let Err(e) = file.save(&path).await {
-            tracing::error!(error = %e, "failed to save peers");
-        }
+        persist_connected_peers(&path, &snapshot, &self.file_lock).await;
     }
 
     fn request_save(self: &Arc<Self>) {
@@ -2092,23 +2114,9 @@ impl Mesh {
         };
         let path = PeersFile::default_path(data_dir);
         let snapshot = self.peers_snapshot().await;
-        let mut file = PeersFile::default();
-        for peer in snapshot.values() {
-            file.add_peer(SavedPeer {
-                addr: peer.addr,
-                public_key: peer.public_key,
-                node_name: peer.capabilities.node_name.clone(),
-            });
-        }
-        let _guard = self.peers_file_lock.lock().await;
-        if let Err(e) = file.save(&path).await {
-            tracing::error!(error = %e, "failed to save peers");
-        }
+        persist_connected_peers(&path, &snapshot, &self.peers_file_lock).await;
     }
 
-    /// Reconnect to all saved peers in parallel, with a per-peer timeout.
-    /// Skips peers that are already connected. Saves the peers file once
-    /// after all reconnects complete rather than on every attempt.
     /// Admit every saved peer's key, without dialing anyone.
     ///
     /// Separate from [`Mesh::reconnect_saved_peers`] so a caller can do this
@@ -2139,7 +2147,27 @@ impl Mesh {
         file.peers
     }
 
+    /// Reconnect to all saved peers in parallel, with a per-peer timeout.
+    /// Skips peers that are already connected. A peer that cannot be reached
+    /// stays in the peers file and is dialed again by the health monitor.
     pub async fn reconnect_saved_peers(self: Arc<Self>, peer_timeout: Duration) {
+        self.dial_saved_peers(peer_timeout, true).await;
+    }
+
+    /// Dial the saved peers that are not connected right now, as a periodic
+    /// retry rather than at startup.
+    ///
+    /// This is what brings back a peer that was down for longer than one
+    /// reconnect attempt: without it, a peer that was off when this node
+    /// started, or that stayed down past the first redial, would only return
+    /// if it happened to dial this node. Failures are logged at debug level,
+    /// since a machine that is simply switched off would otherwise produce a
+    /// warning on every cycle.
+    pub async fn retry_saved_peers(self: Arc<Self>, peer_timeout: Duration) {
+        self.dial_saved_peers(peer_timeout, false).await;
+    }
+
+    async fn dial_saved_peers(self: Arc<Self>, peer_timeout: Duration, first_attempt: bool) {
         // Trusts the saved keys first, so the server verifier admits these
         // peers before any outbound connection is attempted. Harmless when
         // the caller has already done it.
@@ -2172,7 +2200,11 @@ impl Mesh {
             return;
         }
 
-        tracing::info!(count = to_reconnect.len(), "reconnecting to saved peers");
+        if first_attempt {
+            tracing::info!(count = to_reconnect.len(), "reconnecting to saved peers");
+        } else {
+            tracing::debug!(count = to_reconnect.len(), "retrying saved peers");
+        }
 
         let mut set: JoinSet<(String, SocketAddr, Result<(), transport::TransportError>)> =
             JoinSet::new();
@@ -2211,7 +2243,11 @@ impl Mesh {
                     crate::prom::RECONNECT_ATTEMPTS_TOTAL
                         .with_label_values(&["failure"])
                         .inc();
-                    tracing::warn!(peer = %name, addr = %addr, error = %e, "failed to reconnect");
+                    if first_attempt {
+                        tracing::warn!(peer = %name, addr = %addr, error = %e, "failed to reconnect; will keep retrying");
+                    } else {
+                        tracing::debug!(peer = %name, addr = %addr, error = %e, "saved peer still unreachable");
+                    }
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "reconnect task panicked");
