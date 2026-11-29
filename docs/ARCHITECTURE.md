@@ -10,7 +10,7 @@ InferMesh is a peer-to-peer system where each node runs:
 
 1. **HTTP Proxy**: An axum web server exposing the OpenAI-compatible API
 2. **QUIC Mesh Listener**: A Quinn QUIC endpoint for peer-to-peer communication
-3. **Health Monitor**: A background task that detects and removes dead peers
+3. **Health Monitor**: A background task that detects dead peers, drops them from the active set, and keeps redialing every saved peer that is not connected
 
 ```
                     ┌──────────────────────────────────────────────┐
@@ -54,8 +54,10 @@ Shared types and client code with no networking logic.
 | `translate.rs` | Conversion functions between OpenAI and Ollama formats |
 | `ollama_client.rs` | HTTP client wrapping Ollama's REST API |
 | `capability.rs` | `CapabilityMessage`: what a node advertises to peers |
-| `peer_types.rs` | `PeerInfo`, `PeerStatus` enums |
+| `peer_types.rs` | `PeerInfo` struct, `PeerStatus` enum |
 | `config.rs` | TOML configuration structures |
+| `backend.rs`, `backend_ollama.rs`, `backend_openai.rs` | The `Backend` trait the proxy and relay serve from, and its Ollama and OpenAI-compatible implementations |
+| `trust.rs` | Per-peer trust policy (`trust.toml`) and the per-peer rate limiter |
 
 ### `infermesh-crypto`
 
@@ -65,7 +67,8 @@ Cryptographic primitives. No network I/O.
 |--------|---------|
 | `identity.rs` | Ed25519 keypair generation, loading, saving, fingerprinting |
 | `certs.rs` | Self-signed X.509 certificate generation from Ed25519 keys |
-| `invite.rs` | Invite code encoding/decoding (base58 over IP + port + pubkey) |
+| `invite.rs` | Invite code encoding/decoding (`mesh3-` / `mesh3r-` prefix, base58 over address family + IP + port + pubkey + expiry + checksum; older formats still decode) |
+| `provenance.rs` | Signing and verifying the originator of a relayed request |
 
 ### `infermesh-net`
 
@@ -80,6 +83,10 @@ All peer-to-peer networking logic.
 | `metrics.rs` | `PeerMetrics`: atomic counters, EMA latency, scoring algorithm |
 | `peers_file.rs` | Persistent peer storage (`peers.json`) |
 | `health.rs` | Background health monitor loop |
+| `directory.rs` | Rendezvous directory: register, look up, and broker hole punches |
+| `lan.rs` | mDNS discovery of peers on the local network |
+| `routing_log.rs` | Recent routing decisions shown in `/v1/status` |
+| `prom.rs` | Prometheus metrics for the mesh side |
 
 ### `infermesh-cli`
 
@@ -91,8 +98,18 @@ The binary crate: CLI commands and HTTP handlers.
 | `proxy.rs` | axum `Router` setup, `AppState` |
 | `handlers/chat_completions.rs` | `/v1/chat/completions`: local + mesh routing with retry |
 | `handlers/completions.rs` | `/v1/completions`: same pattern |
-| `handlers/models.rs` | `/v1/models`: aggregates local + mesh models |
-| `handlers/status.rs` | `/v1/status`: mesh state and metrics |
+| `handlers/models.rs` | `/v1/models`: aggregates local models, models direct peers serve (`mesh:<node>`), and models reachable only through a forward (`via:<node>`) |
+| `handlers/status.rs` | `/v1/status`: mesh state and metrics, reduced for inference-scoped keys |
+| `handlers/embeddings.rs` | `/v1/embeddings`: local first, then mesh |
+| `handlers/pull.rs`, `peers.rs`, `invite.rs`, `trust.rs` | Management routes (admin scope) |
+| `handlers/metrics.rs`, `prom_metrics.rs` | `/metrics` |
+| `handlers/dashboard/` | The web console and its static assets |
+| `handlers/common.rs` | Shared error mapping for local and relay failures |
+| `auth.rs` | API keys, scopes, per-key quotas and usage |
+| `daemon.rs` | `daemon.json` record and the `daemon.lock` single-instance lock |
+| `shutdown.rs` | Graceful shutdown of in-flight streams |
+| `model_listing.rs` | `infermesh models` output |
+| `self_update.rs` | `infermesh self-update` |
 
 ---
 
@@ -109,25 +126,46 @@ Generate Ed25519 keypair (ed25519-dalek)
 ### 2. Node Startup (`infermesh start`)
 
 ```
-Load identity from disk
+Load config and identity from disk
+Take the daemon.lock for the data directory (refuse to start if held)
+Build the inference backend and list its models
+Validate peers.json (a damaged file stops startup), load trust.toml
 Create self-signed TLS certificate from Ed25519 key (rcgen)
 Configure QUIC server with:
   - Mutual TLS (TrustedClientsVerifier: admits trusted keys, or any key while TOFU is on)
   - ALPN: "infermesh/1"
   - Keep-alive: 2s pings, 10s idle timeout
 Bind QUIC endpoint on mesh-port
-Load saved peers from peers.json
-Attempt reconnection to each saved peer
+Trust the keys of saved peers; dial them in the background
 Start accept_connections loop (background)
 Start health_monitor loop (background, 30s interval)
-Query Ollama for local models → update capabilities
+Start capability refresh loop (background, 30s) and trust.toml reload loop (3s)
 Start axum HTTP server on port
+Write daemon.json
+```
+
+Dialing saved peers does not hold up the HTTP server: the node serves local
+models from the moment it starts.
+
+### Shutdown
+
+On Ctrl-C or SIGTERM the node stops taking new work and lets work in progress
+finish:
+
+```
+Advertise accepting_requests = false to every peer; refuse new relay streams
+Stop accepting HTTP connections
+Wait up to [timeouts] shutdown_drain_secs (default 30; 0 skips the wait)
+  for HTTP responses and relays already in flight
+At the deadline, or on a second signal: end each remaining SSE stream with
+  an "event: error" frame of type server_shutdown
+Save peers.json, remove daemon.json, release daemon.lock
 ```
 
 ### 3. Peer Connection (outbound via invite)
 
 ```
-Decode invite → (addr, public_key)
+Decode invite → (addr, public_key); a mesh3r- invite first looks the target's address up at the rendezvous
 Build client TLS config with PeerKeyVerifier (pins expected public key)
 QUIC connect to addr
 Open bidirectional stream → exchange CapabilityMessage JSON
@@ -139,14 +177,17 @@ Save peers.json
 
 ```
 Accept QUIC connection
-First bidirectional stream → handle capability exchange
+Each bidirectional stream is classified by the "kind" in its first JSON line
+(capability, relay, directory, punch_hint); unknown kinds are rejected
+capability → capability exchange
   Extract peer's Ed25519 public key from their TLS certificate
   Exchange CapabilityMessage JSON
-  Store ConnectedPeer in peers map
-Subsequent streams → relay requests
+  First one on a connection stores ConnectedPeer in peers map;
+  later ones refresh the peer's capabilities without resetting its metrics
+relay → relay request
   Read RelayHeader (JSON line)
   Read request body
-  Forward to local Ollama
+  Forward to the local backend
   Stream response back on QUIC stream
 ```
 
@@ -163,11 +204,20 @@ Client → Server:
   FIN (close send direction)
 
 Server → Client:
-  NDJSON response (newline-delimited JSON objects from Ollama)
+  NDJSON response (newline-delimited JSON objects from Ollama);
+  an embed response is a single JSON object
   FIN (close send direction)
+
+On failure, Server → Client:
+  Stream reset with a code: 1 denied by trust policy, 2 rate limited,
+  3 backend failed or node shutting down, 4 malformed request
 ```
 
-Header fields beyond `method` and `stream` carry request provenance and the
+The caller maps those codes to `403`, `429`, `502` and `502`.
+
+Besides `method` and `stream`, the header carries `kind` (the stream
+discriminator, `"relay"`) and an optional `request_id` for tracing a request
+across nodes. The remaining fields carry request provenance and the
 forwarding budget. All of them are optional on the wire, so a peer running an
 older build still interoperates (its requests are simply judged as coming from
 the peer on the connection, and are never forwarded onward):
@@ -184,6 +234,9 @@ Supported methods:
 - `"chat"` → forwarded to Ollama's `/api/chat`
 - `"generate"` → forwarded to Ollama's `/api/generate`
 - `"embed"` → forwarded to Ollama's `/api/embed` (embeddings fall back to mesh peers when the model is not available locally)
+- `"pull"` → asks the peer's backend to download a model and streams its progress back. Gated by the same trust check as inference, and never forwarded onward: a pull reaches direct peers only
+
+The paths above are for the Ollama backend. A node configured with an OpenAI-compatible backend serves the same relay methods through the `Backend` trait; the relay wire format stays Ollama-shaped either way.
 
 For streaming requests, the relay handler sends the response body incrementally as Ollama produces it: true end-to-end streaming with no buffering.
 
@@ -217,7 +270,7 @@ Capability messages carry a `reachable` list alongside the peer's own models:
 the models that peer can reach through *its* peers, with a hop count. A node
 merges those into its routing table so it can pick an indirect target, ordered
 after all direct candidates and then by hop count and routing score. Entries
-at or beyond the hop budget are dropped rather than advertised, so the
+beyond the hop budget are dropped rather than advertised, so the
 catalogue never suggests a route the budget cannot actually traverse.
 
 Capability updates are re-broadcast whenever the advertised set changes, which
@@ -234,6 +287,17 @@ peer for its own model and be told that peer's backend had failed. The
 recipient is excluded from the walk rather than filtered out of the result, so
 a next-best route through some other peer is still advertised.
 
+The advertisement is also filtered by the trust policy. A peer is told only
+about the models, reachable entries and loaded models it is allowed to use, and
+a peer allowed nothing is sent an empty catalogue marked as not accepting
+requests. A change to `trust.toml` re-broadcasts. This keeps the catalogue
+honest; the check at request time remains the control.
+
+Peers whose connection has closed, or that advertise that they are not
+accepting requests (shutting down, or granting this node nothing), are left
+out of routing, of the model listings, and of what this node advertises
+onward.
+
 ---
 
 ## Routing Algorithm
@@ -244,14 +308,17 @@ a next-best route through some other peer is still advertised.
 Client Request
     │
     ▼
-Try Local Ollama
+Try local backend
     │
     ├── Success → Return response
+    ├── Fails with anything but "model not found" (404) or
+    │   "backend unreachable" (502) → Return that error
     │
     ▼
 Query Mesh for model (direct peers, then peers reachable via a forward)
     │
-    ├── No peers → Return 404
+    ├── No peers → Return 404 if the local backend lacked the model,
+    │              otherwise the local error
     │
     ▼
 Sort peers by score (ascending); indirect candidates follow direct ones
@@ -281,7 +348,7 @@ Each peer maintains atomic metrics:
 | `consecutive_failures` | counter | +1 on each failure, reset to 0 on success |
 
 Score formula (lower = better). The multipliers are the default
-`ScoreWeights` and are configurable per node via the `[mesh]` config:
+`ScoreWeights` and are configurable per node via `[mesh.routing]` in the config:
 
 ```
 score = avg_latency_ms
@@ -312,7 +379,9 @@ metrics, because they depend on which model was asked for:
 
 Both are skipped entirely for a peer that reports no residency at all, which
 covers every OpenAI-compatible backend and every node predating the field.
-Silence means "cannot say", never "no GPU".
+Silence means "cannot say", never "no GPU". They apply to peers that serve
+the model themselves; a peer that would forward the request is not charged
+them, since its own residency says nothing about the node behind it.
 
 This means:
 - **Fast peers** with low latency are preferred
@@ -333,14 +402,16 @@ never be chosen, never gain a measurement, and stay frozen out for the life of
 the connection.
 
 So an unmeasured peer is ranked at the **median** of the peers that do have
-measurements, computed across the candidate set for that request. It beats the
+measurements, computed for that request within the direct candidates and,
+separately, within the indirect ones. It beats the
 worse half, which earns it a sample quickly, without displacing peers already
 known to be good. Its residency penalties still apply on top, which is the
 point: residency is known from the advertisement before the peer has served
 anything, so a cold CPU-only peer that just connected does not look identical
 to a warm one with a GPU.
 
-When no candidate has any measurements they all tie, and the shuffle that
+When no candidate has any measurements they tie apart from any residency
+penalties, and the shuffle that
 precedes the sort decides the order.
 
 ---
@@ -354,8 +425,8 @@ InferMesh is designed for **trusted networks**: machines that you own or trust. 
 - **Eavesdropping**: All mesh traffic is encrypted (QUIC/TLS 1.3)
 - **MITM**: Invite codes pin the peer's public key; connections are rejected if the key doesn't match
 - **Impersonation**: Mutual TLS ensures both sides authenticate with their Ed25519 identity
-- **Unauthorized HTTP API access**: Optional Bearer API-key auth (`[auth] api_key` in `infermesh.toml`, enforced by the proxy's auth middleware) gates all `/v1/*` requests when configured
-- **Peer authorization / DoS from mesh peers**: A per-peer trust policy (`trust.toml`, `infermesh trust`) restricts which models a peer may relay, and a per-peer token-bucket rate limiter caps request rate; both are enforced on the relay path and the limiter's consumed-token state is snapshotted across restarts
+- **Unauthorized HTTP API access**: Optional Bearer API-key auth (`[auth] api_key`, or named `[[auth.keys]]`, in `infermesh.toml`, enforced by the proxy's auth middleware) gates all `/v1/*` requests when configured. Named keys are scoped: `inference` by default, which covers completions, embeddings, the model list and a reduced `/v1/status`; `admin` for the management routes (invites, peers, trust, model pulls) and `/metrics`. The single `api_key` is always admin. A key without the scope gets `403`
+- **Peer authorization / DoS from mesh peers**: A per-peer trust policy (`trust.toml`, `infermesh trust`) restricts which models a peer may relay, and a per-peer token-bucket rate limiter caps request rate; both are enforced on the relay path, the same policy filters what each peer is told this node offers, and the limiter's consumed-token state is snapshotted across restarts
 
 Not currently protected against:
 - Malicious peers sending harmful responses (content is relayed verbatim; no response validation)
@@ -393,7 +464,7 @@ All persistent state lives in the data directory (`~/.infermesh/` by default):
 ~/.infermesh/
 ├── identity.key       # Raw 32-byte Ed25519 secret key (owner-only permissions)
 ├── peers.json         # Saved peer connections
-├── infermesh.toml       # Optional daemon config ([proxy], [ollama], [backend], [auth], [cors], [mesh])
+├── infermesh.toml       # Optional daemon config ([proxy], [ollama], [backend], [auth], [cors], [mesh], [timeouts], [metrics])
 ├── trust.toml         # Optional per-peer authorization policy (infermesh trust)
 ├── rate_limiter.json  # Snapshotted per-peer rate-limiter state (survives restart)
 ├── daemon.json        # Where the running daemon is listening (written by start/proxy)
@@ -403,7 +474,7 @@ All persistent state lives in the data directory (`~/.infermesh/` by default):
 
 ### `identity.key`
 
-Raw binary file containing the 32-byte Ed25519 secret key. The public key is derived from this at load time. No encryption at rest (the file permissions should be restricted).
+Raw binary file containing the 32-byte Ed25519 secret key. The public key is derived from this at load time. No encryption at rest. The file is created owner-only (mode 0600 on Unix, an owner-only ACL on Windows).
 
 ### `peers.json`
 
@@ -419,7 +490,7 @@ Raw binary file containing the 32-byte Ed25519 secret key. The public key is der
 }
 ```
 
-Updated after every peer connect/disconnect. Loaded at startup for auto-reconnection.
+A peer is added when it connects, and stays while it is offline so that it is dialed again: at startup, and by the health monitor every 30 seconds until it answers. An entry leaves the file only when the operator removes the peer (`infermesh peers remove`, `DELETE /v1/peers/{fingerprint}`).
 
 ### `daemon.json`
 
@@ -441,16 +512,25 @@ create` reads so an invite names the port actually in use. It is `null` for
 Written by `infermesh start` and `infermesh proxy` once the HTTP listener has
 bound, and removed on clean shutdown. It exists so the read-only commands can
 resolve *which* daemon a data directory belongs to: `infermesh --data-dir <dir>
-status` and `infermesh --data-dir <dir> models` query the address recorded here
+status` and `infermesh --data-dir <dir> models` (and likewise `models pull`,
+`peers add` and `health`) query the address recorded here
 rather than assuming `127.0.0.1:8080`. Without it, running several nodes on one
 host meant those commands answered about whichever node held the default port.
 
 A daemon only removes the record if the pid in it is its own.
 
+An explicit `--host`/`--port` still wins. When either is given the address is
+the operator's, so the recorded node name, pid and backend URL are dropped
+rather than attached to an endpoint that may well be a different node.
+
+A daemon that is killed outright leaves the file behind. Readers treat it as a
+hint, not a fact: a connection failure against a recorded address says the
+record may be stale and names the pid that wrote it.
+
 ### `daemon.lock`
 
 A data directory hosts one daemon at a time. `infermesh start` and `infermesh
-proxy` take an exclusive advisory lock on this file before binding a port or
+proxy` (when the data directory exists) take an exclusive advisory lock on this file before binding a port or
 writing any state, and hold it until they exit. A second daemon pointed at the
 same directory is refused, with the node name, pid and address of the one that
 is running:
@@ -473,14 +553,6 @@ start, and a recycled pid is never mistaken for a live daemon. The file is
 empty and can be deleted when no daemon is running. To run several nodes on one
 machine, give each its own `--data-dir`.
 
-An explicit `--host`/`--port` still wins. When either is given the address is
-the operator's, so the recorded node name, pid and backend URL are dropped
-rather than attached to an endpoint that may well be a different node.
-
-A daemon that is killed outright leaves the file behind. Readers treat it as a
-hint, not a fact: a connection failure against a recorded address says the
-record may be stale and names the pid that wrote it.
-
 ---
 
 ## Dependencies
@@ -489,11 +561,11 @@ record may be stale and names the pid that wrote it.
 |----------|-------|---------|---------|
 | Runtime | tokio | 1.x | Async runtime |
 | HTTP Server | axum | 0.8 | REST API framework |
-| HTTP Client | reqwest | 0.12 | Ollama API client |
+| HTTP Client | reqwest | 0.13 | Ollama API client |
 | QUIC | quinn | 0.11 | QUIC transport |
 | TLS | rustls | 0.23 | TLS implementation (ring backend) |
-| Certificates | rcgen | 0.13 | X.509 certificate generation |
-| Crypto | ed25519-dalek | 2.x | Ed25519 signatures |
+| Certificates | rcgen | 0.14 | X.509 certificate generation |
+| Crypto | ed25519-dalek | 3.x | Ed25519 signatures |
 | Encoding | bs58 | 0.5 | Base58 for invite codes |
 | Serialization | serde + serde_json | 1.x | JSON serialization |
 | CLI | clap | 4.x | Command-line parsing |

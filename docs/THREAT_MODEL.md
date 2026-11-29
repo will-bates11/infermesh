@@ -10,7 +10,7 @@ InferMesh is designed for **trusted groups of users who want to share GPU resour
 
 1. **Peer identity verification** - You connect only to the specific peer you invited.
 2. **Encrypted transit** - All mesh traffic is encrypted in transit.
-3. **Explicit allowlisting** - No peer can join your mesh without your explicit action.
+3. **Explicit allowlisting** - With `--no-tofu`, no peer can join your mesh without your explicit action. The default trust-on-first-use mode is open to any node that can reach the mesh port; see [Peer Allowlist](#peer-allowlist).
 4. **Optional API authentication** - The HTTP API can require a Bearer token.
 
 ---
@@ -26,7 +26,7 @@ All peer-to-peer communication uses **QUIC with mutual TLS (mTLS)**:
 
 The ALPN protocol identifier is `infermesh/1`. Connections using a different ALPN are rejected.
 
-Every QUIC stream's first JSON line carries an explicit `kind` discriminator (`"relay"` or `"capability"`) so the receiver dispatches on the declared type rather than guessing from the field set. Legacy peers that predate the discriminator are still accepted via structural detection; unknown `kind` values are rejected outright so a future protocol change cannot be silently downgraded.
+Every QUIC stream's first JSON line carries an explicit `kind` discriminator (`"relay"`, `"capability"`, `"directory"`, or `"punch_hint"`) so the receiver dispatches on the declared type rather than guessing from the field set. Legacy peers that predate the discriminator are still accepted via structural detection; unknown `kind` values are rejected outright so a future protocol change cannot be silently downgraded.
 
 ---
 
@@ -35,11 +35,11 @@ Every QUIC stream's first JSON line carries an explicit `kind` discriminator (`"
 Every node has a permanent Ed25519 identity:
 
 - `infermesh init` generates a fresh 32-byte Ed25519 signing key.
-- The public key (32 bytes) is the node's identity. Its fingerprint (first 8 bytes, base58-encoded) is displayed by `infermesh init` and `infermesh status`.
+- The public key (32 bytes) is the node's identity. Its fingerprint (first 8 bytes, base58-encoded) is displayed by `infermesh init` and in the startup output of `infermesh start`.
 - The public key is embedded in invite codes so connecting nodes know exactly who they are connecting to.
 - If the connecting node's certificate does not match the expected public key, the connection is dropped before any data is exchanged.
 
-**Key rotation** is not currently supported. A new identity requires `infermesh init` in a fresh data directory and re-establishing connections with all peers.
+**Key rotation** is manual. `infermesh init --rotate --yes` replaces the identity in place and keeps the previous key as `identity.key.bak`. There is no rotation protocol: the new key is a new identity, so every peer has to re-add the node, and any trust grants naming the old key no longer apply.
 
 ---
 
@@ -48,10 +48,10 @@ Every node has a permanent Ed25519 identity:
 InferMesh enforces an **explicit peer allowlist**:
 
 - When a node starts, its allowlist is empty.
-- A peer is added to the allowlist only when you explicitly connect to it via `infermesh start --connect <invite>` or `infermesh invite accept <invite>`.
-- On reconnect, only previously-saved peers (whose keys are in `~/.infermesh/peers.json`) are trusted.
-- By default the node runs in **trust-on-first-use (TOFU) mode**: any peer presenting a valid Ed25519 cert is admitted whenever its key is not already trusted. This window exists so a fresh node can accept inbound connections from invited peers. Each TOFU admission is logged at WARN with the peer's fingerprint.
-- Pass `--no-tofu` to `infermesh start` to lock the node down. With TOFU disabled, only keys already in `peers.json` (or added via `--connect`) are accepted; new invites cannot be redeemed by an inbound connection until you restart without `--no-tofu`.
+- A peer is added to the allowlist when you connect to it (`infermesh start --connect <invite>`, `infermesh peers add <invite>`, `POST /v1/peers`, `--lan-discovery`, or a rendezvous invite), or, in the default TOFU mode described below, when it connects to you. `infermesh invite accept <invite>` only tests an invite and saves nothing.
+- On restart, the peers saved in `~/.infermesh/peers.json` are trusted again. A saved peer stays in that file while it is offline; it leaves only when you remove it (`infermesh peers remove`).
+- By default the node runs in **trust-on-first-use (TOFU) mode**: any peer presenting a valid Ed25519 cert is admitted whenever its key is not already trusted. This window exists so a fresh node can accept inbound connections from invited peers. The invite is not a credential the issuer checks: it only tells the redeemer where to dial and which key to expect, so in this mode any node that can reach the mesh port can join, invited or not. Each TOFU admission is logged at WARN with the peer's fingerprint.
+- Pass `--no-tofu` to `infermesh start` to lock the node down. With TOFU disabled, only keys already in `peers.json` (or added by an outbound connection this node makes, such as `--connect` or `peers add`) are accepted; new invites cannot be redeemed by an inbound connection until you restart without `--no-tofu`. One exception: a node started with `--rendezvous` admits a key that its rendezvous introduces for a hole punch, for a 30-second window, even under `--no-tofu`. The rendezvous is therefore trusted to introduce peers.
 
 > **Recommended posture:** Start fresh without `--no-tofu` to bootstrap, exchange invites with all intended peers, then restart with `--no-tofu` once the mesh is stable.
 
@@ -155,7 +155,9 @@ What this does and does not give you:
   connecting at all is the allowlist's job (`--no-tofu`).
 - **Models reachable through this node are filtered by this node's policy
   only.** A model two hops away is also subject to the policy of the node
-  that serves it, which sees the request as coming from the node in between.
+  that serves it, which judges the request against its signed originator
+  (the node the request started from), not against the node in between. See
+  [Relay Provenance](#relay-provenance).
 
 ---
 
@@ -211,7 +213,7 @@ Invite codes are short-lived, self-describing codes (replayable until they expir
 - An expiry timestamp (default: **1 hour** from creation; configurable with `--expires-hours`).
 - An XOR checksum byte for typo detection.
 
-Format: `mesh3-<base58(4-byte IP + 2-byte port + 32-byte pubkey + 8-byte expiry + 1-byte checksum)>` (rendezvous-brokered invites use the `mesh3r-` prefix; the checksum covers the prefix so a flipped one is rejected). Legacy `mesh2-` codes are still accepted on decode.
+Format: `mesh3-<base58(1-byte address family + 4- or 16-byte IP + 2-byte port + 32-byte pubkey + 8-byte expiry + 1-byte checksum)>` (rendezvous-brokered invites use the `mesh3r-` prefix; the checksum covers the prefix so a flipped one is rejected). Legacy `mesh2-` codes are still accepted on decode, as are `mesh-` and unprefixed codes from the earliest builds, which carry no expiry or checksum.
 
 **Security properties:**
 - An invite code that has expired is rejected on decode.
@@ -289,7 +291,7 @@ An authenticated scrape goes through the same middleware as any other request, s
 
 InferMesh serves everything from one listener, so before this setting existed an operator could not close the gap at all. There is still no separate metrics bind address; if you need `/metrics` on a different interface from the API, firewall the port.
 
-**Constant-time comparison:** The Bearer token check uses `subtle::ConstantTimeEq` so the comparison time does not leak the secret length or content through timing side channels.
+**Constant-time comparison:** The Bearer token check uses `subtle::ConstantTimeEq` so the comparison time does not leak the secret's content through timing side channels. Key length is not hidden: keys of different lengths are rejected without a constant-time pass. Keys are held and compared as configured, not hashed.
 
 **Request body limit:** The HTTP server caps request bodies at 32 MiB (the same as the relay stream cap). Larger requests receive `413 Payload Too Large`.
 
@@ -299,7 +301,7 @@ InferMesh serves everything from one listener, so before this setting existed an
 
 - **Peer impersonation:** A node without the correct private key cannot impersonate a trusted peer.
 - **Man-in-the-middle on mesh traffic:** All mesh traffic is encrypted with QUIC/TLS. A passive observer cannot read request or response content.
-- **Unauthorized peer joining:** Without an invite code, an external node cannot join the mesh.
+- **Unauthorized peer joining:** With `--no-tofu`, a node whose key is not already trusted cannot join. In the default TOFU mode this is *not* protected: any node that can reach the mesh port is admitted, and the invite is not a credential. What such a node may then use is still bounded by the trust policy.
 - **Prompt content privacy:** Inference requests relayed over the mesh are encrypted in transit. The node that runs the inference sees the plaintext, as does any node that forwards the request, but the network path does not.
 - **Trust laundering across a forward:** A peer you have revoked or restricted cannot regain access by routing its request through a node you still trust. Trust decisions are made against the request's signed originator, not against whoever delivered it.
 
