@@ -48,7 +48,7 @@ A node shared by several people defines named keys with `[[auth.keys]]`. Every k
 
 | Scope | Routes |
 |-------|--------|
-| `inference` | `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `GET /v1/models`, and a reduced [`GET /v1/status`](#get-v1status) |
+| `inference` | `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `GET /v1/models`, `GET /v1/models/{model}`, and a reduced [`GET /v1/status`](#get-v1status) |
 | `admin` | Everything above, plus the management routes: `POST /v1/invite`, `POST /v1/peers`, `DELETE /v1/peers/{fingerprint}`, `GET` and `POST /v1/trust`, `POST /v1/models/pull`, the full `GET /v1/status`, and `GET /metrics` |
 
 ```toml
@@ -81,7 +81,7 @@ A valid key that lacks the scope for a route receives `403`, not `401`, so a cli
 
 The daemon logs each key's name and scope at startup.
 
-`/health` is always unauthenticated. `/metrics` requires the same Bearer token whenever an API key is configured, because it discloses key names and per-key volumes; see [GET /metrics](#get-metrics).
+`/health` is always unauthenticated. `/metrics` requires an `admin` key whenever an API key is configured, because it discloses key names and per-key volumes; see [GET /metrics](#get-metrics).
 
 ---
 
@@ -318,8 +318,8 @@ Create a chat completion. Supports both streaming and non-streaming modes. Reque
 |-------|------|----------|---------|-------------|
 | `model` | string | Yes | - | Model name (e.g., `llama3.2:latest`) |
 | `messages` | array | Yes | - | Conversation messages |
-| `messages[].role` | string | Yes | - | `"system"`, `"user"`, or `"assistant"` |
-| `messages[].content` | string | Yes | - | Message content |
+| `messages[].role` | string | Yes | - | `"system"`, `"user"`, `"assistant"`, or `"tool"`. Passed through to the backend without being checked against a list |
+| `messages[].content` | string, array, or null | No | - | Message content. An array of content parts may carry images as inline `data:` URIs. May be null or absent on an assistant message that carries only `tool_calls` |
 | `temperature` | float | No | *(model default)* | Sampling temperature. Must be between 0 and 2; outside that returns `400`. |
 | `top_p` | float | No | *(model default)* | Nucleus sampling threshold. Must be between 0 and 1; outside that returns `400`. |
 | `max_tokens` | int | No | *(model default)* | Maximum tokens to generate |
@@ -604,7 +604,7 @@ Connect a running daemon to a new peer at runtime, without a restart. The daemon
 ```json
 {
   "connected": true,
-  "fingerprint": "3Qk9x2Ab",
+  "fingerprint": "aapCSs3sYU7",
   "addr": "192.168.1.42:9990"
 }
 ```
@@ -617,11 +617,11 @@ CLI: `infermesh peers add <invite>` drives this endpoint.
 
 ## DELETE /v1/peers/{fingerprint}
 
-Forget a peer at runtime: close its connection and drop it from `peers.json` so it is not reconnected on restart. The `fingerprint` is the value shown per peer in `/v1/status` (first 8 bytes of the public key, base58). Requires a key with the `admin` [scope](#key-scopes) when authentication is configured.
+Forget a peer at runtime: close its connection and drop it from `peers.json` so it is not reconnected on restart. The `fingerprint` is the value shown per peer in `/v1/status` (first 8 bytes of the public key, base58, 11 characters). Requires a key with the `admin` [scope](#key-scopes) when authentication is configured.
 
 ### Response
 
-`200 OK` `{ "removed": true, "fingerprint": "3Qk9x2Ab" }`. Errors: `400` (mesh disabled), `404` (no active or saved peer with that fingerprint).
+`200 OK` `{ "removed": true, "fingerprint": "aapCSs3sYU7" }`. Errors: `400` (mesh disabled), `404` (no active or saved peer with that fingerprint).
 
 ---
 
@@ -716,32 +716,46 @@ That is enough to pick a model and see whether the mesh is up. It leaves out `pe
 ```json
 {
   "node_name": "my-machine",
+  "scope": "admin",
   "mesh_active": true,
   "peer_count": 2,
+  "total_mesh_requests": 167,
   "peers": [
     {
       "node_name": "friend-machine",
       "addr": "192.168.1.50:9990",
+      "fingerprint": "aapCSs3sYU7",
       "model_count": 2,
       "routing_score": 142,
       "metrics": {
         "successes": 47,
         "failures": 1,
         "active_requests": 0,
-        "avg_latency_ms": 142
-      }
+        "avg_latency_ms": 142,
+        "consecutive_failures": 0
+      },
+      "accelerator": true,
+      "loaded_models": ["mistral:latest"],
+      "connected": true,
+      "accepting_requests": true
     },
     {
       "node_name": "gpu-box",
       "addr": "192.168.1.100:9990",
+      "fingerprint": "7HkQm2VxPdR",
       "model_count": 5,
-      "routing_score": 89,
+      "routing_score": 285,
       "metrics": {
         "successes": 120,
         "failures": 0,
         "active_requests": 1,
-        "avg_latency_ms": 85
-      }
+        "avg_latency_ms": 85,
+        "consecutive_failures": 0
+      },
+      "accelerator": true,
+      "loaded_models": ["llama3.2:latest"],
+      "connected": true,
+      "accepting_requests": true
     }
   ],
   "local_models": ["llama3.2:latest"],
@@ -750,6 +764,12 @@ That is enough to pick a model and see whether the mesh is up. It leaves out `pe
     { "model": "codellama:latest", "peer": "friend-machine" },
     { "model": "llama3.2:latest", "peer": "gpu-box" },
     { "model": "deepseek-coder:33b", "peer": "gpu-box" }
+  ],
+  "recent_routes": [
+    { "model": "mistral:latest", "peer": "friend-machine", "score": 142, "ok": true, "unix_secs": 1795922181 }
+  ],
+  "auth_keys": [
+    { "name": "alice", "scope": "inference", "rate_per_minute": 60, "requests": 31, "prompt_tokens": 4210, "completion_tokens": 9833 }
   ]
 }
 ```
@@ -757,10 +777,16 @@ That is enough to pick a model and see whether the mesh is up. It leaves out `pe
 | Field | Type | Description |
 |-------|------|-------------|
 | `node_name` | string | This node's configured name (from `--name` or hostname) |
+| `scope` | string | `"admin"` for this full view, `"inference"` for the reduced one |
 | `mesh_active` | bool | Whether mesh networking is enabled |
 | `peer_count` | int | Number of connected peers |
 | `total_mesh_requests` | int | Requests this node has routed to a peer since the daemon started, successful or not. Counts attempts, so a request that failed over to a second peer counts twice. Does not fall when a peer disconnects |
 | `peers` | array | Per-peer details |
+| `peers[].addr` | string | Address of the peer's mesh endpoint |
+| `peers[].fingerprint` | string | Short handle for the peer (first 8 bytes of its public key, base58). The value `DELETE /v1/peers/{fingerprint}` and `infermesh peers remove` take |
+| `peers[].model_count` | int | Models the peer serves itself and offers to this node |
+| `peers[].accelerator` | bool or null | Whether the peer reports a model loaded on an accelerator. `null` when it cannot say: a backend with no such notion, or nothing currently loaded. `null` does not mean no GPU |
+| `peers[].loaded_models` | array | Models the peer currently holds in memory. Empty when it reports none |
 | `peers[].connected` | bool | `false` once the connection to the peer has closed. The peer stays listed until this node has tried to reconnect, but nothing is routed to it and its models are not offered |
 | `peers[].accepting_requests` | bool | `false` while the peer is shutting down, or when its trust policy allows this node nothing. Not routed to in either case |
 | `peers[].routing_score` | int | Current routing score (lower = better) |
@@ -768,8 +794,11 @@ That is enough to pick a model and see whether the mesh is up. It leaves out `pe
 | `peers[].metrics.failures` | int | Failed requests over the current connection |
 | `peers[].metrics.active_requests` | int | Currently in-flight requests |
 | `peers[].metrics.avg_latency_ms` | int | Exponential moving average latency |
+| `peers[].metrics.consecutive_failures` | int | Failures since the last success. Returns to zero on the next success |
 | `local_models` | array | Models available on local Ollama |
 | `mesh_models` | array | Models this node can route to through the mesh |
+| `recent_routes` | array | The most recent mesh routing decisions (up to 50), newest first: `model`, the `peer` chosen, its `score` at that moment, whether the attempt succeeded (`ok`), and `unix_secs` |
+| `auth_keys` | array | Per-key usage since the daemon started: `name`, `scope`, `rate_per_minute` (null when the key has no quota), `requests`, `prompt_tokens`, `completion_tokens`. Present only when keys are configured. Key values are never included |
 
 `mesh_models` covers both models a connected peer serves itself and models
 that peer can reach by forwarding one hop further. In the indirect case,
@@ -804,7 +833,7 @@ All error responses follow the OpenAI error format:
 | `404` | `model_not_found` | The local backend reported the model missing and no mesh peer serves or can reach it |
 | `502` | `upstream_error` | The local backend failed or could not be reached. If the mesh was tried and no peer serves the model, the message ends with "no mesh peer serves this model either"; this is returned in place of `model_not_found` because the model may well exist locally |
 | `502` | `mesh_error` | Mesh relay failed (all peers tried) |
-| `503` | `service_unavailable` | Ollama unreachable and no mesh models available |
+| `503` | `service_unavailable` | `GET /v1/models` only: the local backend is unreachable and no mesh models are available |
 | `500` | `internal_error` | Failed to parse upstream response |
 
 ---
@@ -817,10 +846,19 @@ When a request arrives:
 2. **Mesh fallback** - If local fails (model not found, Ollama down), the mesh is queried for peers that have the requested model.
 3. **Scored ranking** - Peers are ranked by routing score (lower is better):
    ```
-   score = avg_latency_ms + (active_requests * 200) + failure_penalty
-   failure_penalty = (failures / total_requests) * 1000
+   score = avg_latency_ms
+         + (active_requests * 200)
+         + (failures / total_requests) * 1000
+         + (consecutive_failures * 500)
+         + 5000 if the peer reports the model is not currently loaded
+         + 2000 if the peer reports nothing loaded on an accelerator
    ```
+   The weights are the defaults of `[mesh.routing]` in `infermesh.toml`. A
+   peer that has not completed a request yet is ranked at the median of the
+   peers that have, rather than at zero. A peer that serves the model itself
+   is always tried before a peer that would forward the request one hop
+   further.
 4. **Retry on failure** - If the best peer fails, the next-best is tried automatically.
 5. **Transparent** - The client sees a standard OpenAI response regardless of which node served it.
 
-Embeddings are always served locally and do not fall back to mesh peers.
+Embeddings follow the same path: local first, then mesh peers that have the embedding model.

@@ -2,7 +2,7 @@
 
 How to run InferMesh across three (or more) machines that are not on the
 same LAN. The fastest path is to run WireGuard between the nodes and
-bind InferMesh to the WireGuard addresses. This gives you a flat IPv4
+advertise the WireGuard addresses in InferMesh invites. This gives you a flat IPv4
 network on top of whatever real-world routing exists, makes invite codes
 behave the same way they do on a LAN, and avoids opening the mesh port
 on any public-facing router.
@@ -27,8 +27,10 @@ guarantees here. It's solving three operational problems:
    (e.g. `10.42.0.1`, `10.42.0.2`, `10.42.0.3`) regardless of what their
    ISP-assigned WAN address happens to be today. Your `peers.json` does
    not break when your home IP changes.
-3. **No public exposure.** UDP/9990 only listens inside the tunnel.
-   Nothing on the public internet sees a InferMesh port.
+3. **No public exposure.** InferMesh itself listens for mesh traffic on
+   all interfaces, so this comes from the firewall rule in Step 5: with
+   it, UDP/9990 is reachable only through the tunnel and nothing on the
+   public internet sees an InferMesh port.
 
 InferMesh also ships a built-in rendezvous / hole-punch path that connects
 peers through common (cone) NATs without port forwarding or WireGuard
@@ -44,8 +46,10 @@ entirely, none of which the hole-punch path provides.
 
 For three nodes, hub-and-spoke is the simplest setup. The publicly
 reachable machine (the server, in this example) is the hub. Both
-desktops dial it. Once all three are up, the mesh is full: A talks to B,
-A talks to C, B talks to C.
+desktops dial it. Each desktop then holds one InferMesh connection, to
+the server. A desktop reaches the other desktop's models through the
+server, which forwards the request (requests are forwarded at most two
+hops).
 
 ```
   ┌───────────────┐                         ┌───────────────┐
@@ -70,8 +74,10 @@ network through the tunnel, and the kernel routes packets between clients
 via the server.
 
 If you want clients to talk to each other without the server in the
-middle (lower latency), use a full-mesh WireGuard config. The setup is
-the same just with extra `[Peer]` blocks. The rest of this guide uses
+middle (lower latency), use a full-mesh WireGuard config (the same setup
+with extra `[Peer]` blocks) and also exchange InferMesh invites between
+the clients. A full-mesh tunnel alone does not create direct InferMesh
+connections; nodes only connect to peers they were given an invite for. The rest of this guide uses
 hub-and-spoke for clarity.
 
 ---
@@ -189,16 +195,19 @@ but we leave the OS firewall responsible for that (covered below):
 infermesh start --mesh-port 9990
 ```
 
-In a second terminal, generate one invite per client. Each invite is
-single-use-in-practice (one peer redeems it during the TOFU window) so
-issue one fresh code per client and advertise the **WireGuard** address,
-not the public one:
+In a second terminal, generate an invite that advertises the
+**WireGuard** address, not the public one:
 
 ```bash
-# one per client
-infermesh invite create --addr 10.42.0.1:9990 --expires-hours 1
 infermesh invite create --addr 10.42.0.1:9990 --expires-hours 1
 ```
+
+An invite is not tracked or used up by the node that issued it: it only
+carries the address to dial, the key to expect, and an expiry. Any number
+of nodes can redeem the same code until it expires, so one code serves
+both clients. Keep the expiry short, and switch to `--no-tofu` (below)
+once everyone has joined, because until then the server admits any node
+that reaches its mesh port, with or without an invite.
 
 ### On each client
 
@@ -216,9 +225,11 @@ reconnect automatically.
 infermesh status
 ```
 
-Should show all the other nodes as connected peers. `local_models` is
-from the local Ollama on this node; `mesh_models` shows everything the
-other peers have.
+On the server this shows both clients as connected peers. On a client it
+shows one peer, the server. `local_models` is from the local Ollama on
+this node; `mesh_models` lists everything reachable through the mesh,
+including the other client's models, attributed to the server that
+forwards to them.
 
 ---
 
@@ -251,8 +262,10 @@ Once all three nodes have exchanged invites and you can see them in
 infermesh start --no-tofu
 ```
 
-After that, no new node can join without you removing `--no-tofu` and
-issuing a fresh invite. This eliminates the only remaining window in
+After that, no unknown node can connect inbound. To add a node later
+without dropping `--no-tofu`, have the new node issue an invite and run
+`infermesh peers add <invite>` on the locked-down node: a connection the
+node makes itself is trusted. This eliminates the only remaining window in
 which a network attacker who reaches the mesh port could try to join.
 
 ### Per-peer authorization (trust.toml)
@@ -329,27 +342,30 @@ and returns a clean HTTP status:
   reset, malformed response, etc.).
 
 For SSE streaming endpoints (`/v1/chat/completions` and `/v1/completions`
-with `stream: true`), the HTTP status is locked to 200 once the stream
-opens, so denial is signalled in-band as an `error` SSE event whose
-payload carries the same `permission_denied` / `rate_limit_exceeded`
-type tag.
+with `stream: true`), a denial arrives as the same `403` / `429` JSON
+response a non-streaming request gets, because the proxy waits for the
+peer's first chunk before it opens the stream. Only a failure after
+output has started is reported in-band, as an `error` SSE event.
 
 ---
 
 ## Operational notes
 
-- **Restarting WireGuard does not break InferMesh.** Sessions are over
-  QUIC, which has connection migration; brief tunnel hiccups are
-  transparent.
+- **Restarting WireGuard is recoverable.** A tunnel hiccup of a few
+  seconds goes unnoticed. An outage longer than the mesh idle timeout
+  (10 seconds by default) drops the connection and fails requests in
+  flight; the nodes redial each other on their own, within about 30
+  seconds of the tunnel returning.
 - **Persistent keep-alive** (`PersistentKeepalive = 25`) on the dialing
   side is important. Without it, NAT mappings on home routers time out
   in a few minutes and the tunnel goes one-way until either side sends
   fresh traffic.
 - **The server doesn't need a GPU.** It only needs to be reachable. You
-  can still run InferMesh on it (it'll show zero local models) and it'll
-  act as the hub for the clients to discover each other. If you don't
-  want it to ever serve inference, leave Ollama off and the daemon will
-  report zero local models; routing will skip it.
+  can still run InferMesh on it and it'll act as the relay between the
+  clients: it advertises each client's models to the other and forwards
+  their requests. If you don't want it to ever serve inference itself,
+  leave Ollama off; the daemon reports zero local models and still
+  forwards.
 - **WireGuard MTU** defaults to 1420 on Linux, which is fine for QUIC.
   If you see fragmentation or stalls, bring it down (`MTU = 1380` in
   the `[Interface]` block on both ends).
@@ -365,8 +381,7 @@ type tag.
 For deployments where at least one node has a stable, reachable address
 (public IP, port-forwarded home connection, or a small cloud instance),
 the simpler path is to run *that* node as a **directory** and have the
-others register with it. This is the built-in rendezvous mechanism
-shipped in Phase A2.
+others register with it. This is the built-in rendezvous mechanism.
 
 ### Topology
 
@@ -410,25 +425,27 @@ deny service, not impersonate the target.
     # workstation gets one, laptop gets one
     ```
 
-3. Each peer starts and connects to the directory using its direct
-   invite:
+3. Each peer that should be findable starts with `--rendezvous` and
+   its direct invite to the directory:
 
     ```bash
-    infermesh start --connect "mesh3-..."
+    infermesh start --rendezvous "mesh3-..."
     ```
 
-   This puts them in the trust set on both sides.
+   This connects it to the directory, puts each in the other's trust
+   set, and registers the peer's current address.
 
-4. **(Coming soon: automatic periodic registration.)** For now, each
-   peer can register manually after connecting via the directory
-   protocol. A future revision will register automatically based on a
-   `[rendezvous]` config block.
+4. Registration is kept fresh automatically: the peer re-registers in
+   the background for as long as it runs. This is flag-only; there is no
+   config-file equivalent. A peer that will only redeem rendezvous
+   invites, and never be the target of one, can use `--connect` in
+   step 3 instead.
 
 5. To grant a third peer access to one of the others via the directory,
    the target generates a rendezvous invite:
 
     ```bash
-    # on workstation, after it has registered with the server:
+    # on workstation, running with --rendezvous as in step 3:
     infermesh invite create --addr <server-public-ip>:9990 --via-rendezvous
     ```
 
@@ -451,7 +468,8 @@ QUIC simultaneous-open hole punching:
 3. On receipt, the target pre-trusts the redeemer's key and immediately
    calls `connect_with` toward the redeemer's address. This packet
    leaves the target's NAT, creating an outbound mapping.
-4. The rendezvous returns the target's observed address to the redeemer.
+4. The rendezvous returns the target's observed IP address, with the
+   mesh port the target declared when it registered, to the redeemer.
    After a short delay (so the target's outbound has time to leave its
    NAT), the redeemer calls `connect_with` toward the target.
 5. Both peers' QUIC Initials cross in flight. Each NAT now has a
@@ -464,6 +482,13 @@ the rendezvous's, so a hostile rendezvous can only deny service;
 it cannot impersonate either party or insert itself in the middle.
 
 ### When hole punching works
+
+The redeemer dials the target's observed IP on the mesh port the target
+declared, not on a port the rendezvous observed. A punch therefore also
+depends on the target's NAT keeping the mesh port number on the outside
+(most home routers do when the port is free). The table below has not
+been measured against real NAT hardware; treat it as the expected
+behaviour rather than a tested matrix.
 
 | NAT type | Result |
 |----------|--------|

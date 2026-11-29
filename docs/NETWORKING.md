@@ -30,10 +30,14 @@ infermesh start --port 8080 --mesh-port 9990
 infermesh --data-dir ~/.infermesh-b init
 infermesh --data-dir ~/.infermesh-b start --port 8081 --mesh-port 9991
 
-# Create invite from Node A and connect from Node B
+# Terminal 3 - create an invite from Node A and hand it to the running Node B
 INVITE=$(infermesh invite create)
-infermesh --data-dir ~/.infermesh-b start --port 8081 --mesh-port 9991 --connect "$INVITE"
+infermesh --data-dir ~/.infermesh-b peers add "$INVITE"
 ```
+
+With no `--addr`, `invite create` advertises `127.0.0.1` on the node's mesh
+port, which is what a second node on the same machine needs. It prints a
+warning saying so, on stderr, so the `$(...)` capture holds only the code.
 
 ---
 
@@ -136,7 +140,7 @@ If one node is behind NAT and you want to accept incoming connections from nodes
 infermesh invite create --addr <your-public-ip>:9990
 ```
 
-> **Note:** Invite codes encode the address you specify with `--addr`. This is the address remote peers will attempt to connect to. Always use the address reachable from the other machine - LAN IP for local connections, public IP (with port forwarding) for remote connections.
+> **Note:** Invite codes encode the address you specify with `--addr`. This is the address remote peers will attempt to connect to. Always use the address reachable from the other machine - LAN IP for local connections, public IP (with port forwarding) for remote connections. Without `--addr` the invite advertises `127.0.0.1`, which only works for a node on the same machine.
 
 ### Built-in rendezvous and hole punching (no port forwarding)
 
@@ -186,7 +190,7 @@ infermesh --data-dir ~/.infermesh-b start --port 8081 --mesh-port 9991 --connect
 infermesh --data-dir ~/.infermesh-c start --port 8082 --mesh-port 9992 --connect "$INVITE_A"
 ```
 
-> **Note:** Currently, peers are connected point-to-point. If Node B connects to Node A, Node B can access Node A's models, and Node A can access Node B's models. But Node C connecting to Node A does not automatically get access to Node B's models - Node C would need to connect to Node B separately.
+> **Note:** Connections are point-to-point, but a node also advertises the models it can reach through its own peers, up to two forwarding hops by default. If B and C both connect to A, C can use B's models through A: A forwards the request, subject to both A's and B's trust policies, and A sees the request in plaintext while forwarding it. A peer that serves the model itself is always preferred over one that would forward. Connect C to B directly if you want requests between them to skip A.
 
 ---
 
@@ -196,23 +200,23 @@ Once two nodes have connected, their addresses are saved to `peers.json`. On res
 
 ```bash
 # First run - connect via invite
-infermesh start --connect "mesh2-..."
+infermesh start --connect "mesh3-..."
 
 # Subsequent runs - auto-reconnects (no --connect needed)
 infermesh start
 ```
 
-If a saved peer is unreachable at startup (e.g., the other machine is off), the node will log a warning and continue starting. The peer can be reconnected later by restarting.
+Saved peers are dialed in the background, so an unreachable one does not delay startup: the node logs a warning and serves local models straight away. The peer stays in `peers.json` and is dialed again about every 30 seconds until it answers, so it rejoins on its own once the other machine is back. A peer leaves the file only when you remove it with `infermesh peers remove`.
 
 ---
 
 ## Connection Keep-Alive
 
 QUIC connections are kept alive with:
-- **Ping interval:** Every 10 seconds
-- **Idle timeout:** 5 minutes
+- **Ping interval:** Every 2 seconds (`[timeouts] peer_keepalive_secs`)
+- **Idle timeout:** 10 seconds (`[timeouts] peer_idle_timeout_secs`). The keep-alive must be at most half the idle timeout
 
-If a peer becomes unreachable, its connection is torn down by the QUIC idle timeout within ~10 seconds and removed from the peer list. That bound is also what caps how long a request already routed to a peer that died without closing will wait before failing over to another peer.
+If a peer becomes unreachable, its connection is torn down by the QUIC idle timeout within ~10 seconds, and from that moment nothing is routed to it. It is dropped from the peer list on the next health sweep (every 30 seconds), which also starts redialing it. That bound is also what caps how long a request already routed to a peer that died without closing will wait before failing over to another peer.
 
 ---
 
@@ -246,17 +250,18 @@ Legacy `mesh-` prefixed codes (no expiry, no checksum) are still accepted for ba
 
 ### "Connection timed out" on startup
 
-If you see a delay on startup with a warning about reconnecting to a saved peer, the peer is unreachable. The node will still start after the timeout (~10-30 seconds). To skip reconnection, delete `~/.infermesh/peers.json`.
+A `failed to reconnect` warning shortly after startup means a saved peer is unreachable. It does not delay startup: saved peers are dialed in the background, and the warning appears once the dial gives up (`[timeouts] peer_connect_secs`, 10 seconds by default). The node keeps retrying quietly. To stop it dialing a peer for good, run `infermesh peers remove <fingerprint>`.
 
 ### Peer shows 0 models
 
-The peer connected but advertised no models. This usually means Ollama wasn't reachable on the peer's machine when it started. Restart the peer after ensuring Ollama is running.
+The peer connected but advertised no models. Either its backend (Ollama) is not reachable from it, or its trust policy grants your node nothing: a peer only advertises the models you are allowed to use. No restart is needed in the first case; the peer re-reads its backend's model list every 30 seconds (`[timeouts] capability_refresh_secs`) and pushes any change.
 
 ### Peer disconnects after ~30 seconds
 
 This used to happen on builds without QUIC keep-alive. Make sure both nodes
-are running the current release; the QUIC transport now sends keep-alives
-every 10 seconds and tolerates 5 minutes of idle time.
+are running a current build; the QUIC transport now sends keep-alives
+every 2 seconds and drops a connection only after 10 seconds without a
+response.
 
 ### "Address in use" error
 

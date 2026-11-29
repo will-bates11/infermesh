@@ -2,12 +2,7 @@
 
 ## Supported Versions
 
-InferMesh is currently in early development (v0.x). Security fixes are applied to the latest release only.
-
-| Version | Supported |
-|---------|-----------|
-| 0.x (latest) | Yes |
-| Older | No |
+InferMesh is in early development (v0.x) and no release has been published yet. Security fixes land on the `main` branch, which is the only supported version. Once releases exist, only the latest will be supported.
 
 ## Reporting a Vulnerability
 
@@ -23,9 +18,9 @@ You will receive an acknowledgment within 72 hours. If you do not hear back with
 
 ## Disclosure Policy
 
-- Confirmed vulnerabilities will be fixed in a patch release as soon as possible.
+- Confirmed vulnerabilities will be fixed on `main` as soon as possible, and in a patch release once releases are being published.
 - We will coordinate disclosure timing with you. The default is 90 days from initial report, or earlier if a fix is available.
-- Credit will be given in the release notes unless you prefer to remain anonymous.
+- Credit will be given in the changelog unless you prefer to remain anonymous.
 
 ## Scope
 
