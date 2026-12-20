@@ -6,6 +6,10 @@ All notable changes to InferMesh are documented here.
 
 ## [Unreleased]
 
+### Documentation
+
+- `docs/PRIVACY.md` states what a node sends, to whom, and what it keeps.
+
 ---
 
 ## [0.1.1] - 2026-12-20

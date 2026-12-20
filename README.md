@@ -644,7 +644,7 @@ All persistent state is stored in `~/.infermesh/` (configurable with `--data-dir
 - **Transport encryption** - All mesh traffic is encrypted via QUIC (TLS 1.3).
 - **Optional API auth** - Protect the HTTP API with a Bearer token via `[auth] api_key`, or define multiple named keys (`[[auth.keys]]`) for a shared node so usage is attributed per caller and each key can carry its own per-minute request quota. Named keys are limited to inference unless given `scope = "admin"`, so a key handed out to run completions cannot invite machines into the mesh, remove peers, or edit the trust policy.
 
-See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the full security model including what is and is not in scope.
+See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the full security model including what is and is not in scope, and [docs/PRIVACY.md](docs/PRIVACY.md) for what a node sends, to whom, and what it keeps.
 
 ## Building from Source
 
