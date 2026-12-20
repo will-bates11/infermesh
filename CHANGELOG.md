@@ -6,6 +6,10 @@ All notable changes to InferMesh are documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Web console: the line under a reply could name the wrong node. When two peers held the same model it named the one the status lists for that model, whichever peer had served the request. It now reads the routing log after the reply and names the peer in the matching record. It says nothing when that record cannot be singled out (another client routed a request at the same moment, or the key in use is not shown the routing log).
+
 ---
 
 ## [0.1.2] - 2026-12-20

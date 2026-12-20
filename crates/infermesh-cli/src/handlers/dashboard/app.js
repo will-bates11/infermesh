@@ -386,20 +386,23 @@
     if (el) el.textContent = welcomeLine();
   }
 
-  // Where a reply ran, as far as the status this page already holds can say.
-  // A model this node has is served here. Otherwise the request went to the
-  // peer advertising it, which is only certain when exactly one does; with
-  // several, routing picks by load and the page was not told, so it says
-  // nothing rather than guess.
-  function servedBy(model) {
-    var peers = [];
-    for (var i = 0; i < allModels.length; i++) {
-      var m = allModels[i];
-      if (m.model !== model) continue;
-      if (m.local) return 'this node';
-      if (m.peer && peers.indexOf(m.peer) < 0) peers.push(m.peer);
-    }
-    return peers.length === 1 ? 'via ' + peers[0] : '';
+  // Where a reply ran. The model list cannot say: the status names one peer
+  // per model however many hold it, and routing picks among them by load. The
+  // routing log can. `before` is the count of mesh requests when the message
+  // was sent and `s` is a status fetched after the reply ended. If the count
+  // has not moved and this node has the model, it ran here. If it moved by
+  // exactly one, the newest route record is this reply's. Anything else
+  // (another client routing at the same moment, a retry, a key that is not
+  // shown the routing log) leaves the tag off rather than guess.
+  function servedBy(model, before, s) {
+    var local = allModels.some(function (m) { return m.local && m.model === model; });
+    if (before === null || !s || typeof s.total_mesh_requests !== 'number') return '';
+    var routed = s.total_mesh_requests - before;
+    if (routed === 0) return local ? 'this node' : '';
+    if (routed !== 1) return '';
+    var r = (s.recent_routes || [])[0];
+    if (!r || r.model !== model || r.ok !== true || typeof r.peer !== 'string' || !r.peer) return '';
+    return 'via ' + r.peer;
   }
 
   // Everything here is read back from storage, so it is typed before use.
@@ -670,6 +673,8 @@
     abort = new AbortController();
     var pending = false;
     var started = Date.now();
+    var routedBefore = lastStatus && typeof lastStatus.total_mesh_requests === 'number'
+      ? lastStatus.total_mesh_requests : null;
 
     function flush() {
       pending = false;
@@ -740,10 +745,7 @@
     }).then(function () {
       reply.streaming = false;
       if (!reply.content && !reply.error) reply.empty = true;
-      if (!reply.error) {
-        reply.ms = Date.now() - started;
-        reply.served = servedBy(c.model);
-      }
+      if (!reply.error) reply.ms = Date.now() - started;
       if (reply.usage) {
         $('usage').textContent = num(reply.usage.prompt_tokens) + ' in / ' +
           num(reply.usage.completion_tokens) + ' out';
@@ -752,7 +754,16 @@
       setBusy(false);
       touch(c);
       renderThread(true);
-      refresh();
+      // The tag needs a status from after the reply, so it lands a moment
+      // later than the rest of the line.
+      refresh().then(function () {
+        if (reply.error) return;
+        var tag = servedBy(c.model, routedBefore, lastStatus);
+        if (!tag) return;
+        reply.served = tag;
+        Store.save(convos);
+        renderThread();
+      });
     });
   }
 
@@ -1010,6 +1021,8 @@
   }
 
   var allModels = [];
+  // The latest full status, or null while the page holds none.
+  var lastStatus = null;
 
   function renderModels() {
     var q = $('model-filter').value.trim().toLowerCase();
@@ -1126,6 +1139,10 @@
     // A daemon that predates scopes sends none; every key was admin there.
     scope = s.scope === 'inference' ? 'inference' : 'admin';
     document.body.classList.toggle('inference', scope === 'inference');
+
+    // An inference key is not shown the routing log, so there is nothing to
+    // read a serving peer from.
+    lastStatus = scope === 'admin' ? s : null;
 
     if (scope === 'inference') {
       allModels = (s.local_models || []).map(function (m) {

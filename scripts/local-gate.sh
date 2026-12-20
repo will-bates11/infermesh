@@ -157,8 +157,10 @@ fi
 
 if command -v node >/dev/null 2>&1; then
     run "dashboard markdown tests" node scripts/test-dashboard-md.js
+    run "dashboard served-by tests" node scripts/test-dashboard-served.js
 else
     skip "dashboard markdown tests" "node not installed"
+    skip "dashboard served-by tests" "node not installed"
 fi
 
 # The self-updater picks its download by hardcoded asset name, and the release
