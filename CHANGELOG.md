@@ -6,17 +6,22 @@ All notable changes to InferMesh are documented here.
 
 ## [Unreleased]
 
+---
+
+## [0.1.1] - 2026-12-20
+
 ### Added
 
+- `infermesh peers list` and the admin view of `GET /v1/status` list, under each connected peer, the nodes that peer reports being connected to. These are the nodes `models pull --peer` can reach one hop out. The list is the peer's claim and is shown as such.
 - Homebrew tap (`will-bates11/homebrew-infermesh`) and Scoop bucket (`will-bates11/scoop-infermesh`) that install the released binaries.
 
 ### Changed
 
 - On a winget install, `self-update` now names the full package identifier in the upgrade command it prints (`winget upgrade will-bates11.infermesh`).
 
-### Documentation
+### Fixed
 
-- The README states that the prebuilt Linux binary needs glibc 2.38 or newer.
+- The prebuilt Linux binary now runs on glibc 2.28 and newer. The 0.1.0 binary needed glibc 2.38, so it did not start on Ubuntu 22.04 or Debian 12. The release workflow builds it in a glibc 2.28 image and fails if the result needs anything newer.
 
 ---
 

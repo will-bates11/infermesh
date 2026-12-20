@@ -71,6 +71,20 @@ pub struct PeerStatus {
     /// Whether the peer says it is taking requests. False while it shuts
     /// down, and when its trust policy allows this node nothing.
     pub accepting_requests: bool,
+    /// Nodes the peer says it is connected to, other than this node and
+    /// nodes this node is connected to itself. The peer's own claim: nothing
+    /// here has been verified, and a name is whatever that node calls itself.
+    pub neighbors: Vec<NeighborStatus>,
+}
+
+/// A node one hop past a connected peer, as that peer reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeighborStatus {
+    pub node_name: String,
+    /// Same short handle a connected peer is shown with.
+    pub fingerprint: String,
+    /// 64 hex characters, the form a trust grant takes.
+    pub public_key: String,
 }
 
 /// Whether a peer's models count as available through it.
@@ -2148,10 +2162,24 @@ impl Mesh {
     /// base58) so callers can address it for `remove_peer_by_fingerprint`.
     pub async fn connected_peers(&self) -> Vec<PeerStatus> {
         let peers = self.peers.read().await;
+        let self_key = self.identity.public_key_bytes();
         peers
             .iter()
             .map(|(key, p)| {
                 let resources = p.capabilities.resources.as_ref();
+                let neighbors = p
+                    .capabilities
+                    .neighbors
+                    .iter()
+                    .filter_map(|n| {
+                        let k = infermesh_core::trust::hex_decode_32(&n.key)?;
+                        (k != self_key && !peers.contains_key(&k)).then(|| NeighborStatus {
+                            node_name: n.name.clone(),
+                            fingerprint: bs58::encode(&k[..8]).into_string(),
+                            public_key: infermesh_core::trust::hex_encode_32(&k),
+                        })
+                    })
+                    .collect();
                 PeerStatus {
                     node_name: p.capabilities.node_name.clone(),
                     addr: p.addr,
@@ -2170,6 +2198,7 @@ impl Mesh {
                         .unwrap_or_default(),
                     connected: p.connection.close_reason().is_none(),
                     accepting_requests: p.capabilities.accepting_requests,
+                    neighbors,
                 }
             })
             .collect()

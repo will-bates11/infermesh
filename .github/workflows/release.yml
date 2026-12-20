@@ -30,11 +30,17 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
         include:
+          # Built inside an image with glibc 2.28. A binary only runs on the
+          # glibc it was linked against or newer, and the runner's own is new
+          # enough to shut out Ubuntu 22.04 and Debian 12. Pinned by digest
+          # like the actions are.
           - os: ubuntu-latest
+            container: quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
             target: x86_64-unknown-linux-gnu
             artifact: infermesh
             raw_asset: infermesh-linux-x86_64
@@ -79,10 +85,27 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }} --bin infermesh
 
+      - name: Check the glibc the Linux binary needs
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          # Fails the release instead of publishing a binary that will not
+          # start on the distributions the README names.
+          newest=$(objdump -T target/${{ matrix.target }}/release/infermesh \
+            | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)
+          echo "newest glibc symbol version: $newest"
+          if [ "$(printf '%s\n' GLIBC_2.28 "$newest" | sort -V | tail -n 1)" != "GLIBC_2.28" ]; then
+            echo "::error::the Linux binary needs $newest; the limit is GLIBC_2.28"
+            exit 1
+          fi
+
       - name: Package (Unix)
         if: matrix.os != 'windows-latest'
         shell: bash
         run: |
+          # macOS ships shasum and no sha256sum; the Linux build image is the
+          # other way round. Both print the same "<hash>  <name>" line.
+          shasum() { if command -v shasum >/dev/null 2>&1; then command shasum "$@"; else shift 2; sha256sum "$@"; fi; }
           mkdir -p dist
           cp target/${{ matrix.target }}/release/${{ matrix.artifact }} dist/infermesh
           cp README.md LICENSE dist/

@@ -58,6 +58,17 @@ pub struct PeerStatusEntry {
     /// False while the peer is shutting down, or when its trust policy allows
     /// this node nothing. Not routed to in either case.
     pub accepting_requests: bool,
+    /// Nodes one hop past this peer, as the peer reported them. Unverified:
+    /// the list and the names in it are the peer's claim. Topology, so it is
+    /// part of the admin view only.
+    pub neighbors: Vec<NeighborEntry>,
+}
+
+#[derive(Serialize)]
+pub struct NeighborEntry {
+    pub node_name: String,
+    pub fingerprint: String,
+    pub public_key: String,
 }
 
 #[derive(Serialize)]
@@ -136,6 +147,15 @@ pub async fn status(
                     loaded_models: p.loaded_models.clone(),
                     connected: p.connected,
                     accepting_requests: p.accepting_requests,
+                    neighbors: p
+                        .neighbors
+                        .iter()
+                        .map(|n| NeighborEntry {
+                            node_name: n.node_name.clone(),
+                            fingerprint: n.fingerprint.clone(),
+                            public_key: n.public_key.clone(),
+                        })
+                        .collect(),
                 })
                 .collect();
 

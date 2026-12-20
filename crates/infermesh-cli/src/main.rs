@@ -1711,13 +1711,19 @@ async fn run() -> Result<()> {
             match action {
                 PeersAction::List { json } => {
                     let file = PeersFile::load(&peers_path).await.unwrap_or_default();
+                    // Saved peers come from the file and need no daemon. What
+                    // lies past each peer is only known to a running daemon,
+                    // so that part is added when one answers and left out
+                    // otherwise.
+                    let neighbors = running_daemon_neighbors(&data_dir).await;
                     if json {
                         let entries: Vec<_> = file
                             .peers
                             .iter()
                             .map(|peer| {
-                                serde_json::json!({
-                                    "fingerprint": bs58::encode(&peer.public_key[..8]).into_string(),
+                                let fp = bs58::encode(&peer.public_key[..8]).into_string();
+                                let mut entry = serde_json::json!({
+                                    "fingerprint": fp,
                                     "node_name": peer.node_name,
                                     "addr": peer.addr.to_string(),
                                     // The form trust.toml stores. The trust
@@ -1725,7 +1731,13 @@ async fn run() -> Result<()> {
                                     // but a script writing the file directly
                                     // needs this.
                                     "public_key": infermesh_core::trust::hex_encode_32(&peer.public_key),
-                                })
+                                });
+                                if let Some(map) = &neighbors {
+                                    entry["neighbors"] = serde_json::Value::Array(
+                                        map.get(&fp).cloned().unwrap_or_default(),
+                                    );
+                                }
+                                entry
                             })
                             .collect();
                         let s = serde_json::to_string_pretty(&serde_json::json!({
@@ -1740,6 +1752,20 @@ async fn run() -> Result<()> {
                         for peer in &file.peers {
                             let fp = bs58::encode(&peer.public_key[..8]).into_string();
                             println!("  {} -- {} ({})", fp, peer.node_name, peer.addr);
+                            for line in neighbors
+                                .as_ref()
+                                .and_then(|map| map.get(&fp))
+                                .map(|list| neighbor_lines(list, &peer.node_name))
+                                .unwrap_or_default()
+                            {
+                                println!("{line}");
+                            }
+                        }
+                        if neighbors.is_none() {
+                            println!(
+                                "Nodes reachable through these peers are not shown: no running \
+                                 daemon answered with an admin view."
+                            );
                         }
                     }
                 }
@@ -2080,6 +2106,58 @@ fn warn_if_a_different_node_answered(
 /// Fetch `/v1/status` from a resolved daemon. The single place that knows how
 /// to reach a daemon's status, so `status` and `models` cannot drift apart in
 /// how they authenticate or how they report a failure.
+/// Nodes one hop past each connected peer, by the peer's fingerprint, as a
+/// running daemon reports them. `None` when no daemon answers, or the key in
+/// use is not an admin key and so is not shown topology.
+async fn running_daemon_neighbors(
+    data_dir: &Path,
+) -> Option<std::collections::HashMap<String, Vec<serde_json::Value>>> {
+    let config = Config::load(data_dir).ok()?;
+    let target = daemon::resolve(data_dir, None, None, &config.proxy.host, config.proxy.port);
+    let api_key = cli_api_key(None, &target, &config.auth);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(config.timeouts.status_cli_secs))
+        .build()
+        .ok()?;
+    let status = fetch_daemon_status(&client, &target, api_key.as_deref())
+        .await
+        .ok()?;
+    neighbors_by_peer(&status)
+}
+
+fn neighbors_by_peer(
+    status: &serde_json::Value,
+) -> Option<std::collections::HashMap<String, Vec<serde_json::Value>>> {
+    let peers = status.get("peers")?.as_array()?;
+    Some(
+        peers
+            .iter()
+            .filter_map(|p| {
+                let fp = p.get("fingerprint")?.as_str()?.to_string();
+                let list = p
+                    .get("neighbors")
+                    .and_then(|n| n.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                Some((fp, list))
+            })
+            .collect(),
+    )
+}
+
+/// One line per node past a peer. Says who reported it, because the list is
+/// that peer's claim and nothing here has checked it.
+fn neighbor_lines(neighbors: &[serde_json::Value], via: &str) -> Vec<String> {
+    neighbors
+        .iter()
+        .filter_map(|n| {
+            let fp = n.get("fingerprint")?.as_str()?;
+            let name = n.get("node_name")?.as_str()?;
+            Some(format!("      {fp} -- {name} (reported by {via})"))
+        })
+        .collect()
+}
+
 async fn fetch_daemon_status(
     client: &reqwest::Client,
     target: &daemon::Target,
@@ -2791,6 +2869,29 @@ mod cli_parse_tests {
                 "{addr}"
             );
         }
+    }
+
+    #[test]
+    fn neighbors_are_read_per_peer_from_an_admin_status_only() {
+        let admin = serde_json::json!({
+            "peers": [
+                { "fingerprint": "hubfp", "neighbors": [
+                    { "node_name": "spoke-c", "fingerprint": "cfp", "public_key": "ab" }
+                ]},
+                // A daemon from before the field existed.
+                { "fingerprint": "oldfp" }
+            ]
+        });
+        let map = neighbors_by_peer(&admin).expect("admin view has peers");
+        assert_eq!(
+            neighbor_lines(&map["hubfp"], "hub"),
+            ["      cfp -- spoke-c (reported by hub)"]
+        );
+        assert!(map["oldfp"].is_empty());
+
+        // The inference view has no peers, so nothing is claimed about them.
+        let inference = serde_json::json!({ "scope": "inference", "mesh_models": [] });
+        assert!(neighbors_by_peer(&inference).is_none());
     }
 
     #[test]

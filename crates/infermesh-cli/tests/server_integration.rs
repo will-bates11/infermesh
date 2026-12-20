@@ -3323,6 +3323,10 @@ async fn inference_key_gets_a_reduced_status_with_no_topology() {
             "scope"
         ]
     );
+    assert!(
+        !text.contains("neighbors"),
+        "nodes past a peer are topology: {text}"
+    );
     assert_eq!(body["scope"], "inference");
     assert_eq!(body["node_name"], "node-a");
     assert_eq!(body["mesh_active"], true);
@@ -4594,6 +4598,32 @@ async fn pull_to_an_unknown_node_lists_the_nodes_that_can_be_reached() {
         "the node past it is listed with its route: {body}"
     );
     assert_eq!(pulls(&t.c_pulls), 0);
+}
+
+#[tokio::test]
+async fn status_lists_the_nodes_past_each_peer() {
+    let t = pull_topology(open_policy, |a, _hub| pull_policy_for(&[(a, &["*"], true)])).await;
+    let status: serde_json::Value = reqwest::get(format!("http://{}/v1/status", t.proxy_a))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let peers = status["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1, "{status}");
+    assert_eq!(peers[0]["node_name"], "hub");
+    let neighbors = peers[0]["neighbors"].as_array().unwrap();
+    assert_eq!(
+        neighbors.len(),
+        1,
+        "the hub's other peer, and not this node itself: {status}"
+    );
+    assert_eq!(neighbors[0]["node_name"], "spoke-c");
+    assert_eq!(neighbors[0]["public_key"], t.c.public_key_hex());
+    assert_eq!(
+        neighbors[0]["fingerprint"],
+        bs58::encode(&t.c.identity().public_key_bytes()[..8]).into_string()
+    );
 }
 
 #[tokio::test]

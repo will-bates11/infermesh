@@ -64,8 +64,7 @@ Windows (x86_64) are attached to each
 [release](https://github.com/will-bates11/infermesh/releases), as an archive
 and as a raw binary with a `.sha256` and a detached Ed25519 `.sig`. A binary
 installed that way updates itself with `infermesh self-update`. The Linux
-binary needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13); on an older
-distribution build from source or use the container image.
+binary needs glibc 2.28 or newer (Ubuntu 20.04, Debian 10, RHEL 8 and later).
 
 Package managers install the same release binaries:
 
@@ -360,11 +359,23 @@ pass as correct.
 
 ### `infermesh peers list`
 
-List saved peers from `peers.json`.
+List saved peers from `peers.json`. When a daemon is running and answers with
+an admin view, each peer is followed by the nodes that peer says it is
+connected to, which are the nodes `models pull --peer` can reach one hop out:
+
+```
+Saved peers (1):
+  aapCSs3sYU7 -- hub (192.168.1.50:9990)
+      7HkQm2VxPdR -- gpu-box (reported by hub)
+```
+
+That second level is the peer's own claim and is not verified. Without a
+running daemon the saved peers are still listed, with a line saying the nodes
+past them are not shown.
 
 | Flag | Description |
 |------|-------------|
-| `--json` | Emit machine-readable JSON instead of a human-formatted list. Each peer carries `fingerprint`, `node_name`, `addr`, and the full `public_key` (64 hex characters) |
+| `--json` | Emit machine-readable JSON instead of a human-formatted list. Each peer carries `fingerprint`, `node_name`, `addr`, and the full `public_key` (64 hex characters). When a daemon answered, each peer also carries `neighbors` (`node_name`, `fingerprint`, `public_key` per node); the field is absent otherwise |
 
 ### `infermesh peers add <INVITE>`
 
