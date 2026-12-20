@@ -79,7 +79,7 @@ The binary crate: CLI commands and HTTP handlers.
 | `handlers/status.rs` | `/v1/status`: mesh state and metrics, reduced for inference-scoped keys |
 | `handlers/embeddings.rs` | `/v1/embeddings`: local first, then mesh |
 | `handlers/pull.rs`, `peers.rs`, `invite.rs`, `trust.rs` | Management routes (admin scope) |
-| `handlers/metrics.rs`, `prom_metrics.rs` | `/metrics` |
+| `handlers/metrics.rs`, `src/prom_metrics.rs` | `/metrics` |
 | `handlers/dashboard/` | The web console and its static assets |
 | `handlers/common.rs` | Shared error mapping for local and relay failures |
 | `auth.rs` | API keys, scopes, per-key quotas and usage |
@@ -109,7 +109,8 @@ Build the inference backend and list its models
 Validate peers.json (a damaged file stops startup), load trust.toml
 Create self-signed TLS certificate from Ed25519 key (rcgen)
 Configure QUIC server with:
-  - Mutual TLS (TrustedClientsVerifier: admits trusted keys, or any key while TOFU is on)
+  - Mutual TLS (TrustedClientsVerifier: admits trusted keys, a key holding a
+    30-second rendezvous-brokered punch grant, or any key while TOFU is on)
   - ALPN: "infermesh/1"
   - Keep-alive: 2s pings, 10s idle timeout
 Bind QUIC endpoint on mesh-port
@@ -117,6 +118,8 @@ Trust the keys of saved peers; dial them in the background
 Start accept_connections loop (background)
 Start health_monitor loop (background, 30s interval)
 Start capability refresh loop (background, 30s) and trust.toml reload loop (3s)
+Start trusted-key reconcile loop (60s) and rate-limiter snapshot loop (10s)
+Optional: --connect dial, --rendezvous registration, --enable-directory, --lan-discovery
 Start axum HTTP server on port
 Write daemon.json
 ```
@@ -142,7 +145,9 @@ Save peers.json, remove daemon.json, release daemon.lock
 ### 3. Peer Connection (outbound via invite)
 
 ```
-Decode invite → (addr, public_key); a mesh3r- invite first looks the target's address up at the rendezvous
+Decode invite → (addr, public_key). A mesh3r- invite needs an open connection
+  to the rendezvous already: over it the node sends RequestConnect, which returns
+  the target's address and prompts the target to dial back (hole punch)
 Build client TLS config with PeerKeyVerifier (pins expected public key)
 QUIC connect to addr
 Open bidirectional stream → exchange CapabilityMessage JSON
@@ -159,8 +164,9 @@ Each bidirectional stream is classified by the "kind" in its first JSON line
 capability → capability exchange
   Extract peer's Ed25519 public key from their TLS certificate
   Exchange CapabilityMessage JSON
-  First one on a connection stores ConnectedPeer in peers map;
-  later ones refresh the peer's capabilities without resetting its metrics
+  From a key with no live entry: stores ConnectedPeer in peers map, trusts the
+  key, and saves the peer under its advertised listen port;
+  otherwise refreshes the peer's capabilities without resetting its metrics
 relay → relay request
   Read RelayHeader (JSON line)
   Read request body
@@ -191,10 +197,16 @@ Server → Client:
 
 On failure, Server → Client:
   Stream reset with a code: 1 denied by trust policy, 2 rate limited,
-  3 backend failed or node shutting down, 4 malformed request
+  3 backend failed or node shutting down, 4 malformed request,
+  5 pull not permitted (no allow_pull grant), 6 pull target unreachable
 ```
 
-The caller maps those codes to `403`, `429`, `502` and `502`.
+The caller maps those codes to `403`, `429`, `502`, `502`, `403` and `502`.
+
+A relay request is capped at 32 MiB and a non-streaming relay response at
+10 MiB. Capability, directory and punch-hint messages are capped at 64 KiB.
+The capability message carries a protocol version (currently 1); a mismatch is
+logged and the peers still connect.
 
 Besides `method` and `stream`, the header carries `kind` (the stream
 discriminator, `"relay"`) and an optional `request_id` for tracing a request
@@ -206,8 +218,8 @@ the peer on the connection, and are never forwarded onward):
 | Field | Meaning |
 |---|---|
 | `origin` | Hex Ed25519 public key of the node that first issued the request |
-| `origin_ts` | Unix seconds the originator signed at |
-| `origin_sig` | Hex Ed25519 signature over origin, timestamp, method, and SHA-256 of the body |
+| `origin_ts` | Unix seconds the originator signed at. A request more than 300 seconds out of step with the responder's clock is refused, so nodes need roughly synchronized clocks |
+| `origin_sig` | Hex Ed25519 signature over the domain prefix `infermesh-relay-v1`, origin, timestamp, method, and SHA-256 of the body |
 | `hops_remaining` | Forwards still permitted; each forward decrements it |
 | `path` | Node keys the request has already traversed, used to prevent loops |
 
@@ -215,7 +227,7 @@ Supported methods:
 - `"chat"` → forwarded to Ollama's `/api/chat`
 - `"generate"` → forwarded to Ollama's `/api/generate`
 - `"embed"` → forwarded to Ollama's `/api/embed` (embeddings fall back to mesh peers when the model is not available locally)
-- `"pull"` → asks the peer's backend to download a model and streams its progress back. The body names the node that should hold the model; a node that receives a pull addressed to one of its direct peers forwards it there, under the same hop limit and loop guard as inference, and otherwise runs it only if addressed to itself. The target requires a grant for the signed originator with `allow_pull`, which the open default never supplies
+- `"pull"` → asks the peer's backend to download a model and streams its progress back. The body names the node that should hold the model; a node that receives a pull addressed to one of its direct peers forwards it there, under the same hop limit and loop guard as inference, and otherwise runs it if it is addressed to itself, or names no target and came straight from the originator. A forwarding node applies its own trust policy to the originator first. The target requires a grant for the signed originator with `allow_pull`, which the open default never supplies, and accepts at most 10 pulls a minute from one originator on top of the grant's own rate limit
 
 The paths above are for the Ollama backend. A node configured with an OpenAI-compatible backend serves the same relay methods through the `Backend` trait; the relay wire format stays Ollama-shaped either way.
 
@@ -279,9 +291,22 @@ accepting requests (shutting down, or granting this node nothing), are left
 out of routing, of the model listings, and of what this node advertises
 onward.
 
+### Neighbor list
+
+The capability message also lists the nodes its sender is directly connected
+to, each as a public key and a name, capped at 64 entries. The entry for the
+recipient is left out, and nothing is listed for a recipient the sender's
+trust policy does not admit. This is what lets a pull be addressed to a node
+one hop out, and it is what `/v1/status` shows as a peer's `neighbors`. The
+list is the peer's claim and is not verified.
+
 ---
 
 ## Routing Algorithm
+
+A chat request that carries an image asks first for peers whose copy of the
+model advertises the `vision` capability (inferred from the model's name and
+family), and falls back to matching by name when none does.
 
 ### Request Flow
 
@@ -389,7 +414,7 @@ Not currently protected against:
 
 ![A node certificate is derived from its Ed25519 key and checked by both sides of the QUIC handshake](images/certificate-derivation.png)
 
-The server extracts the peer's Ed25519 public key from its certificate and checks it against the trusted-keys set. While trust-on-first-use is enabled (the default, so invites can be redeemed) an unknown key is admitted and remembered; with `--no-tofu` an unknown key is rejected. The client verifies the server's certificate contains the expected public key (from the invite code).
+The server extracts the peer's Ed25519 public key from its certificate and checks it against the trusted-keys set. While trust-on-first-use is enabled (the default, so invites can be redeemed) an unknown key is admitted and remembered; with `--no-tofu` an unknown key is rejected, except one that this node's registered rendezvous has just brokered a connection for, which is admitted for 30 seconds and not remembered. The client verifies the server's certificate contains the expected public key (from the invite code).
 
 ---
 
@@ -509,3 +534,9 @@ machine, give each its own `--data-dir`.
 | Logging | tracing | 0.1 | Structured logging |
 | Streaming | async-stream | 0.3 | SSE stream construction |
 | Errors | thiserror | 2.x | Error derive macros |
+| Certificates | x509-parser | 0.18 | Reading the public key out of a peer's certificate |
+| Hashing | sha2 | 0.11 | Request provenance and release checksums |
+| Discovery | mdns-sd | 0.21 | LAN discovery |
+| Metrics | prometheus | 0.14 | `/metrics` |
+| Files | fs4 | 1.x | The `daemon.lock` file lock |
+| Crypto | subtle | 2.x | Constant-time API key comparison |

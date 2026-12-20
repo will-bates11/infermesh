@@ -34,7 +34,7 @@ cargo build --release
 ## Code Style
 
 - Run `cargo fmt` before committing. PRs with unformatted code will fail CI.
-- Run `cargo clippy -- -D warnings` and fix all warnings before submitting.
+- Run `cargo clippy --all-targets --all-features -- -D warnings` and fix all warnings before submitting.
 - Do not add `#[allow(...)]` attributes to suppress clippy lints without discussion.
 - Keep comments minimal. Comments should explain *why*, not *what*.
 - Do not use the em dash character (U+2014) in committed content. Use commas, colons, semicolons, parentheses, or hyphens. The validation gate rejects it.
@@ -74,7 +74,7 @@ The Windows cross-check and the dashboard tests are skipped with a message when 
 | `cargo +<MSRV> check --workspace` | CI `msrv` (version read from `rust-version` in `Cargo.toml`) |
 | `cargo test --all` | CI `test`, host platform only |
 | `cargo build --release` | CI `test` |
-| `cargo check --target x86_64-pc-windows-gnu` | stands in for CI's Windows leg |
+| `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu` | stands in for CI's Windows leg |
 | `cargo audit` | CI `audit` |
 | dashboard markdown tests | not in CI |
 | release asset names | not in CI |
@@ -116,7 +116,7 @@ Commit message format:
 <optional body>
 ```
 
-Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`.
+Types: `feat`, `fix`, `docs`, `refactor`, `test`, `ci`, `chore`.
 
 Keep the summary under 72 characters. The body is optional and should explain *why* the change was made.
 
@@ -125,7 +125,7 @@ Keep the summary under 72 characters. The body is optional and should explain *w
 ## Pull Request Process
 
 1. Fork the repository and create a branch from `main`.
-2. Make your changes, ensuring `cargo fmt`, `cargo clippy -- -D warnings`, and `cargo test` all pass.
+2. Make your changes, ensuring `cargo fmt`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo test` all pass.
 3. Open a pull request against `main` with a clear description of the change and motivation.
 4. Respond to review feedback promptly. Stale PRs may be closed after 30 days of inactivity.
 

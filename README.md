@@ -26,16 +26,16 @@ If your goal is "share the models my machines can each already run, across all o
 - **Smart routing** - Requests are scored and routed to the best peer by latency, current load, failure rate, and what each peer currently holds in memory: a peer with the model already resident, on an accelerator, is preferred over one that would have to load it from disk. Failed requests automatically retry on alternative peers.
 - **True streaming** - Token-by-token SSE streaming works through mesh relay, not buffered.
 - **Persistent mesh** - Peers are saved to disk and automatically reconnected on restart.
-- **Local-first** - Always tries local Ollama first. Routes to the mesh only when local can't serve the request: the model is not pulled locally, or the local backend is unreachable.
+- **Local-first** - Always tries the local backend first (Ollama by default, or any OpenAI-compatible server; see [Configuration](#configuration)). Routes to the mesh only when local can't serve the request: the model is not pulled locally, or the local backend is unreachable.
 - **Prometheus metrics** - Request counters, latency histograms, and peer count at `/metrics`. Behind an admin-scoped API key when one is configured, since the endpoint labels counters with key names and peer names.
-- **Web console** - A self-contained page at `/dashboard`, in three parts. **Chat** is a full client over the mesh: multi-turn conversations kept in the browser (grouped by day, searchable, renamable), streaming replies with markdown and syntax highlighting, per-conversation instructions, copy, regenerate, edit and resend, and a line under each reply giving the model, token count, speed, and where it ran when the node can tell. **Mesh** shows connected peers with their health, routing scores and traffic, what models are reachable and through which peer, and a live log of recent routing decisions. **Settings** adds and removes peers at runtime, shows this node's invite, and views and edits the trust policy. Open `http://localhost:8080/dashboard`, or just `http://localhost:8080`.
+- **Web console** - A self-contained page at `/dashboard`, in three parts. **Chat** is a full client over the mesh: multi-turn conversations kept in the browser (grouped by day, searchable, renamable), streaming replies with markdown and syntax highlighting, per-conversation instructions, copy, regenerate, edit and resend, and a line under each reply giving the model, tokens generated, tokens per second, elapsed time, and where it ran when the node can tell. **Mesh** shows connected peers with their health, routing scores and traffic, what models are reachable and through which peer, and a live log of recent routing decisions. **Settings** adds and removes peers at runtime, shows this node's invite, and views and edits the trust policy. Open `http://localhost:8080/dashboard`, or just `http://localhost:8080`.
 
 ## Quick Start
 
 ### Prerequisites
 
 - [Rust](https://rustup.rs/) 1.88 or later (stable; 2024 edition)
-- [Ollama](https://ollama.com/) running locally with at least one model pulled
+- [Ollama](https://ollama.com/) running locally with at least one model pulled, or another OpenAI-compatible server (see [Configuration](#configuration))
 - To run the binary: the system's CA certificates (the `ca-certificates` package
   on Debian, Ubuntu and Alpine). Present on any ordinary desktop or server
   install; a minimal container image usually lacks them, and the daemon will
@@ -86,10 +86,14 @@ stable releases:
 
 ```bash
 docker run --rm -p 8080:8080 -p 9990:9990/udp \
+  --add-host=host.docker.internal:host-gateway \
   -v infermesh-data:/home/infermesh/.infermesh \
   ghcr.io/will-bates11/infermesh:latest \
   start --host 0.0.0.0 --ollama-url http://host.docker.internal:11434
 ```
+
+`--add-host` makes `host.docker.internal` resolve on Linux, where Docker Engine
+does not define it; Docker Desktop already does.
 
 To build the image from a checkout instead, run `docker build -t infermesh .`
 and use `infermesh` as the image name.
@@ -177,7 +181,10 @@ infermesh status --port 8080
       "accelerator": true,
       "loaded_models": ["mistral:latest"],
       "connected": true,
-      "accepting_requests": true
+      "accepting_requests": true,
+      "neighbors": [
+        { "node_name": "machine-c", "fingerprint": "7HkQm2VxPdR", "public_key": "<64 hex characters>" }
+      ]
     }
   ],
   "local_models": ["llama3.2:latest"],
@@ -242,7 +249,7 @@ Start HTTP proxy only (no mesh networking).
 
 ### API key for CLI commands
 
-`status`, `models`, `models pull` and `peers add` talk to a running daemon over HTTP. If that daemon has `[auth]` configured they need a key, taken from the first of these that is set:
+`status`, `models`, `models pull`, `peers add` and `peers list` talk to a running daemon over HTTP. If that daemon has `[auth]` configured they need a key, taken from the first of these that is set (`peers list` has no `--api-key` flag, so it starts at the second):
 
 1. `--api-key <KEY>`.
 2. The `INFERMESH_API_KEY` environment variable.
@@ -300,7 +307,8 @@ than presenting a local subset as the whole picture.
   "source": "daemon",
   "node_name": "node-a",
   "daemon_url": "http://127.0.0.1:8080",
-  "local": [{ "name": "alpha", "parameter_size": "7B", "quantization": "Q4_0" }],
+  "local": [{ "name": "alpha", "parameter_size": "7B", "quantization": "Q4_0",
+              "size": 4109865159, "modified_at": "2026-11-02T09:14:07Z" }],
   "mesh":  [{ "name": "beta",  "peer": "node-b" }],
   "models": [/* alias of `local`, for consumers of the original shape */]
 }
@@ -308,7 +316,9 @@ than presenting a local subset as the whole picture.
 
 `mesh` is `null` when the answer came from the backend, which cannot see the
 mesh at all, and `[]` when a daemon answered and no mesh models are reachable.
-`source` is `"daemon"` or `"backend"`.
+`source` is `"daemon"` or `"backend"`. A mesh entry's `peer` is `null` when the
+daemon answered an inference-scoped key, which is not told which peer serves a
+model.
 
 ### `infermesh models pull <MODEL>`
 
@@ -342,8 +352,8 @@ Query a running daemon's mesh state.
 
 ### Which node these commands talk to
 
-`status`, `models`, `models pull`, `peers add` and `health` reach a daemon over
-HTTP. `infermesh start` (and `infermesh proxy`) record their listening address
+`status`, `models`, `models pull`, `peers add`, `peers list` and `health` reach
+a daemon over HTTP. `infermesh start` (and `infermesh proxy`) record their listening address
 in `daemon.json` inside the data directory, and these commands read it back, so
 `--data-dir` selects the node on a host running several:
 
@@ -479,11 +489,9 @@ binary (`RELEASE_PUBLIC_KEY_HEX` in
 Self-update **fails closed**: a binary whose signature does not verify is
 never installed, and a build with the key removed refuses to update at all.
 
-Self-update is for binaries you installed yourself. No Homebrew, Scoop or
-winget package of InferMesh exists yet; the check below is in place for when
-one does. A binary that a package
-manager installed (Homebrew, Scoop, winget) is upgraded through that package
-manager, and `self-update` refuses to replace it, naming the command to run
+Self-update is for binaries you installed yourself. A binary that a package
+manager installed (Homebrew or Scoop; a winget install is recognized too, for
+when that package is accepted) is upgraded through that package manager, and `self-update` refuses to replace it, naming the command to run
 instead. The package manager keeps its own record of the installed version;
 replacing the binary underneath it would leave that record wrong, and its next
 upgrade could put an older binary back. `self-update --check` still reports
@@ -500,22 +508,25 @@ InferMesh exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for t
 
 ### Endpoints
 
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/health` | Health check (returns `"ok"`) |
-| `GET` | `/metrics` | Prometheus metrics (needs an admin-scoped API key when one is configured; see `[metrics] require_auth`) |
-| `GET` | `/dashboard` | Self-contained web console (chat, mesh health, settings) |
-| `GET` | `/v1/models` | List available models (local + mesh), each with a `infermesh` catalog extension |
-| `GET` | `/v1/models/{model}` | Retrieve one model from that listing |
-| `POST` | `/v1/chat/completions` | Chat completion (streaming and non-streaming) |
-| `POST` | `/v1/completions` | Text completion (streaming and non-streaming) |
-| `POST` | `/v1/embeddings` | Generate embeddings (served locally; falls back to mesh peers when the model is not available locally or the local backend is unreachable) |
-| `POST` | `/v1/models/pull` | Ask a node in the mesh to download/warm a model, streaming its progress |
-| `POST` | `/v1/peers` | Connect to a new peer by invite at runtime |
-| `DELETE` | `/v1/peers/{fingerprint}` | Disconnect and forget a peer at runtime |
-| `POST` | `/v1/invite` | Mint an invite code for this node |
-| `GET` / `POST` | `/v1/trust` | View or edit the per-peer trust policy (hot-reloaded) |
-| `GET` | `/v1/status` | Mesh status, peer list, routing metrics |
+The Key column applies when API keys are configured; with none, every route is open.
+
+| Method | Path | Key | Description |
+|--------|------|-----|-------------|
+| `GET` | `/health` | none | Health check (returns `"ok"`) |
+| `GET` | `/metrics` | admin | Prometheus metrics (the key requirement can be turned off; see `[metrics] require_auth`) |
+| `GET` | `/` | none | Redirects to `/dashboard` |
+| `GET` | `/dashboard` | none | Self-contained web console (chat, mesh health, settings). The page holds no secrets; the API calls it makes need a key like any other client |
+| `GET` | `/v1/models` | any | List available models (local + mesh), each with a `infermesh` catalog extension |
+| `GET` | `/v1/models/{model}` | any | Retrieve one model from that listing |
+| `POST` | `/v1/chat/completions` | any | Chat completion (streaming and non-streaming) |
+| `POST` | `/v1/completions` | any | Text completion (streaming and non-streaming) |
+| `POST` | `/v1/embeddings` | any | Generate embeddings (served locally; falls back to mesh peers when the model is not available locally or the local backend is unreachable) |
+| `GET` | `/v1/status` | any | Mesh status, peer list, routing metrics. An inference key gets a reduced view |
+| `POST` | `/v1/models/pull` | admin | Ask a node in the mesh to download/warm a model, streaming its progress |
+| `POST` | `/v1/peers` | admin | Connect to a new peer by invite at runtime |
+| `DELETE` | `/v1/peers/{fingerprint}` | admin | Disconnect and forget a peer at runtime |
+| `POST` | `/v1/invite` | admin | Mint an invite code for this node |
+| `GET` / `POST` | `/v1/trust` | admin | View or edit the per-peer trust policy (hot-reloaded) |
 
 Each `/v1/models` entry carries a `infermesh` extension (ignored by plain OpenAI clients) describing which nodes can serve the model and its aggregated metadata, so a client can see the whole fleet's coverage and pick by capability:
 
@@ -525,6 +536,8 @@ Each `/v1/models` entry carries a `infermesh` extension (ignored by plain OpenAI
                "parameter_size": "7B", "family": "llava", "capabilities": ["vision"],
                "context_length": 4096 } }
 ```
+
+A provider is `local`, `mesh:<node>` for a peer that serves the model itself, or `via:<node>` for a peer that can only forward the request a further hop. An inference-scoped key sees plain `mesh` in place of the last two, without the node name.
 
 Routing is capability-aware: a chat request carrying an image is preferentially routed to a peer whose model advertises `vision`, falling back to name matching when no peer advertises the capability.
 
@@ -593,7 +606,7 @@ crates/
 ### How routing works
 
 1. Client sends a request to the local InferMesh proxy.
-2. Proxy tries the local Ollama instance first.
+2. Proxy tries the local backend first (Ollama by default).
 3. If local can't serve it (model not pulled, or the local backend is unreachable), it queries the mesh for peers that have the model.
 4. Peers are ranked by routing score, lower being better: `latency + (active_load * 200) + lifetime_failure_penalty + (consecutive_failures * 500)`, plus 5000 if the peer reports the model is not currently loaded and 2000 if it reports nothing on an accelerator (weights configurable in `[mesh.routing]`). A peer that has not served a request yet is ranked at the median of those that have. A peer that serves the model itself is always tried before one that would forward the request a further hop.
 5. Request is sent to the best peer via encrypted QUIC relay.
@@ -619,6 +632,16 @@ url = "http://localhost:11434"
 port = 9990
 ```
 
+The local backend is Ollama by default. To serve from any OpenAI-compatible
+server instead (vLLM, llama.cpp's `llama-server`, LM Studio and the like), add a
+`[backend]` section with `kind = "openai"` and its `url`, plus an `api_key` if
+the server wants one. `kind = "auto"` probes `localhost` ports 11434, 8000 and
+8081 in that order and uses the first that answers. `--ollama-url` applies only
+when the kind is `ollama`.
+
+The example file also covers `[timeouts]`, `[cors]` (browser origins allowed to
+call the API), `[metrics]` and the `[mesh.routing]` weights.
+
 ### Data directory
 
 All persistent state is stored in `~/.infermesh/` (configurable with `--data-dir`):
@@ -626,12 +649,13 @@ All persistent state is stored in `~/.infermesh/` (configurable with `--data-dir
 ```
 ~/.infermesh/
   identity.key       # 32-byte Ed25519 secret key (mode 0o600 on Unix)
+  identity.key.bak   # The previous key, kept by infermesh init --rotate
   node_name.txt      # Display name (written by infermesh init --name)
   peers.json         # Saved peer connections for auto-reconnect
   infermesh.toml     # Optional config file
   trust.toml         # Per-peer trust policy (written by infermesh trust; absent until first used)
   rate_limiter.json  # Per-peer relay quota state, so a restart does not reset a peer's quota
-  daemon.json        # Address of the running daemon, read by status/models/health; removed on exit
+  daemon.json        # Where the running daemon listens, read by the CLI commands that talk to it; removed on exit
   daemon.lock        # Held while a daemon runs, so a second one cannot start on the same directory
 ```
 
@@ -653,7 +677,7 @@ See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the full security model inc
 - Rust 1.88 or later (stable, 2024 edition, resolver v3). The repository
   pins `channel = "stable"` in `rust-toolchain.toml`, so `rustup` picks
   up the right toolchain automatically.
-- On Windows with MSVC: MinGW may be needed for `dlltool` (ring crate dependency)
+- On Windows with the GNU toolchain (`x86_64-pc-windows-gnu`): MinGW on `PATH`, for `dlltool` (ring crate dependency). The MSVC toolchain needs only the Visual Studio build tools.
 
 ### Build
 
@@ -670,7 +694,7 @@ cargo run -- start --port 8080
 
 ### Windows with MinGW
 
-If you get linker errors related to `ring` on Windows:
+If you get linker errors related to `ring` with the GNU toolchain on Windows:
 
 ```bash
 # Add MinGW to PATH (adjust path for your installation)
@@ -680,14 +704,11 @@ cargo build --release
 
 ## Prebuilt Binaries
 
-**None are published yet.** There is no tagged release, so for now the only
-way to get a binary is to [build from source](#building-from-source) or use the
-[Docker image](#docker) built from this repository.
-
-The release pipeline is in place (`.github/workflows/release.yml`) and has not
-been run. When a `v*.*.*` tag is pushed it is set up to build binaries for
-Linux (x86_64), macOS (x86_64 and aarch64), and Windows (x86_64), and to
-publish for each platform:
+Each `v*.*.*` tag runs the release pipeline (`.github/workflows/release.yml`),
+which builds binaries for Linux (x86_64, glibc 2.28 or newer), macOS (x86_64 and
+aarch64) and Windows (x86_64) and attaches them to the
+[release](https://github.com/will-bates11/infermesh/releases). For each platform
+it publishes:
 
 - an archive (`infermesh-linux-x86_64.tar.gz`, `infermesh-macos-aarch64.tar.gz`,
   `infermesh-macos-x86_64.tar.gz`, `infermesh-windows-x86_64.zip`) with a

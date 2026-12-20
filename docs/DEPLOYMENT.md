@@ -197,7 +197,7 @@ that reaches its mesh port, with or without an invite.
 ### On each client
 
 ```bash
-infermesh start --connect "mesh3-..."   # the invite issued for this client
+infermesh start --connect "mesh3-..."   # the invite from the server
 ```
 
 After the first successful connect, the peer is saved in
@@ -334,23 +334,27 @@ affixes, anything else is exact. An empty `models = []` is the "explicit
 revoke" shape produced by `trust revoke`; `trust remove` deletes the
 entry instead.
 
-The rate limiter is per-peer (one token bucket per pubkey, shared
+The rate limiter is per-peer (one token bucket per originating pubkey, shared
 across concurrent streams). State is snapshotted to
 `~/.infermesh/rate_limiter.json` every ~10 seconds when buckets change,
 so a daemon restart preserves consumed-token state instead of giving
 attackers a free reset. Buckets idle for more than 24 hours are
 discarded on reload (they'd be fully refilled anyway).
 
-When a peer is denied, the QUIC stream is reset with a typed code
-(1 = denied, 2 = rate-limited). The originator's proxy decodes that
-and returns a clean HTTP status:
+When a peer refuses or fails a request, the QUIC stream is reset with a
+typed code. The originator's proxy decodes that and returns a clean HTTP
+status:
 
 - `403 Forbidden` with `error.type = "permission_denied"` when the
   responder's trust policy refused the request.
 - `429 Too Many Requests` with `error.type = "rate_limit_exceeded"`
   when the per-peer bucket was empty.
-- `502 Bad Gateway` only for unrelated relay failures (connection
-  reset, malformed response, etc.).
+- `403 Forbidden` with `error.code = "pull_not_permitted"` when a pull
+  lacks an `allow_pull` grant.
+- `502 Bad Gateway` with `error.type = "mesh_error"` when the peer's own
+  backend failed, it rejected the request as malformed, or a pull's target
+  could not be reached. A `502` naming no cause means the stream failed
+  without a code (connection reset, malformed response, etc.).
 
 For SSE streaming endpoints (`/v1/chat/completions` and `/v1/completions`
 with `stream: true`), a denial arrives as the same `403` / `429` JSON

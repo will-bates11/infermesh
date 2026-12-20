@@ -8,10 +8,13 @@ This guide covers the practical details of connecting InferMesh nodes across dif
 
 Each InferMesh node needs two ports:
 
-| Port | Protocol | Default | Purpose |
-|------|----------|---------|---------|
-| HTTP | TCP | 8080 | OpenAI-compatible API (clients connect here) |
-| Mesh | UDP | 9990 | QUIC peer-to-peer communication |
+| Port | Protocol | Default | Binds to | Purpose |
+|------|----------|---------|----------|---------|
+| HTTP | TCP | 8080 | `127.0.0.1` (change with `--host`) | OpenAI-compatible API (clients connect here) |
+| Mesh | UDP | 9990 | `0.0.0.0` | QUIC peer-to-peer communication |
+
+The HTTP API listens on loopback by default, so other machines cannot reach it
+until you start the node with `--host 0.0.0.0` or a specific address.
 
 QUIC runs over UDP, so make sure your firewall allows UDP traffic on the mesh port.
 
@@ -235,14 +238,16 @@ mesh3-<base58([1 family][ip bytes][2-byte port][32-byte Ed25519 pubkey][8-byte e
 Example (IPv4): `mesh3-...` (48-byte payload encoded as base58)
 Example (IPv6): `mesh3-...` (60-byte payload encoded as base58)
 
-`mesh2-` (IPv4 only) and the very first `mesh-` codes are still accepted
-on decode so invites issued before the format change keep working.
+The format can carry an IPv6 address, but the mesh listener currently binds
+IPv4 only (`0.0.0.0`), so in practice invites are IPv4.
+
+`mesh2-` (IPv4 only) and the very first codes (prefixed `mesh-` or with no
+prefix at all, and carrying no expiry or checksum) are still accepted on
+decode so invites issued before the format change keep working.
 
 - **Expiry:** By default, invite codes expire after **1 hour**. Use `--expires-hours` to lengthen if you need a wider redemption window, but treat each hour of validity as added exposure if the code leaks.
 - **Checksum:** A single XOR byte at the end allows typo detection.
 - **Identity pinning:** The Ed25519 public key in the invite is used to verify the peer's identity during the QUIC handshake. An intercepted invite cannot be used to impersonate the target peer.
-
-Legacy `mesh-` prefixed codes (no expiry, no checksum) are still accepted for backward compatibility.
 
 ---
 
@@ -269,7 +274,7 @@ The port is still held by a previous process. Wait a few seconds for the OS to r
 
 ### Models not routing through mesh
 
-InferMesh tries local Ollama first. If the model exists locally, it will always be served locally. Mesh routing only activates when the local Ollama doesn't have the requested model (or is unreachable).
+InferMesh tries the local backend first. If the model exists locally, it will always be served locally. Mesh routing only activates when the local backend doesn't have the requested model, is unreachable, or returns an error.
 
 ### Invite code rejected as expired
 

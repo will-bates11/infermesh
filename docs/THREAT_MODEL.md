@@ -19,7 +19,7 @@ InferMesh is designed for **trusted groups of users who want to share GPU resour
 
 All peer-to-peer communication uses **QUIC with mutual TLS (mTLS)**:
 
-- Each node generates an **Ed25519 keypair** at `infermesh init`. The private key is stored in `~/.infermesh/identity.key` (mode 0o600 on Unix).
+- Each node generates an **Ed25519 keypair** at `infermesh init`. The private key is stored in `~/.infermesh/identity.key` (mode 0o600 on Unix, an owner-only ACL on Windows).
 - For each QUIC connection, both sides present a **self-signed TLS certificate** backed by their Ed25519 key.
 - The certificate is verified by checking the embedded public key against the expected peer key, not by a certificate authority. This is sometimes called **key-pinning**.
 - **Both sides authenticate each other** (mTLS). An unauthenticated client cannot open a QUIC stream to a InferMesh node.
@@ -89,6 +89,15 @@ inlined, so the response carries `script-src 'self'` with no `unsafe-inline`.
 An injected `<script>` or `onerror=` handler is refused by the browser.
 `connect-src 'self'` means script that did somehow run could not send anything
 to another origin, and `default-src 'none'` refuses anything not named.
+`style-src 'self'` discards injected inline styles, `form-action 'none'` stops
+a form from posting anywhere, and `frame-ancestors 'none'` stops another site
+from framing the console.
+
+Conversations are kept in the browser's `localStorage`, including each reply's
+model, token counts, timing and where it ran. Unlike the API key they outlive
+the tab, and any script on the console's origin can read them. They are
+treated as untrusted input when read back: malformed entries are dropped, and
+every stored field is escaped or type-checked before it is painted.
 
 `scripts/test-dashboard-md.js` covers the renderer against a set of hostile
 payloads, asserting that every tag and attribute in the output comes from the
@@ -191,7 +200,8 @@ So the originator signs, and the responder evaluates the signature:
   limit to the **verified originator**, not to the peer on the connection.
 - A forwarder cannot forge the signature. If it substitutes its own identity
   instead, the request is judged as its own, which is the correct outcome.
-- A malformed or non-matching signature is a hard `400`-equivalent refusal.
+- A malformed or non-matching signature is a hard refusal: the stream is reset
+  as a bad request, which the caller's node reports as `502`.
   It is never silently downgraded to "judge this as the carrier", because that
   downgrade would be exactly the laundering path.
 - Timestamps must be within `MAX_CLOCK_SKEW_SECS` (300 s) of the responder's
@@ -356,7 +366,7 @@ InferMesh serves everything from one listener, so before this setting existed an
 - **Compromised peer node:** If a peer node is compromised, it can observe all inference requests it handles, including ones it merely forwards. InferMesh does not provide end-to-end encryption at the application layer beyond the transport.
 - **Denial of service:** Per-peer trust policy and token-bucket rate limiting (`trust.toml`, `infermesh trust`) bound what a peer may ask for and how often, on forwarded requests as well as direct ones. They do not bound the cost of an individual permitted request, so a peer within its quota can still occupy your GPU with expensive work.
 - **Invite code confidentiality:** Treat invite codes like passwords. Anyone who has the code can connect to your node during its validity window. Do not share invite codes in public channels.
-- **Key storage security:** The private key at `~/.infermesh/identity.key` is protected by filesystem permissions (0o600 on Unix). If an attacker has read access to your filesystem, they can steal the key. Full-disk encryption is recommended for production deployments.
+- **Key storage security:** The private key at `~/.infermesh/identity.key` is protected by filesystem permissions (0o600 on Unix, an owner-only ACL on Windows). If an attacker has read access to your filesystem, they can steal the key. Full-disk encryption is recommended for production deployments.
 - **API key strength:** InferMesh does not enforce a minimum API key length or complexity. Use a strong random key (e.g., `openssl rand -hex 32`).
 - **Replay attacks on API requests:** The HTTP API does not use request signing or nonces. A captured API request can be replayed if the API key is still valid.
 

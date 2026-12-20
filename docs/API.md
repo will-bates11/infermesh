@@ -119,23 +119,32 @@ infermesh_http_requests_total{path="/v1/models",status="200"} 7
 infermesh_http_request_duration_seconds_bucket{path="/v1/chat/completions",le="0.5"} 38
 ...
 
+# HELP infermesh_http_requests_by_key_total Authenticated HTTP requests by API key name and status code
+# TYPE infermesh_http_requests_by_key_total counter
+infermesh_http_requests_by_key_total{key="laptop",status="200"} 40
+
+# HELP infermesh_http_tokens_by_key_total Tokens attributed to each API key by kind (prompt or completion)
+# TYPE infermesh_http_tokens_by_key_total counter
+infermesh_http_tokens_by_key_total{key="laptop",kind="prompt"} 5120
+infermesh_http_tokens_by_key_total{key="laptop",kind="completion"} 18344
+
 # HELP infermesh_peers_connected Number of currently connected peers
 # TYPE infermesh_peers_connected gauge
 infermesh_peers_connected 2
 
-# HELP infermesh_mesh_relay_requests_total Mesh relay requests served by this node
+# HELP infermesh_mesh_relay_requests_total Mesh relay requests served by this node, by upstream method and outcome
 # TYPE infermesh_mesh_relay_requests_total counter
 infermesh_mesh_relay_requests_total{method="chat",outcome="success"} 18
 
-# HELP infermesh_mesh_relay_duration_seconds Time spent forwarding a relay request
+# HELP infermesh_mesh_relay_duration_seconds Time spent forwarding a relay request to local Ollama
 # TYPE infermesh_mesh_relay_duration_seconds histogram
 infermesh_mesh_relay_duration_seconds_bucket{method="chat",le="1"} 12
 
-# HELP infermesh_mesh_capability_exchange_failures_total Capability exchange failures
+# HELP infermesh_mesh_capability_exchange_failures_total Capability-exchange failures after a successful TLS handshake
 # TYPE infermesh_mesh_capability_exchange_failures_total counter
 infermesh_mesh_capability_exchange_failures_total 0
 
-# HELP infermesh_mesh_reconnect_attempts_total Reconnect attempts to known peers
+# HELP infermesh_mesh_reconnect_attempts_total Reconnect attempts to a previously-known peer, by outcome
 # TYPE infermesh_mesh_reconnect_attempts_total counter
 infermesh_mesh_reconnect_attempts_total{outcome="success"} 4
 infermesh_mesh_reconnect_attempts_total{outcome="failure"} 1
@@ -143,21 +152,21 @@ infermesh_mesh_reconnect_attempts_total{outcome="failure"} 1
 # Caller-side view: what happened when this node dialed OUT to a peer to serve
 # a model it lacked (the metrics above are the responder side of a relay).
 
-# HELP infermesh_mesh_peer_relay_total Relay requests this node sent to a peer, by peer and outcome
+# HELP infermesh_mesh_peer_relay_total Relay requests this node sent to a mesh peer, by peer and outcome
 # TYPE infermesh_mesh_peer_relay_total counter
 infermesh_mesh_peer_relay_total{peer="node-b",outcome="success"} 15
 infermesh_mesh_peer_relay_total{peer="node-b",outcome="failure"} 2
 infermesh_mesh_peer_relay_total{peer="node-c",outcome="rate_limited"} 1
 
-# HELP infermesh_mesh_peer_relay_duration_seconds Round-trip duration of a relay request sent to a peer
+# HELP infermesh_mesh_peer_relay_duration_seconds Round-trip duration of a relay request this node sent to a mesh peer
 # TYPE infermesh_mesh_peer_relay_duration_seconds histogram
 infermesh_mesh_peer_relay_duration_seconds_bucket{peer="node-b",le="1"} 11
 
-# HELP infermesh_mesh_relay_failover_total Relay attempts against a fallback peer after an earlier peer failed
+# HELP infermesh_mesh_relay_failover_total Relay attempts made against a fallback peer after an earlier peer failed
 # TYPE infermesh_mesh_relay_failover_total counter
 infermesh_mesh_relay_failover_total 3
 
-# HELP infermesh_mesh_peer_routing_score Current routing score for a peer (lower is better)
+# HELP infermesh_mesh_peer_routing_score Current routing score for a mesh peer (lower is better)
 # TYPE infermesh_mesh_peer_routing_score gauge
 infermesh_mesh_peer_routing_score{peer="node-b"} 120
 infermesh_mesh_peer_routing_score{peer="node-c"} 640
@@ -171,8 +180,12 @@ caller's own URL. A request that matches no route is counted under
 are requested.
 
 Outcome labels on `infermesh_mesh_peer_relay_total` are `success`, `failure`,
-`timeout`, `denied` (peer trust policy rejected the request), and
-`rate_limited` (peer quota exhausted).
+`denied` (peer trust policy rejected the request), and `rate_limited` (peer
+quota exhausted). A peer that times out is counted as `failure`.
+
+`infermesh_peers_connected` counts the peers listed in `/v1/status`, which
+includes a peer whose connection has just closed until this node has tried to
+reconnect to it.
 
 `infermesh_mesh_peer_routing_score` is read from the live peer table when
 `/metrics` is scraped, so it reflects each peer's standing at that moment and
@@ -180,7 +193,10 @@ a peer that has disconnected drops out rather than leaving a stale score
 behind. It is deliberately not sampled per request: a score includes the
 peer's in-flight penalty, so recording it at routing time froze one decision's
 transient value into the gauge and could rank a healthy peer worse than a
-failing one.
+failing one. The gauge is the measured part of the score only: latency, load
+and failures. The penalties for a model that is not loaded or not on an
+accelerator depend on the model being asked for and are added when a request
+is ranked, and a peer that has not served a request yet reads 0 here.
 
 ---
 
@@ -241,6 +257,7 @@ never costs an inference. All return `400` with
 | `model` missing, empty, or whitespace only | chat, completions, embeddings |
 | `messages` empty, or carrying no text, images, or tool calls | chat |
 | `prompt` empty or whitespace only | completions |
+| `prompt` given as an array with no entries or more than one (batches are not supported; `code: "unsupported_parameter"`) | completions |
 | `temperature` outside 0 to 2, or `top_p` outside 0 to 1 | chat, completions |
 | `presence_penalty` or `frequency_penalty` outside -2 to 2 | chat, completions |
 | `max_tokens` of 0 (on chat, `max_completion_tokens` is accepted as another name for the same limit) | chat, completions |
@@ -272,6 +289,11 @@ The peer resets the relay stream with a code that the caller decodes:
 | Peer's per-peer quota exhausted | `429` | `Peer '<node>' rate-limited this request` |
 | Peer reachable but its own backend failed | `502` | `Peer '<node>' could not serve this request: its backend failed` |
 | Peer rejected the request as malformed | `502` | `Peer '<node>' rejected this request as malformed or unsupported` |
+
+The `403` carries `"type": "permission_denied"` and the `429` carries
+`"type": "rate_limit_exceeded"`, with no `Retry-After` header: the quota is the
+peer's, and this node does not know when it refills. Both `502`s are
+`"type": "mesh_error"`.
 
 A peer running a build that predates these codes closes the stream without
 one, which still falls back to a generic `502` naming the peer.
@@ -325,10 +347,10 @@ Create a chat completion. Supports both streaming and non-streaming modes. Reque
 | `max_tokens` | int | No | *(model default)* | Maximum tokens to generate |
 | `stream` | bool | No | `false` | Enable SSE streaming |
 | `stop` | string or array | No | *(none)* | Stop sequences |
-| `presence_penalty` | float | No | `0.0` | Penalize tokens already in context |
-| `frequency_penalty` | float | No | `0.0` | Penalize frequently used tokens |
+| `presence_penalty` | float | No | *(backend default)* | Penalize tokens already in context. On an Ollama backend the two penalties become one `repeat_penalty` of `1 + max(presence, frequency)`, and a value of 0 or less has no effect |
+| `frequency_penalty` | float | No | *(backend default)* | Penalize frequently used tokens. See `presence_penalty` |
 | `n` | int | No | `1` | Number of completions. Values greater than `1` return `400 invalid_request_error` (only `1` is implemented). |
-| `user` | string | No | *(none)* | End-user identifier (passed through) |
+| `user` | string | No | *(none)* | End-user identifier. Accepted for client compatibility and not forwarded to the backend or to a peer |
 | `tools` | array | No | *(none)* | Tool/function definitions |
 | `tool_choice` | string or object | No | *(none)* | Tool choice mode. Forwarded to OpenAI-compatible backends; the native Ollama backend has no equivalent and ignores it. |
 | `stream_options.include_usage` | bool | No | `false` | When `true` on a streaming request, emits a final SSE chunk with `choices: []` and a populated `usage` object before `[DONE]`. |
@@ -423,7 +445,8 @@ data: {"error":{"message":"The server shut down before this response finished","
 
 | `type` | When |
 |--------|------|
-| `stream_error` | The peer serving the request failed or was lost after output had started |
+| `stream_error` | The local backend or the peer serving the request failed or was lost after output had started, with no more specific cause |
+| `permission_denied`, `rate_limit_exceeded`, `mesh_error` | The serving peer reset the stream after output had started, with one of the causes under [Mesh relay errors](#mesh-relay-errors) |
 | `server_shutdown` | This node was stopped and the reply was still running when its shutdown drain ran out |
 
 Treat a stream that ends without `data: [DONE]` as incomplete, whether or not an error frame precedes the end. The same applies to `/v1/completions`.
@@ -451,14 +474,16 @@ Create a text completion (legacy endpoint). Supports streaming and non-streaming
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `model` | string | Yes | - | Model name |
-| `prompt` | string | Yes | - | Text prompt |
-| `temperature` | float | No | *(model default)* | Sampling temperature |
+| `prompt` | string or one-element array | Yes | - | Text prompt. An array with no entries or several is refused with `400` |
+| `temperature` | float | No | *(model default)* | Sampling temperature. Must be between 0 and 2; outside that returns `400`. |
 | `top_p` | float | No | *(model default)* | Nucleus sampling threshold. Must be between 0 and 1; outside that returns `400`. |
 | `max_tokens` | int | No | *(model default)* | Maximum tokens to generate |
 | `stream` | bool | No | `false` | Enable SSE streaming |
 | `stop` | string or array | No | *(none)* | Stop sequences |
-| `presence_penalty` | float | No | `0.0` | Presence penalty |
-| `frequency_penalty` | float | No | `0.0` | Frequency penalty |
+| `presence_penalty` | float | No | *(backend default)* | Presence penalty. Handled as on [chat completions](#post-v1chatcompletions) |
+| `frequency_penalty` | float | No | *(backend default)* | Frequency penalty |
+| `n` | int | No | `1` | Values greater than `1` return `400` |
+| `stream_options.include_usage` | bool | No | `false` | When `true` on a streaming request, emits a final chunk with `choices: []` and a populated `usage` object before `[DONE]` |
 
 ### Non-streaming response
 
@@ -579,11 +604,15 @@ The target acts on a pull only if its trust policy holds a grant for this node's
 {"status":"success"}
 ```
 
+Once the `200` stream has started a later failure cannot change the status: the
+body simply ends. Treat a stream that ends without `{"status":"success"}` as
+failed. If both `peer` and `anywhere` are sent, `peer` is used.
+
 Errors:
 
 | Status | `code` | Meaning |
 |--------|--------|---------|
-| `400` | | Empty model, no target, or mesh disabled |
+| `400` | | Empty model (`code: "missing_required_parameter"`), no target, or mesh disabled |
 | `400` | `ambiguous_peer` | `peer` matches more than one node. The message lists them with their fingerprints; name the one you mean by fingerprint |
 | `403` | `pull_not_permitted` | The target has no grant for this node with `allow_pull` covering the model |
 | `403` | | The target, or the node in between, refused the request under its ordinary trust policy |
@@ -642,7 +671,7 @@ Forget a peer at runtime: close its connection and drop it from `peers.json` so 
 
 ## POST /v1/invite
 
-Mint a fresh invite code for this node so an operator can hand it to a peer (the console equivalent of `infermesh invite create`). Both fields are optional; `POST` with `{}` for a one-hour invite advertising this node's mesh endpoint.
+Mint a fresh invite code for this node so an operator can hand it to a peer (the console equivalent of `infermesh invite create`). Both fields are optional; `POST` with `{}` for a one-hour invite advertising this node's mesh endpoint. Requires a key with the `admin` [scope](#key-scopes) when authentication is configured.
 
 ### Request
 
@@ -664,6 +693,8 @@ Mint a fresh invite code for this node so an operator can hand it to a peer (the
 
 `local_only` is `true` when `addr` is a loopback address, which is what the default produces. Such an invite only works for a node on the same machine; show that to the user before the code is sent anywhere else.
 
+Errors: `400` when the mesh is disabled, when `addr` is not `ip:port`, or when `expires_hours` is out of range.
+
 ---
 
 ## GET / POST /v1/trust
@@ -676,7 +707,8 @@ View and edit the node's per-peer authorization policy, the same policy the rela
 {
   "default_allow": false,
   "grants": [
-    { "peer": "d6994ddb...c98530", "models": ["llama*"], "rate_per_minute": 60, "allow_pull": true }
+    { "peer": "d6994ddb...c98530", "models": ["llama*"], "rate_per_minute": 60,
+      "expires_at": null, "note": "Bob's laptop", "allow_pull": true }
   ],
   "peers": [
     { "peer": "d6994ddb...c98530", "fingerprint": "ctsuGZShfHz", "node_name": "workstation" }
@@ -684,7 +716,7 @@ View and edit the node's per-peer authorization policy, the same policy the rela
 }
 ```
 
-`allow_pull` appears on a grant only when it is set. A grant stores the peer's 64-hex public key. `peers` gives the same key's `fingerprint`, the short handle `/v1/status` and `infermesh peers list` use, and its `node_name` when that peer is connected right now. Join the two on `peer`.
+`allow_pull` appears on a grant only when it is set. `rate_per_minute`, `expires_at` (Unix seconds) and `note` are always present and `null` when unset. A revoked peer shows as a grant with `"models": []` and `"note": "revoked"`. A grant stores the peer's 64-hex public key. `peers` gives the same key's `fingerprint`, the short handle `/v1/status` and `infermesh peers list` use, and its `node_name` when that peer is connected right now. Join the two on `peer`.
 
 **`POST`** applies one edit (tagged by `action`) and returns the updated policy in the same shape as `GET`:
 
@@ -704,7 +736,7 @@ View and edit the node's per-peer authorization policy, the same policy the rela
 
 `peer` must be the 64-hex public key here; the fingerprint and node-name shorthand is a convenience of the `infermesh trust` command, which resolves it against the peers this node has saved.
 
-Errors: `400` (mesh disabled, malformed peer key, empty `models` on `add`, or an `expires_hours` too large to represent), `404` (`remove` for a peer that has no entry). These mirror the `infermesh trust` subcommands.
+Errors: `400` (mesh disabled, malformed peer key, empty `models` on `add`, or an `expires_hours` too large to represent), `404` (`remove` for a peer that has no entry), `500` (the policy could not be written to `trust.toml`). These mirror the `infermesh trust` subcommands.
 
 ---
 
@@ -796,10 +828,10 @@ That is enough to pick a model and see whether the mesh is up. It leaves out `pe
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `node_name` | string | This node's configured name (from `--name` or hostname) |
+| `node_name` | string | This node's name: the one saved by `infermesh init --name`, otherwise a two-word name derived from its public key |
 | `scope` | string | `"admin"` for this full view, `"inference"` for the reduced one |
 | `mesh_active` | bool | Whether mesh networking is enabled |
-| `peer_count` | int | Number of connected peers |
+| `peer_count` | int | Number of entries in `peers`. That includes a peer shown with `connected: false`, until this node has tried to reconnect to it |
 | `total_mesh_requests` | int | Requests this node has routed to a peer since the daemon started, successful or not. Counts attempts, so a request that failed over to a second peer counts twice. Does not fall when a peer disconnects |
 | `peers` | array | Per-peer details |
 | `peers[].addr` | string | Address of the peer's mesh endpoint |
@@ -810,22 +842,24 @@ That is enough to pick a model and see whether the mesh is up. It leaves out `pe
 | `peers[].connected` | bool | `false` once the connection to the peer has closed. The peer stays listed until this node has tried to reconnect, but nothing is routed to it and its models are not offered |
 | `peers[].accepting_requests` | bool | `false` while the peer is shutting down, or when its trust policy allows this node nothing. Not routed to in either case |
 | `peers[].neighbors` | array | Nodes the peer says it is connected to, leaving out this node and nodes this node is connected to itself. Each has `node_name`, `fingerprint` and `public_key` (64 hex). These are the nodes a pull can reach one hop out. The list is the peer's claim and is not verified. Not part of the inference-scope view |
-| `peers[].routing_score` | int | Current routing score (lower = better) |
+| `peers[].routing_score` | int | The measured part of the routing score (lower = better): latency, load and failures. It leaves out the per-model penalties for a model that is not loaded or not on an accelerator, and is 0 for a peer that has not served a request yet, which is ranked at the median when a request is routed |
 | `peers[].metrics.successes` | int | Successful requests routed to this peer over the current connection. The `metrics` block starts from zero each time the peer connects, so that a routing score does not carry failures from before a restart; a peer showing no traffic may still have been used earlier |
 | `peers[].metrics.failures` | int | Failed requests over the current connection |
 | `peers[].metrics.active_requests` | int | Currently in-flight requests |
 | `peers[].metrics.avg_latency_ms` | int | Exponential moving average latency |
 | `peers[].metrics.consecutive_failures` | int | Failures since the last success. Returns to zero on the next success |
-| `local_models` | array | Models available on local Ollama |
+| `local_models` | array | Models available on the local backend |
 | `mesh_models` | array | Models this node can route to through the mesh |
-| `recent_routes` | array | The most recent mesh routing decisions (up to 50), newest first: `model`, the `peer` chosen, its `score` at that moment, whether the attempt succeeded (`ok`), and `unix_secs` |
+| `recent_routes` | array | The most recent mesh routing decisions (up to 50), newest first: `model`, the `peer` chosen, its measured `score` at that moment (computed with the default weights, whatever `[mesh.routing]` sets), whether the attempt succeeded (`ok`), and `unix_secs` |
 | `auth_keys` | array | Per-key usage since the daemon started: `name`, `scope`, `rate_per_minute` (null when the key has no quota), `requests`, `prompt_tokens`, `completion_tokens`. Present only when keys are configured. Key values are never included |
 
 `mesh_models` covers both models a connected peer serves itself and models
 that peer can reach by forwarding one hop further. In the indirect case,
 `peer` names the peer this node would send the request to, not the node that
 ultimately serves it. A model reachable through more than one peer appears
-once, attributed to the peer that would be tried first.
+once, attributed to one of them. A peer that serves it directly is preferred
+over one that forwards; among equals the choice is arbitrary and is not the
+routing order.
 
 ---
 
@@ -849,11 +883,15 @@ All error responses follow the OpenAI error format:
 | `413` | `invalid_request_error` | Request body larger than 32 MiB (`code: "request_too_large"`) |
 | `401` | `authentication_error` | Missing or invalid API key |
 | `403` | `permission_error` | Valid key without the `admin` scope on a management route (`code: "insufficient_scope"`) |
+| `403` | `permission_denied` | A mesh peer's trust policy refused the request, or refused a pull (`code: "pull_not_permitted"`). See [Mesh relay errors](#mesh-relay-errors) |
 | `404` | `invalid_request_error` | No such route (`code: "unknown_route"`). The message names the method and path. `/v1/responses` is not supported and the message says to use `/v1/chat/completions` |
 | `429` | `rate_limit_error` | The API key's `rate_per_minute` is exhausted. Carries a `Retry-After` header with the whole seconds until the next request will be admitted |
-| `404` | `model_not_found` | The local backend reported the model missing and no mesh peer serves or can reach it |
+| `429` | `rate_limit_exceeded` | A mesh peer's quota for this node is exhausted. No `Retry-After` header |
+| `404` | `model_not_found` | The local backend reported the model missing and no mesh peer serves or can reach it. Also `GET /v1/models/{model}` for a model that is not listed |
+| `404` | `upstream_error` | The mesh is disabled and the local backend reported the model missing |
+| `404` | `not_found` | `DELETE /v1/peers/{fingerprint}` for an unknown peer, or a pull whose target cannot be found |
 | `502` | `upstream_error` | The local backend failed or could not be reached. If the mesh was tried and no peer serves the model, the message ends with "no mesh peer serves this model either"; this is returned in place of `model_not_found` because the model may well exist locally |
-| `502` | `mesh_error` | Mesh relay failed (all peers tried) |
+| `502` | `mesh_error` | Mesh relay failed (all peers tried), a peer's non-streaming response exceeded 10 MiB, or `POST /v1/peers` could not reach the peer |
 | `503` | `service_unavailable` | `GET /v1/models` only: the local backend is unreachable and no mesh models are available |
 | `500` | `internal_error` | Failed to parse upstream response |
 
@@ -863,8 +901,8 @@ All error responses follow the OpenAI error format:
 
 When a request arrives:
 
-1. **Local first** - The request is sent to the local Ollama instance.
-2. **Mesh fallback** - If local fails (model not found, Ollama down), the mesh is queried for peers that have the requested model.
+1. **Local first** - The request is sent to the local backend.
+2. **Mesh fallback** - If local fails (model not found, backend down), the mesh is queried for peers that have the requested model.
 3. **Scored ranking** - Peers are ranked by routing score (lower is better):
    ```
    score = avg_latency_ms
@@ -872,13 +910,16 @@ When a request arrives:
          + (failures / total_requests) * 1000
          + (consecutive_failures * 500)
          + 5000 if the peer reports the model is not currently loaded
-         + 2000 if the peer reports nothing loaded on an accelerator
+         + 2000 if the peer has models loaded and none is on an accelerator
    ```
    The weights are the defaults of `[mesh.routing]` in `infermesh.toml`. A
    peer that has not completed a request yet is ranked at the median of the
    peers that have, rather than at zero. A peer that serves the model itself
    is always tried before a peer that would forward the request one hop
-   further.
+   further; the two load penalties apply only to peers that serve the model
+   themselves. A chat request that carries an image prefers peers whose copy
+   of the model advertises the `vision` capability, and falls back to matching
+   by name when none does.
 4. **Retry on failure** - If the best peer fails, the next-best is tried automatically.
 5. **Transparent** - The client sees a standard OpenAI response regardless of which node served it.
 
