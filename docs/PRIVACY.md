@@ -5,7 +5,7 @@ service, account, or server operated by the project, and the software sends
 nothing to the project or to any analytics provider. It has no telemetry.
 
 This document describes what an InferMesh node sends, to whom, and what it
-keeps. It describes version 0.1.1.
+keeps. It describes version 0.1.0 and later.
 
 ## What leaves a node
 
