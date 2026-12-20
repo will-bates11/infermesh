@@ -8,6 +8,8 @@ All notable changes to InferMesh are documented here.
 
 ### Added
 
+- A workflow (`.github/workflows/docker.yml`) that builds the container image for linux/amd64 and linux/arm64 on a `vX.Y.Z` tag and pushes it to `ghcr.io/will-bates11/infermesh`, tagged with the version, and with `latest` for a tag that is not a pre-release. Each architecture builds on a runner of its own architecture. It has not run yet: no tag has been pushed, so no image is published.
+
 - `infermesh models pull --peer` reaches a node one hop past a connected peer, so a spoke of a hub-and-spoke mesh can provision another spoke. The peer in between forwards the request and streams the progress back, under the same hop limit and loop guard as forwarded inference. `--peer` (and `peer` on `POST /v1/models/pull`) now takes a node name, a fingerprint or a full public key; a name shared by two nodes is an error that lists both, never a guess. An unknown node gets a `404` listing the nodes that can be reached and through which peer. `--anywhere` still picks a connected peer only.
 
 - A pull permission on trust grants: `allow_pull = true` in `trust.toml`, `--allow-pull` on `infermesh trust add`, `"allow_pull": true` on the `add` action of `POST /v1/trust`. `trust list` and the console's trust table show it. A refused pull is a `403` with code `pull_not_permitted` that names the permission. Each node also limits pulls to 10 per minute per originating node.
