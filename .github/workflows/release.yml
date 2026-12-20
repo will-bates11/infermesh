@@ -105,7 +105,8 @@ jobs:
         run: |
           # macOS ships shasum and no sha256sum; the Linux build image is the
           # other way round. Both print the same "<hash>  <name>" line.
-          shasum() { if command -v shasum >/dev/null 2>&1; then command shasum "$@"; else shift 2; sha256sum "$@"; fi; }
+          # type -P looks on PATH only, so it does not find this function.
+          shasum() { if type -P shasum >/dev/null 2>&1; then command shasum "$@"; else shift 2; sha256sum "$@"; fi; }
           mkdir -p dist
           cp target/${{ matrix.target }}/release/${{ matrix.artifact }} dist/infermesh
           cp README.md LICENSE dist/
