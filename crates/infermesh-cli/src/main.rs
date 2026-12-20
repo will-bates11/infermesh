@@ -922,7 +922,7 @@ async fn run() -> Result<()> {
             let node_name = resolve_node_name(&data_dir, Some(&identity));
 
             // Start mesh
-            let mesh_bind: SocketAddr = format!("0.0.0.0:{mesh_port}")
+            let mesh_bind: SocketAddr = format!("[::]:{mesh_port}")
                 .parse()
                 .expect("mesh bind address is valid");
             let accept_any = !no_tofu;
@@ -1225,7 +1225,10 @@ async fn run() -> Result<()> {
             // daemon restart, and the set stays bounded over time.
             mesh.spawn_trusted_keys_reconciler();
 
-            tracing::info!(port = mesh_port, "mesh listening on 0.0.0.0");
+            tracing::info!(
+                port = mesh_port,
+                "mesh listening on all interfaces, IPv4 and IPv6"
+            );
 
             // Start HTTP proxy with mesh-aware state
             let auth = Arc::new(AuthState::from_config(&config.auth));
@@ -1386,8 +1389,7 @@ async fn run() -> Result<()> {
                 eprintln!("Connecting to peer at {}...", invite.addr);
 
                 // Temporary mesh to do the connection test
-                let mesh_bind: SocketAddr =
-                    "0.0.0.0:0".parse().expect("0.0.0.0:0 is a valid address");
+                let mesh_bind: SocketAddr = "[::]:0".parse().expect("[::]:0 is a valid address");
                 let node_name = resolve_node_name(&data_dir, Some(&identity));
 
                 // The accept subcommand is a one-shot connection test;

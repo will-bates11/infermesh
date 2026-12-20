@@ -172,7 +172,7 @@ infermesh init --name "<machine name>"
 
 ### On the server
 
-Start the daemon. It binds to `0.0.0.0:9990` by default, which is fine:
+Start the daemon. It binds the mesh port (9990) on every interface by default, which is fine:
 WireGuard is the only network the server should be accepting QUIC on,
 but we leave the OS firewall responsible for that (covered below):
 

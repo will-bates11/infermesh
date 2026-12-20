@@ -11,7 +11,7 @@ Each InferMesh node needs two ports:
 | Port | Protocol | Default | Binds to | Purpose |
 |------|----------|---------|----------|---------|
 | HTTP | TCP | 8080 | `127.0.0.1` (change with `--host`) | OpenAI-compatible API (clients connect here) |
-| Mesh | UDP | 9990 | `0.0.0.0` | QUIC peer-to-peer communication |
+| Mesh | UDP | 9990 | `[::]` (IPv4 and IPv6) | QUIC peer-to-peer communication |
 
 The HTTP API listens on loopback by default, so other machines cannot reach it
 until you start the node with `--host 0.0.0.0` or a specific address.
@@ -238,8 +238,9 @@ mesh3-<base58([1 family][ip bytes][2-byte port][32-byte Ed25519 pubkey][8-byte e
 Example (IPv4): `mesh3-...` (48-byte payload encoded as base58)
 Example (IPv6): `mesh3-...` (60-byte payload encoded as base58)
 
-The format can carry an IPv6 address, but the mesh listener currently binds
-IPv4 only (`0.0.0.0`), so in practice invites are IPv4.
+The mesh listener is one socket that takes IPv4 and IPv6, so an invite of
+either family can be redeemed. On a host with no IPv6 stack it listens on
+IPv4 only and says so in the log at startup.
 
 `mesh2-` (IPv4 only) and the very first codes (prefixed `mesh-` or with no
 prefix at all, and carrying no expiry or checksum) are still accepted on

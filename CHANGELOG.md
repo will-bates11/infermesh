@@ -6,8 +6,13 @@ All notable changes to InferMesh are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- The mesh listener accepts IPv6 as well as IPv4, on one socket. An invite could always carry an IPv6 address, but nothing was listening on one. A host with no IPv6 stack falls back to IPv4 and logs a warning.
+
 ### Fixed
 
+- A node whose backend could not be reached advertised its peers' models as reachable through it and then failed every request for them. It now forwards such a request to a peer that serves the model, so a node with no backend works as a pure relay. A backend that was reached and then failed is still reported to the caller and not retried elsewhere.
 - Web console: the line under a reply could name the wrong node. When two peers held the same model it named the one the status lists for that model, whichever peer had served the request. It now reads the routing log after the reply and names the peer in the matching record. It says nothing when that record cannot be singled out (another client routed a request at the same moment, or the key in use is not shown the routing log).
 - Web console: a numbered list interrupted by a code block restarted at 1 after it. A list now keeps the number its first line carries.
 - `recent_routes[].score` in `GET /v1/status` was computed with the default routing weights. It now uses the node's `[mesh.routing]` weights, as `peers[].routing_score` does.

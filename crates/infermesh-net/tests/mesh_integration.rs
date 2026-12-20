@@ -1498,3 +1498,91 @@ async fn score_weights_are_the_configured_ones() {
         "a tuned weight must change the recorded score"
     );
 }
+
+async fn make_mesh_bound(name: &str, bind: &str) -> Mesh {
+    let backend: Arc<dyn infermesh_core::backend::Backend> = Arc::new(
+        infermesh_core::backend_ollama::OllamaBackend::new("http://localhost:11434").unwrap(),
+    );
+    Mesh::new(
+        NodeIdentity::generate(),
+        bind.parse().unwrap(),
+        name.to_string(),
+        backend,
+        None,
+        true,
+        infermesh_net::metrics::ScoreWeights::default(),
+        None,
+        infermesh_net::transport::TransportTimeouts::default(),
+    )
+    .await
+    .unwrap()
+}
+
+/// A node listening on the IPv6 wildcard takes connections over both
+/// families, and dials both. The daemon binds this way, so each direction
+/// here is one an existing IPv4 mesh depends on, plus the IPv6 one that an
+/// invite could always name and nothing answered.
+#[tokio::test]
+async fn wildcard_listener_serves_ipv4_and_ipv6() {
+    init_crypto();
+    let server = Arc::new(make_mesh_bound("server", "[::]:0").await);
+    let port = server.local_addr().port();
+    let accept = Arc::clone(&server);
+    tokio::spawn(async move { accept.accept_connections().await });
+    let key = server.identity().public_key_bytes();
+
+    // An IPv4-only node dials the server's IPv4 address.
+    let v4_client = Arc::new(make_mesh_bound("v4-client", "127.0.0.1:0").await);
+    let v4: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    v4_client
+        .connect_to_peer(&InviteData::new(v4, key))
+        .await
+        .expect("IPv4 must still reach a wildcard listener");
+
+    // A second wildcard node dials the server's IPv6 address.
+    let v6_client = Arc::new(make_mesh_bound("v6-client", "[::]:0").await);
+    let v6: SocketAddr = format!("[::1]:{port}").parse().unwrap();
+    v6_client
+        .connect_to_peer(&InviteData::new(v6, key))
+        .await
+        .expect("IPv6 must reach a wildcard listener");
+
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(server.peer_count().await, 2);
+    for peer in server.connected_peers().await {
+        assert_eq!(
+            peer.addr.ip(),
+            peer.addr.ip().to_canonical(),
+            "{} is recorded at a mapped address",
+            peer.node_name
+        );
+        assert!(peer.addr.ip().is_loopback(), "{}", peer.addr);
+    }
+
+    // A wildcard node dials an IPv4-only node: its one socket is IPv6, and
+    // the IPv4 destination must still be reachable from it.
+    let v4_only = Arc::new(make_mesh_bound("v4-only", "127.0.0.1:0").await);
+    let v4_only_addr = v4_only.local_addr();
+    let accept = Arc::clone(&v4_only);
+    tokio::spawn(async move { accept.accept_connections().await });
+    v6_client
+        .connect_to_peer(&InviteData::new(
+            v4_only_addr,
+            v4_only.identity().public_key_bytes(),
+        ))
+        .await
+        .expect("a wildcard node must still dial IPv4 peers");
+}
+
+/// An IPv4 peer seen through a dual-family socket arrives as an IPv4-mapped
+/// IPv6 address. It is saved and shown as the IPv4 address it is.
+#[test]
+fn mapped_ipv4_addresses_are_made_plain() {
+    use infermesh_net::transport::canonical_addr;
+    let mapped: SocketAddr = "[::ffff:192.0.2.7]:9990".parse().unwrap();
+    assert_eq!(canonical_addr(mapped), "192.0.2.7:9990".parse().unwrap());
+    let v6: SocketAddr = "[2001:db8::1]:9990".parse().unwrap();
+    assert_eq!(canonical_addr(v6), v6);
+    let v4: SocketAddr = "192.0.2.7:9990".parse().unwrap();
+    assert_eq!(canonical_addr(v4), v4);
+}

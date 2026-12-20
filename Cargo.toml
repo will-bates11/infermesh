@@ -89,6 +89,9 @@ subtle = "2"
 
 # QUIC
 quinn = "0.11"
+# Already in the tree through quinn and tokio. Named so the mesh socket can be
+# opened for IPv4 and IPv6 together, which std cannot ask for.
+socket2 = "0.6"
 rustls = { version = "0.23", features = ["ring", "std"] }
 rcgen = "0.14"
 

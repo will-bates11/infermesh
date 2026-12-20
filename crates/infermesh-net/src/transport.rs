@@ -201,12 +201,66 @@ pub fn build_client_config(
 }
 
 /// Start a QUIC endpoint that can both listen and connect.
+///
+/// Binding the IPv6 wildcard (`[::]`) opens one socket that takes IPv4 and
+/// IPv6 traffic alike. If the host has no IPv6 stack, the same port is bound
+/// on the IPv4 wildcard instead, so a node on such a host still starts. Any
+/// other address is bound exactly as given.
 pub async fn create_endpoint(
     bind_addr: SocketAddr,
     server_config: quinn::ServerConfig,
 ) -> Result<quinn::Endpoint, TransportError> {
-    let endpoint = quinn::Endpoint::server(server_config, bind_addr)?;
-    Ok(endpoint)
+    let wildcard_v6 = matches!(bind_addr, SocketAddr::V6(a) if a.ip().is_unspecified());
+    if !wildcard_v6 {
+        return Ok(quinn::Endpoint::server(server_config, bind_addr)?);
+    }
+
+    match dual_stack_socket(bind_addr) {
+        Ok(socket) => {
+            let runtime = quinn::default_runtime()
+                .ok_or_else(|| TransportError::Config("no async runtime is running".to_string()))?;
+            Ok(quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(server_config),
+                socket,
+                runtime,
+            )?)
+        }
+        Err(e) => {
+            let v4 = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), bind_addr.port());
+            tracing::warn!(
+                error = %e,
+                "could not open an IPv6 mesh socket; listening on IPv4 only"
+            );
+            Ok(quinn::Endpoint::server(server_config, v4)?)
+        }
+    }
+}
+
+/// A UDP socket on the IPv6 wildcard that also receives IPv4.
+///
+/// Whether an IPv6 socket takes IPv4 by default differs by system: Linux and
+/// macOS usually do, Windows does not. Clearing `IPV6_V6ONLY` before binding
+/// asks for it everywhere instead of depending on the default.
+fn dual_stack_socket(bind_addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    socket.set_only_v6(false)?;
+    socket.bind(&bind_addr.into())?;
+    Ok(socket.into())
+}
+
+/// The address a peer is at, in its plain form.
+///
+/// On a socket that takes both families an IPv4 peer shows up as an
+/// IPv4-mapped IPv6 address (`::ffff:192.0.2.1`). Peers are saved, shown and
+/// handed to other nodes by address, so the mapped form is turned back into
+/// the IPv4 address it stands for.
+pub fn canonical_addr(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
 fn verify_ed25519(

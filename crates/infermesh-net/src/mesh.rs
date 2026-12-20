@@ -1341,7 +1341,7 @@ impl Mesh {
         kind: StreamKind,
         data: &[u8],
     ) {
-        let remote_addr = connection.remote_address();
+        let remote_addr = transport::canonical_addr(connection.remote_address());
         match kind {
             StreamKind::PunchHint => {
                 let Some(pusher_key) = connection_peer_key(connection) else {
@@ -1669,7 +1669,7 @@ impl Mesh {
         self: Arc<Self>,
         connection: Connection,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let remote_addr = connection.remote_address();
+        let remote_addr = transport::canonical_addr(connection.remote_address());
         tracing::info!(remote_addr = %remote_addr, "incoming connection");
 
         let mesh = Arc::clone(&self);
