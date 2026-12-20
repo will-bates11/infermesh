@@ -4892,3 +4892,111 @@ async fn pull_permission_is_set_and_cleared_through_the_trust_api() {
     assert!(policy["grants"][0].get("allow_pull").is_none(), "{policy}");
     assert!(!may_pull());
 }
+
+/// Two spokes joined by a hub whose backend is `hub_backend`. Only spoke C
+/// serves `on-c`. Returns spoke B's proxy address, and the meshes so they
+/// stay alive for the test.
+async fn spokes_through_hub(
+    hub_backend: String,
+) -> (SocketAddr, Vec<Arc<infermesh_net::mesh::Mesh>>) {
+    let ollama_b = mock_ollama(vec!["on-b"], "from-b").await;
+    let ollama_c = mock_ollama(vec!["on-c"], "from-c").await;
+    let (hub, hub_addr) = make_mesh_node("hub", hub_backend).await;
+    let (spoke_b, _) = make_mesh_node("spoke-b", format!("http://{ollama_b}")).await;
+    let (spoke_c, _) = make_mesh_node("spoke-c", format!("http://{ollama_c}")).await;
+    for (mesh, model) in [(&spoke_b, "on-b"), (&spoke_c, "on-c")] {
+        mesh.update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: model.to_string(),
+            ..Default::default()
+        }])
+        .await;
+    }
+
+    let invite =
+        infermesh_crypto::invite::InviteData::new(hub_addr, hub.identity().public_key_bytes());
+    spoke_b.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    spoke_c.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    hub.broadcast_capabilities_if_changed().await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    let proxy_b = serve_node_proxy(Arc::clone(&spoke_b), "spoke-b").await;
+    (proxy_b, vec![hub, spoke_b, spoke_c])
+}
+
+/// #168: a hub run only to relay has no backend to reach. It advertised the
+/// spokes' models as reachable through it and then failed every request for
+/// them, because it forwarded only when its backend answered "no such model"
+/// and a connection failure is not that answer.
+#[tokio::test]
+async fn relay_only_hub_forwards_when_its_backend_is_unreachable() {
+    init_crypto();
+    // Nothing listens on port 1.
+    let (proxy_b, _meshes) = spokes_through_hub("http://127.0.0.1:1".to_string()).await;
+    let client = reqwest::Client::new();
+
+    // The relay carries a streamed and an unstreamed reply the same way, as
+    // bytes on one QUIC stream, so one request covers the forwarding path.
+    let resp = client
+        .post(format!("http://{proxy_b}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "on-c",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "a hub with no backend must pass the request on"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"].as_str().unwrap(),
+        "from-c",
+        "the answer must come from the spoke that serves it"
+    );
+
+    // A model nobody serves is still refused, not passed around.
+    let resp = client
+        .post(format!("http://{proxy_b}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "nobody-has-this",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), 200, "an unserved model must not succeed");
+}
+
+/// The other side of #168: a hub whose backend was reached and then failed
+/// must not hand the request to another peer. The request may already have
+/// run, so the failure goes back to the caller.
+#[tokio::test]
+async fn hub_does_not_forward_when_its_backend_was_reached_and_failed() {
+    init_crypto();
+    // Reachable, and answers every inference call with 500.
+    let broken = broken_ollama(vec!["on-c"]).await;
+    let (proxy_b, _meshes) = spokes_through_hub(format!("http://{broken}")).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_b}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "on-c",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    // Spoke B may route straight to nobody but the hub: it has no link to C.
+    assert_eq!(status, 502, "a failed backend is reported, got {text}");
+    assert!(
+        !text.contains("from-c"),
+        "the request must not have been run on another peer: {text}"
+    );
+}

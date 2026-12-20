@@ -93,6 +93,14 @@ impl BackendError {
     pub fn is_model_not_found(&self) -> bool {
         matches!(self, BackendError::Api { status: 404, .. })
     }
+
+    /// True when no connection to the backend could be made at all: nothing
+    /// listening, or a node run without a backend. The request never reached
+    /// a model, so handing it to a peer cannot run it twice. A backend that
+    /// was reached and then failed is not this.
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, BackendError::Http(e) if e.is_connect())
+    }
 }
 
 /// Newline-delimited JSON bytes stream returned from streaming endpoints.

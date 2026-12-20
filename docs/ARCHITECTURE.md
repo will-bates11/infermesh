@@ -241,6 +241,12 @@ peer that can serve the model, forwards the request there, and pipes the
 response back unchanged. Spokes on a hub-and-spoke mesh can therefore reach
 each other's models without being directly connected.
 
+The same happens when the node's backend cannot be reached at all, so a node
+with no backend can sit in the middle of a mesh purely as a relay. A backend
+that was reached and then failed is not forwarded: the request may already
+have run, so that error goes back to the caller. When no forward is possible
+the caller gets the error the node saw locally.
+
 Three properties keep this bounded and safe:
 
 - **Budget.** `hops_remaining` starts at `DEFAULT_MAX_RELAY_HOPS` (2) and is

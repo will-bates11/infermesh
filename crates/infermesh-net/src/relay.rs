@@ -548,7 +548,7 @@ async fn relay_through_backend(
                 // read_to_end(MAX_RELAY_RESPONSE_BYTES), so no NDJSON
                 // framing is needed here.
                 Ok(resp) => send.write_all(&serde_json::to_vec(&resp)?).await?,
-                Err(e) if e.is_model_not_found() => {
+                Err(e) if may_forward(&e) => {
                     forward_or(send, e, header, body, &req.model, forward).await?
                 }
                 Err(e) => return Err(map_backend_err(e)),
@@ -622,9 +622,20 @@ async fn stream_or_forward(
             }
             Ok(())
         }
-        Err(e) if e.is_model_not_found() => forward_or(send, e, header, body, model, forward).await,
+        Err(e) if may_forward(&e) => forward_or(send, e, header, body, model, forward).await,
         Err(e) => Err(map_backend_err(e)),
     }
+}
+
+/// Whether a local failure leaves the request free to go to another peer.
+///
+/// Either this node does not have the model, or its backend could not be
+/// reached at all, which is the standing state of a node run only to relay.
+/// In both cases nothing here has started generating. A backend that was
+/// reached and then failed is different: the request may have run, so that
+/// error goes back to the caller instead of being retried elsewhere.
+fn may_forward(e: &BackendError) -> bool {
+    e.is_model_not_found() || e.is_unreachable()
 }
 
 /// Forward `model` onward and pipe the peer's bytes back, or surface `local`
@@ -632,8 +643,8 @@ async fn stream_or_forward(
 ///
 /// Not being able to forward is the normal case, not an error path: a request
 /// with no hop budget left, from a peer predating multi-hop, or arriving at a
-/// node with no onward route all end here and get the original
-/// model-not-found, which is what the caller would have seen before.
+/// node with no onward route all end here and get the error this node saw
+/// locally, which is what the caller would have seen before.
 async fn forward_or(
     send: &mut quinn::SendStream,
     local: BackendError,
