@@ -6,9 +6,15 @@ All notable changes to InferMesh are documented here.
 
 ## [Unreleased]
 
+---
+
+## [0.1.0] - 2026-12-20
+
+The first published release. It includes everything under "Development before the first release" below.
+
 ### Added
 
-- The release signing public key is embedded in the binary, so `infermesh self-update` can verify a signed release. No release has been published yet.
+- The release signing public key is embedded in the binary, so `infermesh self-update` can verify a signed release.
 
 - A workflow (`.github/workflows/docker.yml`) that builds the container image for linux/amd64 and linux/arm64 on a `vX.Y.Z` tag and pushes it to `ghcr.io/will-bates11/infermesh`, tagged with the version, and with `latest` for a tag that is not a pre-release. Each architecture builds on a runner of its own architecture. It has not run yet: no tag has been pushed, so no image is published.
 
@@ -167,9 +173,9 @@ All notable changes to InferMesh are documented here.
 
 ---
 
-## [0.1.0]
+## Development before the first release
 
-The initial version, developed across five phases. It was never published as a tagged release; `0.1.0` is the version the workspace has carried since.
+The initial version, developed across five phases before anything was published. It shipped as part of `0.1.0`.
 
 ### Added
 
