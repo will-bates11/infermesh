@@ -44,7 +44,10 @@ jobs:
             artifact: infermesh
             raw_asset: infermesh-macos-aarch64
             archive_asset: infermesh-macos-aarch64.tar.gz
-          - os: macos-13
+          # Cross-compiled on the arm64 runner. GitHub retired its last Intel
+          # macOS runner label this workflow used, and a job asking for a
+          # label that no longer exists waits in the queue forever.
+          - os: macos-latest
             target: x86_64-apple-darwin
             artifact: infermesh
             raw_asset: infermesh-macos-x86_64
