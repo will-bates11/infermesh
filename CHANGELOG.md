@@ -6,6 +6,17 @@ All notable changes to InferMesh are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- The web console's chat view is redesigned. A new conversation opens with the message box in the middle of the view; once it starts, what you asked sits in a bubble on the right and the reply is plain text across the column. The model picker, instructions (the former system prompt) and send button are inside the message box.
+- Each reply ends with a line giving the model, tokens generated, tokens per second and elapsed time. It also says where the reply ran (`this node`, or `via <peer>`) when that is certain: the node has the model itself, or exactly one peer advertises it. With several candidate peers it says nothing.
+
+### Added
+
+- Chat: conversations are grouped by day and can be searched (titles and message text) and renamed. The conversation list can be folded away on wide screens.
+- Chat: edit and resend an earlier message. Later turns are discarded only when the edited message is sent, not when the edit is opened.
+- Chat: a jump-to-latest button while scrolled up, an indicator between sending and the first token, `/` to focus the message box, and `Esc` to stop a reply.
+
 ### Documentation
 
 - `docs/PRIVACY.md` states what a node sends, to whom, and what it keeps.

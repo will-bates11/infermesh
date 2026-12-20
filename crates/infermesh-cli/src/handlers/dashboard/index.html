@@ -62,6 +62,14 @@
                stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
           New chat
         </button>
+        <button id="rail-toggle" type="button" class="icon-btn" aria-label="Hide conversations" title="Hide conversations">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+               stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M9.5 4.5v15"/></svg>
+        </button>
+      </div>
+      <div class="rail-search">
+        <label class="sr-only" for="chat-search">Search conversations</label>
+        <input id="chat-search" type="search" autocomplete="off" placeholder="Search chats">
       </div>
       <div class="rail-list" id="chat-list"></div>
       <div class="rail-foot">
@@ -69,41 +77,53 @@
       </div>
     </aside>
 
-    <div class="chat">
+    <div class="chat" id="chat">
+      <button id="rail-show" type="button" class="icon-btn rail-show" aria-label="Show conversations" title="Show conversations">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+             stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M9.5 4.5v15"/></svg>
+      </button>
+
       <div class="chat-scroll" id="chat-scroll">
         <div class="thread" id="thread"></div>
       </div>
 
       <div class="composer">
+        <button id="jump" type="button" class="jump hide" aria-label="Jump to latest message" title="Jump to latest">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
+               stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+        </button>
         <div class="composer-inner">
-          <details class="sys" id="sys-wrap">
-            <summary>System prompt</summary>
-            <label class="sr-only" for="sys-input">System prompt</label>
-            <textarea id="sys-input" rows="2"
-              placeholder="Optional instructions that apply to this whole conversation"></textarea>
-          </details>
-
-          <div class="composer-row">
+          <div class="composer-card">
+            <div id="sys-wrap" class="sys hide">
+              <label class="sys-label" for="sys-input">Instructions for this chat</label>
+              <textarea id="sys-input" rows="2"
+                placeholder="Optional instructions that apply to this whole conversation"></textarea>
+            </div>
+            <div id="edit-note" class="edit-note hide">
+              <span>Editing an earlier message. Sending replaces everything after it.</span>
+              <button id="edit-cancel" type="button" class="chip">Cancel</button>
+            </div>
             <label class="sr-only" for="pg-input">Message</label>
-            <textarea id="pg-input" rows="1"
-              placeholder="Message the mesh, then Enter to send (Shift+Enter for a new line)"></textarea>
-            <button id="pg-send" type="button" class="send" aria-label="Send message">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
-                   stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M4 12h15M13 6l6 6-6 6"/></svg>
-            </button>
-            <button id="pg-stop" type="button" class="send stop hide" aria-label="Stop generating">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor">
-                <rect x="6" y="6" width="12" height="12" rx="2"/></svg>
-            </button>
+            <textarea id="pg-input" rows="1" placeholder="Ask anything"></textarea>
+            <div class="composer-bar">
+              <label class="sr-only" for="pg-model">Model</label>
+              <select id="pg-model"></select>
+              <button id="sys-toggle" type="button" class="chip" aria-expanded="false">Instructions</button>
+              <span class="grow"></span>
+              <span id="usage" class="hint"></span>
+              <button id="pg-send" type="button" class="send" aria-label="Send message">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+                     stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 19V5M6 11l6-6 6 6"/></svg>
+              </button>
+              <button id="pg-stop" type="button" class="send stop hide" aria-label="Stop generating">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor">
+                  <rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>
+              </button>
+            </div>
           </div>
-
-          <div class="composer-meta">
-            <label class="sr-only" for="pg-model">Model</label>
-            <select id="pg-model"></select>
-            <span class="grow"></span>
-            <span id="usage" class="hint"></span>
-          </div>
+          <div class="starters" id="starters"></div>
+          <p class="composer-note">Enter to send, Shift+Enter for a new line.</p>
         </div>
       </div>
     </div>

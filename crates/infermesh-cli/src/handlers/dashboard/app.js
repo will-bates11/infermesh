@@ -211,30 +211,91 @@
 
   // ── Conversation rail ─────────────────────────────────────────────────
 
+  // Line icons for the chat controls. Static markup, never built from data.
+  function glyph(paths) {
+    return '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" ' +
+      'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      paths + '</svg>';
+  }
+  var GLYPH = {
+    copy: glyph('<rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M5 15V6.5A2.5 2.5 0 0 1 7.5 4H15"/>'),
+    redo: glyph('<path d="M20 11a8 8 0 1 0-2.3 6.2"/><path d="M20 5v6h-6"/>'),
+    edit: glyph('<path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/>'),
+    trash: glyph('<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>'),
+    node: glyph('<circle cx="12" cy="5.5" r="2"/><circle cx="5.5" cy="17" r="2"/><circle cx="18.5" cy="17" r="2"/>' +
+      '<path d="M11 7.4 6.6 15.1M13 7.4l4.4 7.7M7.6 17.2h8.8"/>'),
+  };
+
+  var railQuery = '';
+
+  function dayGroup(ts) {
+    var d = new Date();
+    d.setHours(0, 0, 0, 0);
+    var midnight = d.getTime();
+    var day = 24 * 60 * 60 * 1000;
+    if (ts >= midnight) return 'Today';
+    if (ts >= midnight - day) return 'Yesterday';
+    if (ts >= midnight - 7 * day) return 'Previous 7 days';
+    return 'Older';
+  }
+
+  function matches(c, q) {
+    if (c.title.toLowerCase().indexOf(q) >= 0) return true;
+    return c.messages.some(function (m) { return m.content.toLowerCase().indexOf(q) >= 0; });
+  }
+
   function renderRail() {
     $('store-note').textContent = storeBroken
       ? 'History is not being saved (storage unavailable).'
       : storeDamaged
         ? 'Some stored history could not be read and was skipped.'
-        : convos.length + (convos.length === 1 ? ' conversation' : ' conversations');
+        : 'Chats are kept in this browser only.';
 
-    if (!convos.length) {
-      paint($('chat-list'), '<p class="hint pad">No conversations yet.</p>');
+    var q = railQuery.toLowerCase();
+    var list = q ? convos.filter(function (c) { return matches(c, q); }) : convos;
+    if (!list.length) {
+      paint($('chat-list'), '<p class="hint pad">' +
+        (q ? 'No chats match.' : 'No conversations yet.') + '</p>');
       return;
     }
-    paint($('chat-list'), convos.map(function (c) {
+    var html = '';
+    var group = '';
+    list.forEach(function (c) {
+      var g = dayGroup(c.updated);
+      if (g !== group) { html += '<div class="rail-group">' + g + '</div>'; group = g; }
       var on = c.id === currentId;
-      return '<div class="convo-row' + (on ? ' on' : '') + '">' +
+      html += '<div class="convo-row' + (on ? ' on' : '') + '">' +
         '<button type="button" class="convo" data-convo="' + esc(c.id) + '"' +
         (on ? ' aria-current="true"' : '') + '>' +
         '<span class="t">' + esc(c.title) + '</span></button>' +
-        '<button type="button" class="x" data-del="' + esc(c.id) + '" ' +
-        'aria-label="Delete conversation ' + esc(c.title) + '">&times;</button>' +
+        '<button type="button" class="x" data-ren="' + esc(c.id) + '" title="Rename" ' +
+        'aria-label="Rename conversation ' + esc(c.title) + '">' + GLYPH.edit + '</button>' +
+        '<button type="button" class="x del" data-del="' + esc(c.id) + '" title="Delete" ' +
+        'aria-label="Delete conversation ' + esc(c.title) + '">' + GLYPH.trash + '</button>' +
         '</div>';
-    }).join(''));
+    });
+    paint($('chat-list'), html);
   }
 
   $('chat-list').addEventListener('click', function (e) {
+    var ren = e.target.closest && e.target.closest('[data-ren]');
+    if (ren) {
+      e.stopPropagation();
+      var rid = ren.getAttribute('data-ren');
+      convos.forEach(function (c) {
+        if (c.id !== rid) return;
+        var name = prompt('Rename conversation', c.title);
+        if (name === null) return;
+        name = name.replace(/\s+/g, ' ').trim().slice(0, 80);
+        if (!name) return;
+        c.title = name;
+        // Saved without touch(): renaming is not activity, so the
+        // conversation keeps its place in the list.
+        Store.save(convos);
+        renderRail();
+      });
+      return;
+    }
     var del = e.target.closest && e.target.closest('[data-del]');
     if (del) {
       e.stopPropagation();
@@ -278,68 +339,152 @@
   $('drawer-open').addEventListener('click', openDrawer);
   $('scrim').addEventListener('click', closeDrawer);
 
+  $('chat-search').addEventListener('input', function () {
+    railQuery = this.value.trim();
+    renderRail();
+  });
+
+  // Wide screens can fold the rail away to give the thread the whole view.
+  // The choice is a display preference, so it is remembered when storage
+  // allows and silently not otherwise.
+  var RAIL_KEY = 'infermesh_rail_hidden';
+  function setRail(hidden) {
+    document.body.classList.toggle('rail-hidden', hidden);
+    try {
+      if (hidden) localStorage.setItem(RAIL_KEY, '1'); else localStorage.removeItem(RAIL_KEY);
+    } catch (e) { /* private mode */ }
+  }
+  $('rail-toggle').addEventListener('click', function () { setRail(true); $('rail-show').focus(); });
+  $('rail-show').addEventListener('click', function () { setRail(false); $('rail-toggle').focus(); });
+  try { if (localStorage.getItem(RAIL_KEY)) setRail(true); } catch (e) { /* private mode */ }
+
   // ── Thread ────────────────────────────────────────────────────────────
 
   var STARTERS = [
     'What models can this mesh serve?',
     'Write a Python function to parse a CSV file',
     'Explain what a QUIC stream is',
+    'Draft a short release note for a bug fix',
   ];
 
   function welcome() {
-    return '<div class="welcome">' +
-      '<div class="welcome-mark"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" ' +
-      'stroke="currentColor" stroke-width="1.7" stroke-linecap="round">' +
-      '<circle cx="12" cy="5.2" r="2"/><circle cx="5.2" cy="17" r="2"/><circle cx="18.8" cy="17" r="2"/>' +
-      '<path d="M11 7.2 6.3 15M13 7.2l4.7 7.8M7.3 17.3h9.4"/></svg></div>' +
-      '<h2>Ask the mesh</h2>' +
-      '<p>Requests run on this node when it has the model, and route to a peer when it does not.</p>' +
-      '<div class="starters">' +
-      STARTERS.map(function (s) {
-        return '<button type="button" class="starter" data-starter="' + esc(s) + '">' + esc(s) + '</button>';
-      }).join('') +
-      '</div></div>';
+    return '<div class="welcome"><h2>What should the mesh work on?</h2>' +
+      '<p id="welcome-sub">' + esc(welcomeLine()) + '</p></div>';
+  }
+
+  function welcomeLine() {
+    var n = allModels.length;
+    if (!n) return scope ? 'No models are reachable yet. Add a peer under Settings, or pull a model.' : '';
+    var local = allModels.filter(function (m) { return m.local; }).length;
+    return n + (n === 1 ? ' model' : ' models') + ' ready: ' + local + ' on this node, ' +
+      (n - local) + ' through the mesh.';
+  }
+
+  // The model list arrives with the first status poll, after the first paint.
+  function syncWelcome() {
+    var el = $('welcome-sub');
+    if (el) el.textContent = welcomeLine();
+  }
+
+  // Where a reply ran, as far as the status this page already holds can say.
+  // A model this node has is served here. Otherwise the request went to the
+  // peer advertising it, which is only certain when exactly one does; with
+  // several, routing picks by load and the page was not told, so it says
+  // nothing rather than guess.
+  function servedBy(model) {
+    var peers = [];
+    for (var i = 0; i < allModels.length; i++) {
+      var m = allModels[i];
+      if (m.model !== model) continue;
+      if (m.local) return 'this node';
+      if (m.peer && peers.indexOf(m.peer) < 0) peers.push(m.peer);
+    }
+    return peers.length === 1 ? 'via ' + peers[0] : '';
+  }
+
+  // Everything here is read back from storage, so it is typed before use.
+  function metaLine(m) {
+    var bits = [];
+    if (typeof m.served === 'string' && m.served) {
+      bits.push('<span class="served">' + GLYPH.node + esc(m.served) + '</span>');
+    }
+    if (m.model) bits.push('<span>' + esc(m.model) + '</span>');
+    var out = m.usage && typeof m.usage.completion_tokens === 'number' ? m.usage.completion_tokens : 0;
+    var ms = typeof m.ms === 'number' && m.ms > 0 ? m.ms : 0;
+    if (out) bits.push('<span>' + num(out) + ' tokens</span>');
+    // Wall time from send to last byte, so it includes the wait for the first
+    // token. That is the speed the person at the keyboard experienced.
+    if (out && ms) bits.push('<span>' + (out / (ms / 1000)).toFixed(1) + ' tok/s</span>');
+    if (ms) bits.push('<span>' + (ms / 1000).toFixed(1) + 's</span>');
+    return bits.join('<i class="dot"></i>');
+  }
+
+  function tool(attr, i, label, icon) {
+    return '<button type="button" class="tool" ' + attr + '="' + i + '" title="' + label +
+      '" aria-label="' + label + '">' + icon + '</button>';
   }
 
   function messageHtml(m, i) {
-    var who = m.role === 'user' ? 'You' : 'Assistant';
-    var body = m.role === 'user'
-      ? '<p>' + esc(m.content).replace(/\n/g, '<br>') + '</p>'
-      : (window.MD ? window.MD.render(m.content) : '<p>' + esc(m.content) + '</p>');
+    if (m.role === 'user') {
+      return '<div class="msg user">' +
+        '<div class="bubble">' + esc(m.content).replace(/\n/g, '<br>') + '</div>' +
+        '<div class="msg-tools">' +
+        tool('data-edit', i, 'Edit and resend', GLYPH.edit) +
+        tool('data-copy-msg', i, 'Copy', GLYPH.copy) +
+        '</div></div>';
+    }
+    var body = window.MD ? window.MD.render(m.content) : '<p>' + esc(m.content) + '</p>';
     // These are console state, not something the assistant said, so they are
     // rendered here and kept out of `content` and out of the wire.
     if (m.error) body = '<p class="msg-fail">' + esc(m.content) + '</p>';
+    if (m.streaming && !m.content) body = '<span class="thinking"><i></i><i></i><i></i></span>';
     if (m.empty) body += '<p class="msg-aside">No content returned.</p>';
     if (m.stopped) body += '<p class="msg-aside">Stopped.</p>';
-    var meta = m.usage
-      ? '<div class="msg-meta">' + esc(m.model || '') + ' · ' + num(m.usage.total_tokens) + ' tokens</div>'
-      : (m.model ? '<div class="msg-meta">' + esc(m.model) + '</div>' : '');
-    var actions = m.role === 'assistant' && !m.streaming && !m.error
-      ? '<div class="msg-actions">' +
-        '<button type="button" class="ghost mini" data-copy-msg="' + i + '">Copy</button>' +
-        '<button type="button" class="ghost mini" data-regen="' + i + '">Regenerate</button>' +
-        '</div>'
-      : '';
-    return '<div class="msg ' + m.role + (m.error ? ' failed' : '') + '">' +
-      '<div class="avatar">' + (m.role === 'user' ? 'You' : 'AI') + '</div>' +
-      '<div class="msg-body"><div class="msg-who">' + who + '</div>' +
-      '<div class="msg-text">' + body + (m.streaming ? '<span class="caret"></span>' : '') + '</div>' +
-      meta + actions + '</div></div>';
+    var foot = m.streaming ? '' :
+      '<div class="msg-foot"><div class="msg-tools">' +
+      (m.error ? '' : tool('data-copy-msg', i, 'Copy', GLYPH.copy)) +
+      tool('data-regen', i, m.error ? 'Try again' : 'Regenerate', GLYPH.redo) +
+      '</div><div class="msg-meta">' + metaLine(m) + '</div></div>';
+    return '<div class="msg assistant' + (m.error ? ' failed' : '') + '">' +
+      '<div class="msg-text">' + body +
+      (m.streaming && m.content ? '<span class="caret"></span>' : '') + '</div>' +
+      foot + '</div>';
+  }
+
+  // Offered only once the reader has scrolled well away from the newest
+  // message, so it never sits over text they are reading at the bottom.
+  function syncJump() {
+    var box = $('chat-scroll');
+    show('jump', box.scrollHeight - box.scrollTop - box.clientHeight > 160);
   }
 
   function renderThread(keepScroll) {
     var c = current();
     var box = $('chat-scroll');
     var atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
+    var blank = !c || !c.messages.length;
 
-    if (!c || !c.messages.length) {
+    // An edit belongs to the conversation it was started in.
+    if (editing && (!c || c.id !== editing.id)) setEditing(null);
+
+    // With nothing said yet the greeting and the composer sit together in the
+    // middle of the view; the first message sends the composer to the bottom.
+    $('chat').classList.toggle('blank', blank);
+    if (blank) {
+      if (!busy) $('usage').textContent = '';
       paint($('thread'), welcome());
+      paint($('starters'), STARTERS.map(function (s) {
+        return '<button type="button" class="starter" data-starter="' + esc(s) + '">' + esc(s) + '</button>';
+      }).join(''));
     } else {
       paint($('thread'), c.messages.map(messageHtml).join(''));
+      paint($('starters'), '');
     }
     $('sys-input').value = c ? (c.system || '') : '';
+    $('sys-toggle').classList.toggle('on', !!(c && c.system));
     if (c && c.model) selectModel(c.model);
     if (!keepScroll || atBottom) box.scrollTop = box.scrollHeight;
+    syncJump();
   }
 
   // Repaint only the message currently streaming.
@@ -375,17 +520,52 @@
       text.innerHTML = html;
     }
     if (!keepScroll || atBottom) box.scrollTop = box.scrollHeight;
+    syncJump();
   }
+
+  $('chat-scroll').addEventListener('scroll', syncJump);
+  $('jump').addEventListener('click', function () {
+    var box = $('chat-scroll');
+    box.scrollTop = box.scrollHeight;
+  });
+
+  $('starters').addEventListener('click', function (e) {
+    var starter = e.target.closest && e.target.closest('[data-starter]');
+    if (!starter) return;
+    $('pg-input').value = starter.getAttribute('data-starter');
+    autoGrow();
+    send();
+  });
+
+  // Editing an earlier message rewinds the conversation to that point, which
+  // discards every turn after it. Nothing is discarded until the edited text
+  // is actually sent, so opening an edit and cancelling loses nothing.
+  var editing = null;
+  function setEditing(e) {
+    editing = e;
+    show('edit-note', !!e);
+  }
+  $('edit-cancel').addEventListener('click', function () {
+    setEditing(null);
+    $('pg-input').value = '';
+    autoGrow();
+    $('pg-input').focus();
+  });
 
   $('thread').addEventListener('click', function (e) {
     var t = e.target;
     if (!t.closest) return;
 
-    var starter = t.closest('[data-starter]');
-    if (starter) {
-      $('pg-input').value = starter.getAttribute('data-starter');
+    var edit = t.closest('[data-edit]');
+    if (edit) {
+      var c0 = current();
+      var at = +edit.getAttribute('data-edit');
+      var m0 = c0 && c0.messages[at];
+      if (!m0 || m0.role !== 'user' || busy) return;
+      setEditing({ id: c0.id, at: at });
+      $('pg-input').value = m0.content;
       autoGrow();
-      send();
+      $('pg-input').focus();
       return;
     }
 
@@ -454,6 +634,8 @@
     if (!model) { toast('No model available on the mesh yet'); return; }
 
     var c = current() || newConvo();
+    if (editing && editing.id === c.id) c.messages = c.messages.slice(0, editing.at);
+    setEditing(null);
     if (!c.messages.length) c.title = titleFor(text);
     c.model = model;
     c.system = $('sys-input').value.trim();
@@ -487,6 +669,7 @@
 
     abort = new AbortController();
     var pending = false;
+    var started = Date.now();
 
     function flush() {
       pending = false;
@@ -557,6 +740,10 @@
     }).then(function () {
       reply.streaming = false;
       if (!reply.content && !reply.error) reply.empty = true;
+      if (!reply.error) {
+        reply.ms = Date.now() - started;
+        reply.served = servedBy(c.model);
+      }
       if (reply.usage) {
         $('usage').textContent = num(reply.usage.prompt_tokens) + ' in / ' +
           num(reply.usage.completion_tokens) + ' out';
@@ -580,7 +767,34 @@
 
   $('pg-input').addEventListener('input', autoGrow);
   $('pg-input').addEventListener('keydown', function (e) {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+    // Enter while an input method is composing confirms the candidate; it
+    // must not send a half-typed message.
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+  });
+
+  // The instructions field stays folded away until asked for. The toggle is
+  // tinted while the conversation has instructions, so a hidden field cannot
+  // quietly shape replies.
+  $('sys-toggle').addEventListener('click', function () {
+    var open = $('sys-wrap').classList.contains('hide');
+    show('sys-wrap', open);
+    this.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) $('sys-input').focus();
+  });
+  $('sys-input').addEventListener('input', function () {
+    $('sys-toggle').classList.toggle('on', !!this.value.trim());
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    var tag = (e.target && e.target.tagName) || '';
+    var typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    if (e.key === 'Escape' && abort) {
+      abort.abort();
+    } else if (e.key === '/' && !typing && $('view-chat').classList.contains('on')) {
+      e.preventDefault();
+      $('pg-input').focus();
+    }
   });
   $('sys-input').addEventListener('change', function () {
     var c = current();
@@ -920,6 +1134,7 @@
         return { model: m.model, peer: '', local: false };
       }));
       modelOptions(allModels);
+      syncWelcome();
       return;
     }
     if (was !== 'admin') refreshTrust();
@@ -935,6 +1150,7 @@
     }));
     renderModels();
     modelOptions(allModels);
+    syncWelcome();
 
     renderRoutes(s.recent_routes || []);
     renderKeys(s.auth_keys || []);

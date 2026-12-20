@@ -170,6 +170,59 @@ mod tests {
         }
     }
 
+    /// The script finds its controls by id and binds to them as it loads. An id
+    /// that the markup dropped or renamed makes that lookup return null, the
+    /// bind throws, and everything after it in the file never runs: one
+    /// missing chat control would take the Mesh and Settings tabs down with it.
+    #[test]
+    fn every_id_the_script_looks_up_exists() {
+        let page = page();
+        let mut checked = 0;
+        for call in APP_JS.split("$('").skip(1) {
+            let Some(end) = call.find('\'') else {
+                continue;
+            };
+            let id = &call[..end];
+            // `$('view-' + name)` builds the id; the prefix is what can be checked.
+            let built = call[end + 1..].trim_start().starts_with('+');
+            let needle = if built {
+                format!("id=\"{id}")
+            } else {
+                format!("id=\"{id}\"")
+            };
+            assert!(
+                page.contains(&needle),
+                "app.js looks up #{id}, which nothing defines"
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 40,
+            "the scan found only {checked} lookups, so it is not reading the script"
+        );
+    }
+
+    /// Chat titles, the served-by tag and the timing figures are read back
+    /// from browser storage, which another tab, an older build or a person
+    /// can have written. They reach the page only through `esc` or a type
+    /// check, never as markup.
+    #[test]
+    fn stored_chat_fields_are_escaped_before_they_are_painted() {
+        for needle in [
+            "esc(c.title)",
+            "esc(m.served)",
+            "esc(m.model)",
+            "typeof m.served === 'string'",
+            "typeof m.ms === 'number'",
+            "typeof m.usage.completion_tokens === 'number'",
+        ] {
+            assert!(
+                APP_JS.contains(needle),
+                "app.js no longer contains `{needle}`"
+            );
+        }
+    }
+
     #[test]
     fn assets_load() {
         assert!(APP_CSS.contains(":root"), "stylesheet did not load");
