@@ -35,7 +35,7 @@ const ALLOWED_TAGS = new Set([
   'span', 'button', 'a', 'ul', 'ol', 'li', 'blockquote', 'hr',
   'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
 ]);
-const ALLOWED_ATTRS = new Set(['class', 'href', 'target', 'rel', 'type', 'data-copy']);
+const ALLOWED_ATTRS = new Set(['class', 'href', 'target', 'rel', 'type', 'data-copy', 'start']);
 const SAFE_HREF = /^(?:https?:\/\/|mailto:|#)/i;
 
 // Every '<' in the input is escaped before any markdown rule runs, so every
@@ -58,6 +58,9 @@ function inert(html, what) {
       assert(ALLOWED_ATTRS.has(name), what + ': emitted attribute ' + name + ' on <' + tag + '>');
       if (name === 'href') {
         assert(SAFE_HREF.test(a[2] || ''), what + ': emitted unsafe href ' + a[2]);
+      }
+      if (name === 'start') {
+        assert(tag === 'ol' && /^\d{1,9}$/.test(a[2] || ''), what + ': emitted start=' + a[2] + ' on <' + tag + '>');
       }
     }
   }
@@ -157,6 +160,23 @@ check('renders inline code without markdown inside it', () => {
   const out = MD.render('use `a **b** c` here');
   assert(out.includes('<code class="inline">'), out);
   assert(!out.includes('<strong>'), 'markdown was applied inside inline code: ' + out);
+});
+
+check('a numbered list keeps its number after a code block', () => {
+  const out = MD.render('1. one\n\n```\nx\n```\n\n2. two\n3. three');
+  assert(out.includes('<ol><li>one</li></ol>'), out);
+  assert(out.includes('<ol start="2"><li>two</li><li>three</li></ol>'), out);
+});
+
+check('a numbered list may start at another number', () => {
+  assert(MD.render('7) seven\n8) eight').includes('<ol start="7"><li>seven</li><li>eight</li></ol>'));
+  assert(MD.render('0. zero').includes('<ol start="0">'));
+});
+
+check('an absurd list number is not carried into the markup', () => {
+  const out = MD.render('99999999999999999999. big');
+  assert(out.includes('<ol><li>big</li></ol>'), out);
+  inert(out, 'huge list number');
 });
 
 check('renders fenced code with a language label and copy control', () => {

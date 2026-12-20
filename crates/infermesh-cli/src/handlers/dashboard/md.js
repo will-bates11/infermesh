@@ -180,17 +180,29 @@
       }
 
       var bullet = /^\s*[-*+]\s+(.*)$/;
-      var number = /^\s*\d+[.)]\s+(.*)$/;
+      var number = /^\s*(\d+)[.)]\s+(.*)$/;
       if (bullet.test(line) || number.test(line)) {
         flush();
         var ordered = !bullet.test(line);
         var rule = ordered ? number : bullet;
+        // A list interrupted by a code block resumes as a new list, so it
+        // keeps the number its first line carries instead of restarting at 1.
+        // The value is parsed digits and nothing else, and long runs of
+        // digits are ignored rather than emitted.
+        var open = '<ol>';
+        if (ordered) {
+          var digits = line.match(number)[1];
+          if (digits.length <= 9 && parseInt(digits, 10) !== 1) {
+            open = '<ol start="' + parseInt(digits, 10) + '">';
+          }
+        }
         var items = [];
         while (i < lines.length && rule.test(lines[i])) {
-          items.push('<li>' + inline(lines[i].match(rule)[1]) + '</li>');
+          var parts2 = lines[i].match(rule);
+          items.push('<li>' + inline(parts2[parts2.length - 1]) + '</li>');
           i++;
         }
-        out.push(ordered ? '<ol>' + items.join('') + '</ol>' : '<ul>' + items.join('') + '</ul>');
+        out.push(ordered ? open + items.join('') + '</ol>' : '<ul>' + items.join('') + '</ul>');
         continue;
       }
 
