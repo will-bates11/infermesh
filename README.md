@@ -63,7 +63,19 @@ Prebuilt binaries for Linux (x86_64), macOS (Apple silicon and Intel) and
 Windows (x86_64) are attached to each
 [release](https://github.com/will-bates11/infermesh/releases), as an archive
 and as a raw binary with a `.sha256` and a detached Ed25519 `.sig`. A binary
-installed that way updates itself with `infermesh self-update`.
+installed that way updates itself with `infermesh self-update`. The Linux
+binary needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13); on an older
+distribution build from source or use the container image.
+
+Package managers install the same release binaries:
+
+| Method | Install | Upgrade |
+| --- | --- | --- |
+| Homebrew (macOS, Linux x86_64) | `brew install will-bates11/infermesh/infermesh` | `brew upgrade infermesh` |
+| Scoop (Windows) | `scoop bucket add infermesh https://github.com/will-bates11/scoop-infermesh`, then `scoop install infermesh` | `scoop update infermesh` |
+
+A binary installed by a package manager is upgraded through it:
+`infermesh self-update` refuses to replace it and prints the command to use.
 
 ### Docker
 

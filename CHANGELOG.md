@@ -6,6 +6,18 @@ All notable changes to InferMesh are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Homebrew tap (`will-bates11/homebrew-infermesh`) and Scoop bucket (`will-bates11/scoop-infermesh`) that install the released binaries.
+
+### Changed
+
+- On a winget install, `self-update` now names the full package identifier in the upgrade command it prints (`winget upgrade will-bates11.infermesh`).
+
+### Documentation
+
+- The README states that the prebuilt Linux binary needs glibc 2.38 or newer.
+
 ---
 
 ## [0.1.0] - 2026-12-20

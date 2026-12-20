@@ -505,7 +505,9 @@ impl ManagedBy {
         match self {
             Self::Homebrew => "brew upgrade infermesh",
             Self::Scoop => "scoop update infermesh",
-            Self::Winget => "winget upgrade infermesh",
+            // The full identifier: a bare name is a search, and could match
+            // another publisher's package.
+            Self::Winget => "winget upgrade will-bates11.infermesh",
         }
     }
 }
