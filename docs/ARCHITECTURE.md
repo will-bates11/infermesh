@@ -247,7 +247,7 @@ Supported methods:
 - `"chat"` → forwarded to Ollama's `/api/chat`
 - `"generate"` → forwarded to Ollama's `/api/generate`
 - `"embed"` → forwarded to Ollama's `/api/embed` (embeddings fall back to mesh peers when the model is not available locally)
-- `"pull"` → asks the peer's backend to download a model and streams its progress back. Gated by the same trust check as inference, and never forwarded onward: a pull reaches direct peers only
+- `"pull"` → asks the peer's backend to download a model and streams its progress back. The body names the node that should hold the model; a node that receives a pull addressed to one of its direct peers forwards it there, under the same hop limit and loop guard as inference, and otherwise runs it only if addressed to itself. The target requires a grant for the signed originator with `allow_pull`, which the open default never supplies
 
 The paths above are for the Ollama backend. A node configured with an OpenAI-compatible backend serves the same relay methods through the `Backend` trait; the relay wire format stays Ollama-shaped either way.
 

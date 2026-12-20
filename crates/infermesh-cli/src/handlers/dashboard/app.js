@@ -1091,6 +1091,12 @@
                 ? '<span class="mono">' + esc(g.models.join(', ')) + '</span>'
                 : '<span class="tag bad">deny-all</span>';
             } },
+          { label: 'Pull', hide: true, cell: function (g) {
+              // Whether this peer may make the node download a model.
+              return g.allow_pull
+                ? '<span class="tag">allowed</span>'
+                : '<span class="c-muted">no</span>';
+            } },
           { label: 'Rate', hide: true, cell: function (g) {
               return g.rate_per_minute != null
                 ? '<span class="tag mono">' + esc(g.rate_per_minute) + '/min</span>'

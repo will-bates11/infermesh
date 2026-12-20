@@ -102,6 +102,28 @@ pub struct ReachableModel {
     pub hops: u8,
 }
 
+/// A node directly connected to the advertising node.
+///
+/// Model reachability says which models lie beyond a peer, not which machines
+/// do, and a machine with no models yet is exactly the one an operator wants
+/// to provision. This names the machines, so a request addressed to a node
+/// (a model pull) can be sent to the peer that is connected to it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NeighborNode {
+    /// The neighbor's Ed25519 public key, 64 lowercase hex chars. This is the
+    /// address; the name is for display and for matching what an operator
+    /// typed, and is not unique.
+    pub key: String,
+    pub name: String,
+}
+
+/// Most neighbors a capability message may carry, on send and on receipt.
+/// Bounds the message for a hub with many spokes, and bounds what a peer can
+/// make us hold by advertising an invented list. Sized so that a full list
+/// (about 170 bytes an entry) stays well inside the 64 KiB a capability
+/// exchange reads.
+pub const MAX_ADVERTISED_NEIGHBORS: usize = 64;
+
 /// One model resident on a node's backend right now.
 ///
 /// `size_bytes` is what the model occupies in total and `vram_bytes` how much
@@ -196,6 +218,12 @@ pub struct CapabilityMessage {
     /// than as a node with no accelerator.
     #[serde(default)]
     pub resources: Option<PeerResources>,
+    /// Nodes directly connected to this one, so a peer can address a request
+    /// to a machine one hop further on. Empty from a node that predates the
+    /// field and for a recipient the trust policy shuts out. Omitted from the
+    /// wire when empty, so an old peer sees the message it always has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub neighbors: Vec<NeighborNode>,
 }
 
 fn default_capability_kind() -> String {
@@ -226,6 +254,7 @@ mod tests {
             listen_port: Some(9990),
             reachable: Vec::new(),
             resources: None,
+            neighbors: Vec::new(),
         };
         let json = serde_json::to_string(&msg).unwrap();
         let decoded: CapabilityMessage = serde_json::from_str(&json).unwrap();
@@ -249,6 +278,7 @@ mod tests {
             listen_port: None,
             reachable: Vec::new(),
             resources: None,
+            neighbors: Vec::new(),
         };
         let json = serde_json::to_string(&msg).unwrap();
         let decoded: CapabilityMessage = serde_json::from_str(&json).unwrap();
@@ -272,6 +302,36 @@ mod tests {
     }
 
     #[test]
+    fn neighbors_are_optional_on_the_wire_in_both_directions() {
+        let mut msg = CapabilityMessage {
+            kind: "capability".to_string(),
+            node_name: "hub".to_string(),
+            models: vec![],
+            accepting_requests: true,
+            version: PROTOCOL_VERSION,
+            listen_port: None,
+            reachable: Vec::new(),
+            resources: None,
+            neighbors: Vec::new(),
+        };
+        // Nothing to say: the field is not sent, so a node that predates it
+        // receives exactly the message it always has.
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(!json.contains("neighbors"), "{json}");
+        // And a message from such a node, with no field, still decodes.
+        let decoded: CapabilityMessage = serde_json::from_str(&json).unwrap();
+        assert!(decoded.neighbors.is_empty());
+
+        msg.neighbors.push(NeighborNode {
+            key: "ab".repeat(32),
+            name: "spoke".to_string(),
+        });
+        let decoded: CapabilityMessage =
+            serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
+        assert_eq!(decoded.neighbors, msg.neighbors);
+    }
+
+    #[test]
     fn resources_round_trip_and_tolerate_a_peer_omitting_the_byte_counts() {
         let msg = CapabilityMessage {
             kind: "capability".to_string(),
@@ -288,6 +348,7 @@ mod tests {
                     vram_bytes: Some(4_700_000_000),
                 }],
             }),
+            neighbors: Vec::new(),
         };
         let decoded: CapabilityMessage =
             serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
@@ -408,6 +469,7 @@ mod tests {
             listen_port: None,
             reachable: Vec::new(),
             resources: None,
+            neighbors: Vec::new(),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.len() > 64 * 1024, "expected oversized message");

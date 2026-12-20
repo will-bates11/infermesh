@@ -754,7 +754,14 @@ async fn try_mesh_chat_peer(
                                 ),
                                 "mesh_error",
                             ),
-                            None => (
+                            // Pull-only refusals are not expected on an
+                            // inference stream; report them as the
+                            // unrecognized reset they are here.
+                            Some(
+                                RelayResetKind::PullNotPermitted
+                                | RelayResetKind::TargetUnreachable,
+                            )
+                            | None => (
                                 format!("Stream error from peer '{peer_name}': {e}"),
                                 "stream_error",
                             ),

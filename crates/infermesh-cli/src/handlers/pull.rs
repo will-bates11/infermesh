@@ -2,7 +2,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use infermesh_net::mesh::ConnectedPeer;
+use infermesh_net::mesh::{ConnectedPeer, PullTargetError};
 use infermesh_net::relay::{PullRequestBody, RelayMethod, send_relay_request};
 use serde::Deserialize;
 
@@ -17,7 +17,9 @@ use crate::proxy::{AppState, OaiJson};
 pub struct PullModelRequest {
     /// Model to provision (e.g. "qwen2.5-coder").
     pub model: String,
-    /// Node name of the peer to pull on. Mutually exclusive with `anywhere`.
+    /// The node to pull on: its name, its fingerprint, or its full public
+    /// key. May be a connected peer or a node one hop past one. Mutually
+    /// exclusive with `anywhere`.
     #[serde(default)]
     pub peer: Option<String>,
     /// Pull on any one connected peer rather than a named one.
@@ -30,8 +32,13 @@ pub struct PullModelRequest {
 /// The peer runs the pull on its own backend (Ollama `POST /api/pull`); the
 /// progress NDJSON is relayed through unchanged so the caller sees the same
 /// `{"status": ...}` / `{"total": ..., "completed": ...}` lines Ollama emits.
-/// The peer gates the request through its trust policy, so a 403/429 here
-/// means the peer refused or rate-limited the pull.
+///
+/// The target may be a connected peer or a node one hop past one, in which
+/// case the peer in between forwards the request and the progress. Either way
+/// the request names its target and is signed by this node, and the target
+/// acts on it only if its trust policy gives this node's key the pull
+/// permission (`allow_pull`) for that model. A 403/429 here means the target,
+/// or the node in between, refused or rate-limited the pull.
 pub async fn pull_model(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -55,41 +62,82 @@ pub async fn pull_model(
         ));
     };
 
-    let target: ConnectedPeer = match (&req.peer, req.anywhere) {
-        (Some(name), _) => mesh.connected_peer_by_name(name).await.ok_or_else(|| {
-            oai_error(
-                StatusCode::NOT_FOUND,
-                format!("no connected peer named '{name}'"),
-                "not_found",
-                None,
-            )
-        })?,
-        (None, true) => mesh
-            .all_connected_peers()
-            .await
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                oai_error(
-                    StatusCode::NOT_FOUND,
-                    "no connected peers to pull on",
-                    "not_found",
+    // (peer to send through, target key, label for messages)
+    let (via, target_key, target_name): (ConnectedPeer, [u8; 32], String) =
+        match (&req.peer, req.anywhere) {
+            (Some(wanted), _) => match mesh.resolve_pull_target(wanted).await {
+                Ok(route) => {
+                    let label = if route.direct {
+                        route.target_name
+                    } else {
+                        format!(
+                            "{} (via {})",
+                            route.target_name, route.via.capabilities.node_name
+                        )
+                    };
+                    (route.via, route.target, label)
+                }
+                Err(PullTargetError::NotFound(known)) => {
+                    let known = if known.is_empty() {
+                        "no nodes are reachable".to_string()
+                    } else {
+                        format!("reachable nodes: {}", known.join(", "))
+                    };
+                    return Err(oai_error(
+                        StatusCode::NOT_FOUND,
+                        format!("no reachable node matches '{wanted}'; {known}"),
+                        "not_found",
+                        None,
+                    ));
+                }
+                Err(PullTargetError::Ambiguous(candidates)) => {
+                    return Err(oai_error(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "more than one node matches '{wanted}': {}. \
+                         Name the one you mean by its fingerprint",
+                            candidates.join(", ")
+                        ),
+                        "invalid_request_error",
+                        Some("ambiguous_peer"),
+                    ));
+                }
+            },
+            // Any one node we are connected to. Deliberately not widened to
+            // nodes further out: "anywhere" should not mean a download starting
+            // on a machine this node has never spoken to.
+            (None, true) => {
+                let peer = mesh
+                    .all_connected_peers()
+                    .await
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        oai_error(
+                            StatusCode::NOT_FOUND,
+                            "no connected peers to pull on",
+                            "not_found",
+                            None,
+                        )
+                    })?;
+                let (key, name) = (peer.public_key, peer.capabilities.node_name.clone());
+                (peer, key, name)
+            }
+            (None, false) => {
+                return Err(oai_error(
+                    StatusCode::BAD_REQUEST,
+                    "specify a target peer (peer=<node>) or anywhere=true",
+                    "invalid_request_error",
                     None,
-                )
-            })?,
-        (None, false) => {
-            return Err(oai_error(
-                StatusCode::BAD_REQUEST,
-                "specify a target peer (peer=<node>) or anywhere=true",
-                "invalid_request_error",
-                None,
-            ));
-        }
-    };
-    let target_name = target.capabilities.node_name.clone();
+                ));
+            }
+        };
 
+    // The target goes in the body, which the provenance signature covers, so
+    // the request cannot be redirected to a different node on the way.
     let body = serde_json::to_vec(&PullRequestBody {
         model: req.model.clone(),
+        target: Some(infermesh_core::trust::hex_encode_32(&target_key)),
     })
     .map_err(|e| {
         oai_error(
@@ -105,7 +153,7 @@ pub async fn pull_model(
         header = header.with_request_id(id);
     }
 
-    let mut recv = send_relay_request(&target.connection, &header, &body)
+    let mut recv = send_relay_request(&via.connection, &header, &body)
         .await
         .map_err(|e| {
             oai_error(

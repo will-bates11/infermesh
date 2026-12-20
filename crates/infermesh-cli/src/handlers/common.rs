@@ -106,6 +106,24 @@ pub fn relay_reset_error(
             "mesh_error",
             None,
         ),
+        // Named apart from a plain trust denial so the operator learns which
+        // permission is missing and where to add it.
+        Some(RelayResetKind::PullNotPermitted) => oai_error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "Peer '{peer}' does not permit this node to pull that model onto it. \
+                 Pulling needs a trust grant on that node for this node's key that \
+                 sets allow_pull and covers the model"
+            ),
+            "permission_denied",
+            Some("pull_not_permitted"),
+        ),
+        Some(RelayResetKind::TargetUnreachable) => oai_error(
+            StatusCode::BAD_GATEWAY,
+            format!("Peer '{peer}' could not pass the request on to the node it names"),
+            "mesh_error",
+            Some("target_unreachable"),
+        ),
         None => oai_error(
             StatusCode::BAD_GATEWAY,
             format!("Error reading response from peer '{peer}': {detail}"),
@@ -377,6 +395,7 @@ mod tests {
                 hops: 1,
             }],
             resources: None,
+            neighbors: Vec::new(),
         };
         // With or without the tag, one name.
         assert_eq!(route_model_name(&caps, "mistral"), "mistral:latest");

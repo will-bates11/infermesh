@@ -302,17 +302,20 @@ mesh at all, and `[]` when a daemon answered and no mesh models are reachable.
 
 ### `infermesh models pull <MODEL>`
 
-Ask a mesh peer to download/warm a model, streaming its pull progress. Runs through a local daemon (`infermesh start`), which relays the pull to the peer over the mesh. The peer gates the request through its trust policy.
+Ask a node in the mesh to download/warm a model, streaming its pull progress. Runs through a local daemon (`infermesh start`), which relays the pull over the mesh. The node may be a connected peer or one hop past a connected peer, in which case the peer in between forwards the request and the progress.
+
+A pull writes to the target's disk, so the target must grant this node the pull permission explicitly: on the target, `infermesh trust add <this node> --model <glob> --allow-pull`. The open default (`default_allow = true`) lets a peer run models and never lets it pull one. Without the grant the pull is refused with `403`.
 
 ```bash
 infermesh models pull qwen2.5-coder --peer workshop-box
+infermesh models pull qwen2.5-coder --peer ctsuGZShfHz   # by fingerprint, when two nodes share a name
 infermesh models pull llama3.1:8b --anywhere
 ```
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--peer` | (none) | Node name of the peer to pull on (exclusive with `--anywhere`) |
-| `--anywhere` | off | Pull on any one connected peer |
+| `--peer` | (none) | The node to pull on, by node name, fingerprint or full public key: a connected peer, or a node one hop past one (exclusive with `--anywhere`) |
+| `--anywhere` | off | Pull on any one connected peer. Never reaches past a connected peer |
 | `--host` | recorded, then `[proxy]` | Local daemon host (see [Which node these commands talk to](#which-node-these-commands-talk-to)) |
 | `--port` | recorded, then `[proxy]` | Local daemon port |
 | `--api-key` | see below | API key to present if the daemon has auth configured. See [API key for CLI commands](#api-key-for-cli-commands) |
@@ -402,7 +405,7 @@ for the full model.
 |------------|-------------|
 | `trust show` | Print the current policy parsed from `trust.toml` |
 | `trust list` | List per-peer grants in a compact table |
-| `trust add <PEER> --model <GLOB>...` | Grant a peer access to one or more model patterns (`*`, `llama*`, exact). Optional: `--rate <N>` (requests/minute cap), `--expires-hours <H>`, `--note <TEXT>` |
+| `trust add <PEER> --model <GLOB>...` | Grant a peer access to one or more model patterns (`*`, `llama*`, exact). Optional: `--rate <N>` (requests/minute cap), `--expires-hours <H>`, `--note <TEXT>`, `--allow-pull` (also let the peer make this node download those models with `models pull`; never implied otherwise) |
 | `trust revoke <PEER>` | Deny a peer everything: rewrites their entry to deny-all, which overrides the default until the entry is removed |
 | `trust remove <PEER>` | Delete a peer's entry, so the peer is judged by the default again. Undoes `trust add` and `trust revoke`; fails if the peer has no entry |
 | `trust default --allow` / `--deny` | Set whether peers without an explicit grant are allowed |
@@ -491,7 +494,7 @@ InferMesh exposes an OpenAI-compatible API. See [docs/API.md](docs/API.md) for t
 | `POST` | `/v1/chat/completions` | Chat completion (streaming and non-streaming) |
 | `POST` | `/v1/completions` | Text completion (streaming and non-streaming) |
 | `POST` | `/v1/embeddings` | Generate embeddings (served locally; falls back to mesh peers when the model is not available locally or the local backend is unreachable) |
-| `POST` | `/v1/models/pull` | Ask a mesh peer to download/warm a model, streaming its progress |
+| `POST` | `/v1/models/pull` | Ask a node in the mesh to download/warm a model, streaming its progress |
 | `POST` | `/v1/peers` | Connect to a new peer by invite at runtime |
 | `DELETE` | `/v1/peers/{fingerprint}` | Disconnect and forget a peer at runtime |
 | `POST` | `/v1/invite` | Mint an invite code for this node |

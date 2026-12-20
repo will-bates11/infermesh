@@ -153,6 +153,15 @@ What this does and does not give you:
 - **It hides the catalogue, not the node.** A denied peer that is connected
   still knows this node exists, its name and its address. Keeping a peer from
   connecting at all is the allowlist's job (`--no-tofu`).
+- **Admitted peers are told who else is connected.** A node's advertisement
+  also lists its directly connected peers, by public key and node name, so
+  that a request addressed to a machine (a model pull) can be sent through
+  it. Every peer the policy lets use at least one model receives that list;
+  a peer the policy allows nothing receives none. If the membership of your
+  mesh is itself sensitive, do not connect peers you would not show it to.
+  The list a node receives is the sender's claim and is not verified: a
+  false entry can make a pull fail, and cannot make any node act, because
+  the node named decides from the originator's signature.
 - **Models reachable through this node are filtered by this node's policy
   only.** A model two hops away is also subject to the policy of the node
   that serves it, which judges the request against its signed originator
@@ -201,6 +210,43 @@ just as it is on a direct one.
 **Requests without provenance** (a peer running a build that predates it) are
 accepted and judged against the connection, exactly as before, but are never
 forwarded onward, so the unsigned path cannot be used to reach a third node.
+
+### Model pulls
+
+A pull asks a node to download a model. It writes to that node's disk and
+uses its bandwidth, which is a stronger capability than running a model that
+is already there, so it has its own rule:
+
+- **A pull needs an explicit grant.** The target acts only if its policy has
+  an unexpired entry for the originator's key with `allow_pull = true` and a
+  `models` pattern matching the model. `default_allow = true` never permits
+  a pull, and neither does a grant without the flag. The rule is the same
+  whether the originator is connected to the target or reaching it through
+  another node.
+- **The permission belongs to the originator, not the carrier.** The target
+  evaluates the verified originator from the provenance signature. A
+  forwarding node that holds the permission itself cannot lend it, and one
+  that substitutes its own identity is judged as itself.
+- **A pull is addressed, and the address is signed.** The request body names
+  the target node's public key alongside the model, and the provenance
+  signature covers the body. A forwarder cannot swap the model or point the
+  pull at a different node. A node that receives a pull addressed elsewhere
+  only passes it on to exactly that node, if directly connected, and never
+  runs it. A pull that arrives through another node without naming a target
+  is refused.
+- **Each node in between applies its own policy** to the originator before
+  carrying the request, and the hop limit and loop guard of forwarded
+  inference apply. `--anywhere` picks a connected peer and never reaches
+  past one.
+- **Replay is bounded, not excluded.** Within the 300 s freshness window a
+  node that carried a pull can deliver it again. The effect is a repeat of
+  the pull the originator asked that target for: the same model on the same
+  node, which the backend treats as already present. It cannot be turned
+  into a different model or a different node. Pulls are also limited to 10
+  per minute per originator on each node.
+- **What a grant holder can do** is make the node download any model its
+  `models` patterns match, as often as the rate limit allows. Scope the
+  patterns accordingly; `"*"` with `allow_pull` lets that peer fill the disk.
 
 ---
 

@@ -281,6 +281,10 @@ infermesh trust add ctsuGZShfHz --model 'llama*' --rate 60
 infermesh trust add workstation --model qwen3:8b --model 'mistral*' \
   --expires-hours 720 --note "workstation"
 
+# Also let that peer make this node download the models it is granted
+# (`infermesh models pull`). Never implied by anything else:
+infermesh trust add workstation --model 'qwen*' --allow-pull
+
 # Switch to deny-by-default (only listed peers may invoke anything):
 infermesh trust default --deny
 
@@ -321,7 +325,16 @@ models = ["llama*", "qwen3:8b"]
 rate_per_minute = 60
 expires_at = 1900000000
 note = "workstation"
+allow_pull = true
 ```
+
+`allow_pull` lets that peer ask this node to download a model that `models`
+covers. It is optional and absent means no. A pull writes to this node's
+disk, so nothing else grants it: not `default_allow = true`, and not a grant
+that only lists models. The peer may be connected directly or be reaching this
+node through another one; either way the grant names the node the pull
+started from, never the node that carried it. `trust add` writes the whole
+entry, so re-adding a peer without `--allow-pull` takes the permission away.
 
 Glob patterns: `"*"` matches anything, `"prefix*"` and `"*suffix"` match
 affixes, anything else is exact. An empty `models = []` is the "explicit

@@ -90,6 +90,7 @@ fn bench_candidate_advertisement(c: &mut Criterion) {
         listen_port: Some(9990),
         reachable: Vec::new(),
         resources: None,
+        neighbors: Vec::new(),
     };
     let shared = Arc::new(message.clone());
 

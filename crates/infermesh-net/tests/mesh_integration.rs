@@ -1031,6 +1031,7 @@ async fn advertisement_withholds_what_the_recipient_may_not_use() {
         rate_per_minute: None,
         expires_at,
         note: None,
+        allow_pull: false,
     };
     let names = |caps: &infermesh_core::capability::CapabilityMessage| -> Vec<String> {
         caps.models.iter().map(|m| m.name.clone()).collect()

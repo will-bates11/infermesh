@@ -1315,6 +1315,7 @@ async fn test_relay_rate_limit_returns_429_after_quota() {
             rate_per_minute: Some(1),
             expires_at: None,
             note: None,
+            allow_pull: false,
         }],
     };
     let backend_b: Arc<dyn infermesh_core::backend::Backend> =
@@ -1427,6 +1428,7 @@ async fn test_relay_allowed_by_explicit_grant() {
             rate_per_minute: None,
             expires_at: None,
             note: Some("test grant".into()),
+            allow_pull: false,
         }],
     };
     let backend_b: Arc<dyn infermesh_core::backend::Backend> =
@@ -2183,7 +2185,13 @@ async fn test_models_pull_relays_progress_from_peer() {
     let ollama_b = mock_ollama_with_pull().await;
     // A's own backend is unreachable; the pull must run on B, not locally.
     let (mesh_a, _addr_a) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
-    let (mesh_b, addr_b) = make_mesh_node("node-b", format!("http://{ollama_b}")).await;
+    // B lets A provision models on it. Without this grant the pull is refused.
+    let (mesh_b, addr_b) = make_pull_node(
+        "node-b",
+        format!("http://{ollama_b}"),
+        pull_policy_for(&[(&mesh_a, &["*"], true)]),
+    )
+    .await;
 
     let invite =
         infermesh_crypto::invite::InviteData::new(addr_b, mesh_b.identity().public_key_bytes());
@@ -4321,4 +4329,536 @@ async fn a_model_is_reported_under_one_name_on_every_path() {
     for route in routes {
         assert_eq!(route["model"], "mistral:latest", "{route}");
     }
+}
+
+// ── Multi-hop model pull (#154) ──────────────────────────────────────────────
+
+/// A mock Ollama whose `/api/pull` counts how many pulls it was asked to run,
+/// so a test can tell which machine a pull actually landed on.
+async fn mock_ollama_counting_pulls() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    let app = Router::new().route(
+        "/api/pull",
+        post(move |_body: axum::Json<serde_json::Value>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                use axum::response::IntoResponse;
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+                    "{\"status\":\"pulling manifest\"}\n{\"status\":\"success\"}\n",
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (addr, count)
+}
+
+/// An open-by-default policy with one grant per `(node, models, allow_pull)`.
+/// Open by default on purpose: every refusal below has to come from the pull
+/// permission, not from the node being shut out altogether.
+fn pull_policy_for(
+    grants: &[(&Arc<infermesh_net::mesh::Mesh>, &[&str], bool)],
+) -> Arc<infermesh_core::trust::TrustPolicy> {
+    Arc::new(infermesh_core::trust::TrustPolicy {
+        default_allow: true,
+        grants: grants
+            .iter()
+            .map(
+                |(mesh, models, allow_pull)| infermesh_core::trust::TrustGrant {
+                    peer: infermesh_core::trust::hex_encode_32(&mesh.identity().public_key_bytes()),
+                    models: models.iter().map(|m| m.to_string()).collect(),
+                    rate_per_minute: None,
+                    expires_at: None,
+                    note: None,
+                    allow_pull: *allow_pull,
+                },
+            )
+            .collect(),
+    })
+}
+
+async fn make_pull_node(
+    name: &'static str,
+    ollama_url: String,
+    policy: Arc<infermesh_core::trust::TrustPolicy>,
+) -> (Arc<infermesh_net::mesh::Mesh>, SocketAddr) {
+    let backend: Arc<dyn infermesh_core::backend::Backend> =
+        Arc::new(OllamaBackend::new(&ollama_url).unwrap());
+    make_mesh_node_with_backend_and_trust(name, backend, Some(policy)).await
+}
+
+/// Join `spoke` to `hub` and let the hub tell its peers who it is now
+/// connected to.
+async fn join_hub(
+    spoke: &Arc<infermesh_net::mesh::Mesh>,
+    hub: &Arc<infermesh_net::mesh::Mesh>,
+    hub_addr: SocketAddr,
+) {
+    let invite =
+        infermesh_crypto::invite::InviteData::new(hub_addr, hub.identity().public_key_bytes());
+    spoke.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    hub.broadcast_capabilities_if_changed().await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+}
+
+async fn post_pull(proxy: SocketAddr, body: serde_json::Value) -> (u16, String) {
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy}/v1/models/pull"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    (status, resp.text().await.unwrap())
+}
+
+fn pulls(count: &Arc<std::sync::atomic::AtomicUsize>) -> usize {
+    count.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A (originator), a hub, and C (target). A and C each dial the hub and never
+/// connect to each other. `target_policy` is built from A and the hub once
+/// they exist, since a grant names a key.
+struct PullTopology {
+    a: Arc<infermesh_net::mesh::Mesh>,
+    hub: Arc<infermesh_net::mesh::Mesh>,
+    c: Arc<infermesh_net::mesh::Mesh>,
+    proxy_a: SocketAddr,
+    hub_pulls: Arc<std::sync::atomic::AtomicUsize>,
+    c_pulls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn pull_topology(
+    hub_policy: impl FnOnce(&Arc<infermesh_net::mesh::Mesh>) -> Arc<infermesh_core::trust::TrustPolicy>,
+    target_policy: impl FnOnce(
+        &Arc<infermesh_net::mesh::Mesh>,
+        &Arc<infermesh_net::mesh::Mesh>,
+    ) -> Arc<infermesh_core::trust::TrustPolicy>,
+) -> PullTopology {
+    init_crypto();
+    let (ollama_hub, hub_pulls) = mock_ollama_counting_pulls().await;
+    let (ollama_c, c_pulls) = mock_ollama_counting_pulls().await;
+
+    let (a, _) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let (hub, hub_addr) =
+        make_pull_node("hub", format!("http://{ollama_hub}"), hub_policy(&a)).await;
+    let (c, _) = make_pull_node(
+        "spoke-c",
+        format!("http://{ollama_c}"),
+        target_policy(&a, &hub),
+    )
+    .await;
+
+    join_hub(&a, &hub, hub_addr).await;
+    join_hub(&c, &hub, hub_addr).await;
+    assert_eq!(a.peer_count().await, 1, "A is connected to the hub only");
+
+    let proxy_a = serve_node_proxy(Arc::clone(&a), "node-a").await;
+    PullTopology {
+        a,
+        hub,
+        c,
+        proxy_a,
+        hub_pulls,
+        c_pulls,
+    }
+}
+
+fn open_policy(_: &Arc<infermesh_net::mesh::Mesh>) -> Arc<infermesh_core::trust::TrustPolicy> {
+    Arc::new(infermesh_core::trust::TrustPolicy::allow_all())
+}
+
+#[tokio::test]
+async fn pull_reaches_a_node_two_hops_away_and_runs_only_there() {
+    let t = pull_topology(open_policy, |a, _hub| {
+        pull_policy_for(&[(a, &["qwen*"], true)])
+    })
+    .await;
+
+    // By name.
+    let (status, body) = post_pull(
+        t.proxy_a,
+        serde_json::json!({ "model": "qwen2.5-coder", "peer": "spoke-c" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("pulling manifest") && body.contains("success"),
+        "progress from the far node must stream back through the hub: {body}"
+    );
+    assert_eq!(pulls(&t.c_pulls), 1, "the pull runs on the node named");
+    assert_eq!(pulls(&t.hub_pulls), 0, "and not on the node in between");
+
+    // By fingerprint and by full key, which is how a node is named when two
+    // share a name.
+    let fingerprint = t.c.identity().fingerprint();
+    let key = infermesh_core::trust::hex_encode_32(&t.c.identity().public_key_bytes());
+    for peer in [fingerprint, key] {
+        let (status, body) = post_pull(
+            t.proxy_a,
+            serde_json::json!({ "model": "qwen2.5-coder", "peer": peer }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    assert_eq!(pulls(&t.c_pulls), 3);
+    assert_eq!(pulls(&t.hub_pulls), 0);
+}
+
+#[tokio::test]
+async fn far_pull_is_refused_without_the_originators_own_pull_permission() {
+    // Each policy is one way of not holding the permission. In every case the
+    // target is open by default, so inference would be allowed: only the pull
+    // is being refused.
+    type Policy = fn(
+        &Arc<infermesh_net::mesh::Mesh>,
+        &Arc<infermesh_net::mesh::Mesh>,
+    ) -> Arc<infermesh_core::trust::TrustPolicy>;
+    let cases: [(&str, Policy); 4] = [
+        ("no grant at all, only the open default", |_a, _hub| {
+            Arc::new(infermesh_core::trust::TrustPolicy::allow_all())
+        }),
+        (
+            "a grant for the models but without allow_pull",
+            |a, _hub| pull_policy_for(&[(a, &["*"], false)]),
+        ),
+        (
+            "the permission held by the forwarding hub, not the originator",
+            |_a, hub| pull_policy_for(&[(hub, &["*"], true)]),
+        ),
+        ("the permission scoped to other models", |a, _hub| {
+            pull_policy_for(&[(a, &["llama*"], true)])
+        }),
+    ];
+
+    for (what, policy) in cases {
+        let t = pull_topology(open_policy, policy).await;
+        let (status, body) = post_pull(
+            t.proxy_a,
+            serde_json::json!({ "model": "qwen2.5-coder", "peer": "spoke-c" }),
+        )
+        .await;
+        assert_eq!(status, 403, "{what}: {body}");
+        assert!(
+            body.contains("pull_not_permitted") && body.contains("allow_pull"),
+            "{what}: the refusal must name the missing permission: {body}"
+        );
+        assert_eq!(pulls(&t.c_pulls), 0, "{what}: nothing may be downloaded");
+        assert_eq!(pulls(&t.hub_pulls), 0, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn forwarding_node_applies_its_own_policy_to_a_pull() {
+    // The target would accept the pull, but the hub only serves A a model
+    // family that does not include this one, so it will not carry it.
+    let t = pull_topology(
+        |a| pull_policy_for(&[(a, &["llama*"], false)]),
+        |a, _hub| pull_policy_for(&[(a, &["*"], true)]),
+    )
+    .await;
+    let (status, body) = post_pull(
+        t.proxy_a,
+        serde_json::json!({ "model": "qwen2.5-coder", "peer": "spoke-c" }),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("permission_denied"), "{body}");
+    assert_eq!(pulls(&t.c_pulls), 0);
+}
+
+#[tokio::test]
+async fn pull_to_an_unknown_node_lists_the_nodes_that_can_be_reached() {
+    let t = pull_topology(open_policy, |a, _hub| pull_policy_for(&[(a, &["*"], true)])).await;
+    let (status, body) = post_pull(
+        t.proxy_a,
+        serde_json::json!({ "model": "qwen2.5-coder", "peer": "no-such-node" }),
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+    assert!(
+        body.contains("hub ("),
+        "the connected peer is listed: {body}"
+    );
+    assert!(
+        body.contains("spoke-c (") && body.contains("via hub"),
+        "the node past it is listed with its route: {body}"
+    );
+    assert_eq!(pulls(&t.c_pulls), 0);
+}
+
+#[tokio::test]
+async fn pull_anywhere_stays_on_a_connected_peer() {
+    // The far node would accept a pull from A and the hub would not. If
+    // "anywhere" reached past the hub this would succeed on C.
+    let t = pull_topology(open_policy, |a, _hub| pull_policy_for(&[(a, &["*"], true)])).await;
+    let (status, body) = post_pull(
+        t.proxy_a,
+        serde_json::json!({ "model": "qwen2.5-coder", "anywhere": true }),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        pulls(&t.c_pulls),
+        0,
+        "anywhere must not fan out across hops"
+    );
+    assert_eq!(pulls(&t.hub_pulls), 0);
+}
+
+#[tokio::test]
+async fn direct_pull_needs_the_permission_too() {
+    // One rule for every pull: a connected peer under the open default may
+    // run models here and still may not make this node download one.
+    let t = pull_topology(open_policy, |_a, _hub| {
+        Arc::new(infermesh_core::trust::TrustPolicy::allow_all())
+    })
+    .await;
+    let (status, body) = post_pull(
+        t.proxy_a,
+        serde_json::json!({ "model": "qwen2.5-coder", "peer": "hub" }),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("pull_not_permitted"), "{body}");
+    assert_eq!(pulls(&t.hub_pulls), 0);
+}
+
+#[tokio::test]
+async fn pulls_are_rate_limited_per_originator() {
+    let t = pull_topology(
+        |a| pull_policy_for(&[(a, &["*"], true)]),
+        |a, _hub| pull_policy_for(&[(a, &["*"], true)]),
+    )
+    .await;
+    let budget = infermesh_net::relay::PULL_REQUESTS_PER_MINUTE as usize;
+    for i in 0..budget {
+        let (status, body) = post_pull(
+            t.proxy_a,
+            serde_json::json!({ "model": "qwen2.5-coder", "peer": "hub" }),
+        )
+        .await;
+        assert_eq!(status, 200, "pull {i} is within the budget: {body}");
+    }
+    let (status, body) = post_pull(
+        t.proxy_a,
+        serde_json::json!({ "model": "qwen2.5-coder", "peer": "hub" }),
+    )
+    .await;
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(pulls(&t.hub_pulls), budget, "the refused pull did not run");
+}
+
+/// Send a hand-built pull from the hub to C, as a forwarding node could, and
+/// report how C answered: its progress text, or the reason it reset.
+async fn raw_pull_from_hub(
+    t: &PullTopology,
+    header: &infermesh_net::relay::RelayHeader,
+    body: &[u8],
+) -> Result<String, Option<infermesh_net::relay::RelayResetKind>> {
+    let c = t
+        .hub
+        .connected_peer_by_name("spoke-c")
+        .await
+        .expect("hub is connected to C");
+    let mut recv = infermesh_net::relay::send_relay_request(&c.connection, header, body)
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        match recv.read(&mut buf).await {
+            Ok(Some(n)) => out.extend_from_slice(&buf[..n]),
+            Ok(None) => return Ok(String::from_utf8_lossy(&out).into_owned()),
+            Err(e) => return Err(infermesh_net::relay::classify_read_error(&e)),
+        }
+    }
+}
+
+/// What a dishonest forwarding node can try. The hub holds a live connection
+/// to C and has seen A's signed pull; none of that lets it make C download
+/// anything A did not ask C for.
+#[tokio::test]
+async fn forwarder_cannot_forge_alter_or_redirect_a_pull() {
+    use infermesh_net::relay::{PullRequestBody, RelayHeader, RelayMethod, RelayResetKind};
+
+    let t = pull_topology(open_policy, |a, _hub| pull_policy_for(&[(a, &["*"], true)])).await;
+    let now = infermesh_net::relay::now_unix();
+    let a_key = t.a.identity().signing_key();
+    let hub_key = t.hub.identity().public_key_bytes();
+    let c_hex = infermesh_core::trust::hex_encode_32(&t.c.identity().public_key_bytes());
+    let body_for = |model: &str, target: Option<String>| {
+        serde_json::to_vec(&PullRequestBody {
+            model: model.to_string(),
+            target,
+        })
+        .unwrap()
+    };
+    let signed_by_a = |body: &[u8], ts: u64| {
+        RelayHeader::new(RelayMethod::Pull, true)
+            .signed_by(a_key, ts, body, 2)
+            .forwarded(&hub_key)
+            .unwrap()
+    };
+
+    // Baseline: A's own pull, faithfully carried, is accepted.
+    let honest = body_for("qwen2.5-coder", Some(c_hex.clone()));
+    let ok = raw_pull_from_hub(&t, &signed_by_a(&honest, now), &honest).await;
+    assert!(ok.is_ok_and(|b| b.contains("success")));
+    assert_eq!(pulls(&t.c_pulls), 1);
+
+    // A different model under A's signature.
+    let swapped = body_for("something-else", Some(c_hex.clone()));
+    assert_eq!(
+        raw_pull_from_hub(&t, &signed_by_a(&honest, now), &swapped).await,
+        Err(Some(RelayResetKind::BadRequest)),
+        "a body the originator did not sign must be rejected"
+    );
+
+    // A's signature with the timestamp moved, as a replay would need once
+    // the original is older than the freshness window.
+    let mut redated = signed_by_a(&honest, now - 3600);
+    redated.origin_ts = Some(now);
+    assert_eq!(
+        raw_pull_from_hub(&t, &redated, &honest).await,
+        Err(Some(RelayResetKind::BadRequest))
+    );
+    assert_eq!(
+        raw_pull_from_hub(&t, &signed_by_a(&honest, now - 3600), &honest).await,
+        Err(Some(RelayResetKind::BadRequest)),
+        "a pull signed outside the freshness window must be rejected"
+    );
+
+    // A pull A signed for no node in particular, delivered by someone else.
+    let untargeted = body_for("qwen2.5-coder", None);
+    assert_eq!(
+        raw_pull_from_hub(&t, &signed_by_a(&untargeted, now), &untargeted).await,
+        Err(Some(RelayResetKind::BadRequest)),
+        "a forwarded pull that names no target must be rejected"
+    );
+
+    // A pull A signed for some other node, delivered to C instead. C does not
+    // run it; it is not connected to that node, so it cannot pass it on.
+    let elsewhere = body_for("qwen2.5-coder", Some("11".repeat(32)));
+    assert_eq!(
+        raw_pull_from_hub(&t, &signed_by_a(&elsewhere, now), &elsewhere).await,
+        Err(Some(RelayResetKind::TargetUnreachable))
+    );
+
+    // The hub signing as itself is judged as the hub, which holds no grant.
+    let as_hub = RelayHeader::new(RelayMethod::Pull, true).signed_by(
+        t.hub.identity().signing_key(),
+        now,
+        &honest,
+        2,
+    );
+    assert_eq!(
+        raw_pull_from_hub(&t, &as_hub, &honest).await,
+        Err(Some(RelayResetKind::PullNotPermitted))
+    );
+
+    // No signature at all: with nothing to verify, the request can only be
+    // the hub's own, and is refused the same way.
+    let unsigned = RelayHeader::new(RelayMethod::Pull, true);
+    assert_eq!(
+        raw_pull_from_hub(&t, &unsigned, &honest).await,
+        Err(Some(RelayResetKind::PullNotPermitted))
+    );
+
+    // A's key named as the origin under a signature A did not make.
+    let mut forged = signed_by_a(&honest, now);
+    forged.origin_sig = Some("00".repeat(64));
+    assert_eq!(
+        raw_pull_from_hub(&t, &forged, &honest).await,
+        Err(Some(RelayResetKind::BadRequest)),
+        "a forged signature must be rejected, not judged as the carrier"
+    );
+
+    assert_eq!(pulls(&t.c_pulls), 1, "only the honest pull ever ran");
+}
+
+#[tokio::test]
+async fn neighbors_are_not_told_to_a_peer_the_policy_shuts_out() {
+    init_crypto();
+    let (a, _) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    // The hub has revoked A: an entry with no models.
+    let (hub, hub_addr) = make_pull_node(
+        "hub",
+        "http://127.0.0.1:1".to_string(),
+        pull_policy_for(&[(&a, &[], false)]),
+    )
+    .await;
+    let (c, _) = make_mesh_node("spoke-c", "http://127.0.0.1:1".to_string()).await;
+    join_hub(&a, &hub, hub_addr).await;
+    join_hub(&c, &hub, hub_addr).await;
+
+    let hub_as_seen_by = |mesh: Arc<infermesh_net::mesh::Mesh>| async move {
+        mesh.connected_peer_by_name("hub")
+            .await
+            .expect("connected to the hub")
+            .capabilities
+            .neighbors
+            .clone()
+    };
+    assert!(
+        hub_as_seen_by(Arc::clone(&a)).await.is_empty(),
+        "a revoked peer must not learn who else is connected"
+    );
+    let seen_by_c = hub_as_seen_by(Arc::clone(&c)).await;
+    assert_eq!(seen_by_c.len(), 1, "a peer in good standing is told");
+    assert_eq!(seen_by_c[0].name, "node-a");
+    assert_eq!(
+        seen_by_c[0].key,
+        infermesh_core::trust::hex_encode_32(&a.identity().public_key_bytes())
+    );
+}
+
+#[tokio::test]
+async fn pull_permission_is_set_and_cleared_through_the_trust_api() {
+    init_crypto();
+    let (mesh, _) = make_mesh_node("node-a", "http://127.0.0.1:1".to_string()).await;
+    let proxy = serve_node_proxy(Arc::clone(&mesh), "node-a").await;
+    let peer = "ab".repeat(32);
+    let add = |allow_pull: Option<bool>| {
+        let mut edit = serde_json::json!({ "action": "add", "peer": peer, "models": ["qwen*"] });
+        if let Some(v) = allow_pull {
+            edit["allow_pull"] = serde_json::json!(v);
+        }
+        async move {
+            let resp = reqwest::Client::new()
+                .post(format!("http://{proxy}/v1/trust"))
+                .json(&edit)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.json::<serde_json::Value>().await.unwrap()
+        }
+    };
+    let key: [u8; 32] = infermesh_core::trust::hex_decode_32(&peer).unwrap();
+    let may_pull = || {
+        matches!(
+            mesh.trust_policy().evaluate_pull(&key, "qwen2.5-coder"),
+            infermesh_core::trust::TrustDecision::Allow
+        )
+    };
+
+    let policy = add(Some(true)).await;
+    assert_eq!(policy["grants"][0]["allow_pull"], true);
+    assert!(may_pull(), "the live policy must carry the permission");
+
+    // Re-adding without the flag writes the whole entry, so the permission
+    // goes: it is never kept by omission.
+    let policy = add(None).await;
+    assert!(policy["grants"][0].get("allow_pull").is_none(), "{policy}");
+    assert!(!may_pull());
 }

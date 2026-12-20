@@ -76,6 +76,18 @@ pub struct TrustGrant {
     /// Free-form note for the operator ("Bob's laptop", "tier: paid").
     #[serde(default)]
     pub note: Option<String>,
+
+    /// Whether this peer may ask the node to download a model
+    /// (`infermesh models pull`). A pull writes to this node's disk, which is
+    /// a stronger capability than running inference, so it is never implied:
+    /// not by `default_allow`, and not by a grant that only lists models.
+    /// Absent means no. The model being pulled must also match `models`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_pull: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Outcome of a policy check.
@@ -213,6 +225,66 @@ impl TrustPolicy {
         }
     }
 
+    /// Whether the policy lets `peer` use anything at all: it has a live grant
+    /// naming at least one model, or it has no entry and the default allows.
+    /// Used to decide what a peer may be told about this node beyond models,
+    /// such as who else is connected to it.
+    pub fn admits(&self, peer: &[u8; 32]) -> bool {
+        let peer_hex = hex_encode_32(peer);
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        match self
+            .grants
+            .iter()
+            .find(|g| g.peer.eq_ignore_ascii_case(&peer_hex))
+        {
+            Some(grant) => {
+                !grant.models.is_empty() && grant.expires_at.is_none_or(|exp| exp > now_secs)
+            }
+            None => self.default_allow,
+        }
+    }
+
+    /// Decide whether `peer` may have this node download `model`.
+    ///
+    /// Stricter than [`Self::evaluate`] in one way that matters: there is no
+    /// fall-through to `default_allow`. A pull is only ever permitted by an
+    /// entry for that peer that is unexpired, sets `allow_pull`, and lists a
+    /// pattern matching the model. The reasons are distinct so an operator
+    /// reading the log can tell a missing permission from a model mismatch.
+    pub fn evaluate_pull(&self, peer: &[u8; 32], model: &str) -> TrustDecision {
+        let peer_hex = hex_encode_32(peer);
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let Some(grant) = self
+            .grants
+            .iter()
+            .find(|g| g.peer.eq_ignore_ascii_case(&peer_hex))
+        else {
+            return TrustDecision::Deny(
+                "pull requires an explicit grant with allow_pull; peer has no grant".into(),
+            );
+        };
+        if let Some(exp) = grant.expires_at
+            && exp <= now_secs
+        {
+            return TrustDecision::Deny("grant expired".into());
+        }
+        if !grant.allow_pull {
+            return TrustDecision::Deny("peer's grant does not include allow_pull".into());
+        }
+        if grant.models.iter().any(|pat| glob_match(pat, model)) {
+            TrustDecision::Allow
+        } else {
+            TrustDecision::Deny(format!("model '{model}' not allowed for peer"))
+        }
+    }
+
     /// Upsert a grant for `peer` (64 lowercase hex), replacing any existing
     /// entry for that peer. Shared by the `infermesh trust add` CLI and the
     /// admin API so both apply identical validation and canonicalization.
@@ -224,6 +296,7 @@ impl TrustPolicy {
         rate_per_minute: Option<u32>,
         expires_at: Option<u64>,
         note: Option<String>,
+        allow_pull: bool,
     ) -> Result<(), String> {
         if hex_decode_32(peer).is_none() {
             return Err("invalid peer key: expected 64 lowercase hex chars".into());
@@ -235,6 +308,7 @@ impl TrustPolicy {
             rate_per_minute,
             expires_at,
             note,
+            allow_pull,
         });
         Ok(())
     }
@@ -254,6 +328,7 @@ impl TrustPolicy {
             rate_per_minute: None,
             expires_at: None,
             note: Some("revoked".into()),
+            allow_pull: false,
         });
         Ok(())
     }
@@ -557,6 +632,7 @@ mod tests {
                 rate_per_minute: None,
                 expires_at: None,
                 note: None,
+                allow_pull: false,
             }],
         };
         assert_eq!(p.evaluate(&peer(7), "llama3"), TrustDecision::Allow);
@@ -600,6 +676,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(p.remove_grant(&hex_encode_32(&peer(2))), Ok(false));
@@ -612,6 +689,102 @@ mod tests {
         assert!(p.remove_grant("nothex").is_err());
     }
 
+    fn pull_policy(default_allow: bool, grants: Vec<TrustGrant>) -> TrustPolicy {
+        TrustPolicy {
+            default_allow,
+            grants,
+        }
+    }
+
+    fn pull_grant(byte: u8, models: &[&str], allow_pull: bool) -> TrustGrant {
+        TrustGrant {
+            peer: hex_encode_32(&peer(byte)),
+            models: models.iter().map(|m| m.to_string()).collect(),
+            rate_per_minute: None,
+            expires_at: None,
+            note: None,
+            allow_pull,
+        }
+    }
+
+    #[test]
+    fn admits_follows_the_grant_when_there_is_one_and_the_default_otherwise() {
+        assert!(pull_policy(true, vec![]).admits(&peer(1)));
+        assert!(!pull_policy(false, vec![]).admits(&peer(1)));
+        // A grant decides for its peer whatever the default says.
+        assert!(pull_policy(false, vec![pull_grant(1, &["llama*"], false)]).admits(&peer(1)));
+        assert!(!pull_policy(true, vec![pull_grant(1, &[], false)]).admits(&peer(1)));
+        let mut expired = pull_grant(1, &["*"], false);
+        expired.expires_at = Some(1);
+        assert!(!pull_policy(true, vec![expired]).admits(&peer(1)));
+    }
+
+    #[test]
+    fn pull_is_never_granted_by_the_default() {
+        // The open default lets an unknown peer run inference and nothing more.
+        let p = pull_policy(true, vec![]);
+        assert_eq!(p.evaluate(&peer(1), "llama3"), TrustDecision::Allow);
+        assert!(matches!(
+            p.evaluate_pull(&peer(1), "llama3"),
+            TrustDecision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn pull_needs_the_permission_not_just_a_model_grant() {
+        let p = pull_policy(true, vec![pull_grant(1, &["*"], false)]);
+        assert_eq!(p.evaluate(&peer(1), "llama3"), TrustDecision::Allow);
+        match p.evaluate_pull(&peer(1), "llama3") {
+            TrustDecision::Deny(why) => assert!(why.contains("allow_pull"), "{why}"),
+            TrustDecision::Allow => panic!("a grant without allow_pull must not permit a pull"),
+        }
+    }
+
+    #[test]
+    fn pull_permission_is_scoped_to_the_granted_models_and_peer() {
+        let p = pull_policy(false, vec![pull_grant(1, &["llama*"], true)]);
+        assert_eq!(p.evaluate_pull(&peer(1), "llama3"), TrustDecision::Allow);
+        assert!(matches!(
+            p.evaluate_pull(&peer(1), "mistral"),
+            TrustDecision::Deny(_)
+        ));
+        // Someone else's permission is not this peer's.
+        assert!(matches!(
+            p.evaluate_pull(&peer(2), "llama3"),
+            TrustDecision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn pull_permission_expires_and_is_dropped_by_revoke() {
+        let mut expired = pull_grant(1, &["*"], true);
+        expired.expires_at = Some(1);
+        let p = pull_policy(true, vec![expired]);
+        assert!(matches!(
+            p.evaluate_pull(&peer(1), "llama3"),
+            TrustDecision::Deny(_)
+        ));
+
+        let mut p = pull_policy(true, vec![pull_grant(1, &["*"], true)]);
+        p.revoke_peer(&hex_encode_32(&peer(1))).unwrap();
+        assert!(matches!(
+            p.evaluate_pull(&peer(1), "llama3"),
+            TrustDecision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn allow_pull_is_absent_from_the_file_unless_set_and_defaults_to_no() {
+        let without =
+            toml::to_string(&pull_policy(true, vec![pull_grant(1, &["*"], false)])).unwrap();
+        assert!(!without.contains("allow_pull"), "{without}");
+        let with = toml::to_string(&pull_policy(true, vec![pull_grant(1, &["*"], true)])).unwrap();
+        assert!(with.contains("allow_pull = true"), "{with}");
+        // A file written before the field existed grants no pull.
+        let parsed: TrustPolicy = toml::from_str(&without).unwrap();
+        assert!(!parsed.grants[0].allow_pull);
+    }
+
     #[test]
     fn empty_models_means_revoked() {
         let p = TrustPolicy {
@@ -622,6 +795,7 @@ mod tests {
                 rate_per_minute: None,
                 expires_at: None,
                 note: None,
+                allow_pull: false,
             }],
         };
         assert!(matches!(
@@ -640,6 +814,7 @@ mod tests {
                 rate_per_minute: None,
                 expires_at: Some(1),
                 note: None,
+                allow_pull: false,
             }],
         };
         assert!(matches!(
@@ -712,6 +887,7 @@ mod tests {
                 rate_per_minute: Some(120),
                 expires_at: Some(1_900_000_000),
                 note: Some("workstation".into()),
+                allow_pull: false,
             }],
         };
         let s = toml::to_string_pretty(&p).unwrap();
@@ -896,6 +1072,7 @@ mod tests {
                 rate_per_minute: Some(30),
                 expires_at: None,
                 note: None,
+                allow_pull: false,
             }],
         };
         assert_eq!(p.rate_limit_for(&peer(0x42)), Some(30));

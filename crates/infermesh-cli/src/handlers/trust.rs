@@ -90,6 +90,9 @@ pub enum TrustEdit {
         expires_hours: Option<u64>,
         #[serde(default)]
         note: Option<String>,
+        /// Also let the peer ask this node to download the granted models.
+        #[serde(default)]
+        allow_pull: bool,
     },
 }
 
@@ -124,6 +127,7 @@ pub async fn edit_trust(
             rate,
             expires_hours,
             note,
+            allow_pull,
         } => {
             if models.is_empty() {
                 return Err(bad_request(
@@ -141,7 +145,7 @@ pub async fn edit_trust(
                 ),
             };
             policy
-                .upsert_grant(&peer, models, rate, expires_at, note)
+                .upsert_grant(&peer, models, rate, expires_at, note, allow_pull)
                 .map_err(bad_request)?;
         }
     }

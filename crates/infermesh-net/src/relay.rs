@@ -34,12 +34,29 @@ impl RelayMethod {
     }
 }
 
-/// Body of a `pull` relay request: the model to provision on the peer. Sent
-/// as the single JSON payload after the relay header.
+/// Body of a `pull` relay request: the model to provision and the node that
+/// should end up holding it. Sent as the single JSON payload after the relay
+/// header.
+///
+/// The originator's provenance signature covers a hash of this body, so the
+/// target and the model are bound to the originator and to the signature's
+/// timestamp. A forwarder cannot point a signed pull at a different node or
+/// swap the model without invalidating it.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PullRequestBody {
     pub model: String,
+    /// Public key (64 hex chars) of the node that should download the model.
+    /// A node that receives a pull naming another node forwards it if that
+    /// node is one of its direct peers. Absent from a node that predates
+    /// forwarded pulls, which can only mean "the node I am connected to".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
+
+/// Pulls one originator may start on this node per minute. A pull is a
+/// multi-gigabyte download, so this is far below any inference rate limit; it
+/// applies on top of the grant's own `rate_per_minute`.
+pub const PULL_REQUESTS_PER_MINUTE: u32 = 10;
 
 #[derive(Error, Debug)]
 pub enum RelayError {
@@ -68,11 +85,23 @@ pub enum RelayError {
     /// from a failure of our backend.
     #[error("Bad relay request: {0}")]
     BadRequest(String),
+    /// The per-originator pull budget is spent.
+    #[error("Rate limited")]
+    RateLimited,
     /// A node we forwarded to reset the stream. Carries that node's code so
     /// the reason reaches the originator unchanged: a trust denial two hops
     /// away must arrive as a denial, not as "the forwarder's backend failed".
     #[error("Forwarded request was refused downstream (code {0})")]
     ForwardedReset(u32),
+    /// The originator holds no grant with `allow_pull` covering the model on
+    /// this node. Kept apart from `Denied` so the originator can be told
+    /// which permission is missing rather than a bare trust refusal.
+    #[error("Pull not permitted: {0}")]
+    PullNotPermitted(String),
+    /// A pull named a node this node is not connected to, or cannot forward
+    /// to under the hop budget and loop guard.
+    #[error("Pull target unreachable: {0}")]
+    TargetUnreachable(String),
 }
 
 /// Stream reset codes carried over QUIC when the responder cannot serve a
@@ -89,6 +118,10 @@ pub const RESET_RATE_LIMITED: u32 = 2;
 pub const RESET_UPSTREAM: u32 = 3;
 /// The responder could not parse or dispatch the request.
 pub const RESET_BAD_REQUEST: u32 = 4;
+/// The originator lacks the pull permission (`allow_pull`) on the responder.
+pub const RESET_PULL_NOT_PERMITTED: u32 = 5;
+/// The responder was asked to pass a pull on to a node it cannot reach.
+pub const RESET_TARGET_UNREACHABLE: u32 = 6;
 
 /// Why a peer reset our stream. Decoded from the QUIC reset code so the proxy
 /// can report the actual cause instead of a generic 502.
@@ -102,6 +135,10 @@ pub enum RelayResetKind {
     UpstreamFailed,
     /// Responder rejected the request as malformed or unsupported.
     BadRequest,
+    /// Responder has no grant letting us pull that model onto it.
+    PullNotPermitted,
+    /// A forwarding node could not reach the node the pull was addressed to.
+    TargetUnreachable,
 }
 
 /// Reset code to send for `e`, or `None` when the stream was already reset
@@ -109,9 +146,12 @@ pub enum RelayResetKind {
 fn reset_code_for(e: &RelayError) -> Option<u32> {
     match e {
         RelayError::Denied(_) => None,
+        RelayError::RateLimited => Some(RESET_RATE_LIMITED),
         RelayError::Json(_) | RelayError::BadRequest(_) => Some(RESET_BAD_REQUEST),
         // Pass the downstream node's reason straight through.
         RelayError::ForwardedReset(code) => Some(*code),
+        RelayError::PullNotPermitted(_) => Some(RESET_PULL_NOT_PERMITTED),
+        RelayError::TargetUnreachable(_) => Some(RESET_TARGET_UNREACHABLE),
         _ => Some(RESET_UPSTREAM),
     }
 }
@@ -130,6 +170,8 @@ pub fn classify_read_error(e: &quinn::ReadError) -> Option<RelayResetKind> {
             RESET_RATE_LIMITED => Some(RelayResetKind::RateLimited),
             RESET_UPSTREAM => Some(RelayResetKind::UpstreamFailed),
             RESET_BAD_REQUEST => Some(RelayResetKind::BadRequest),
+            RESET_PULL_NOT_PERMITTED => Some(RelayResetKind::PullNotPermitted),
+            RESET_TARGET_UNREACHABLE => Some(RelayResetKind::TargetUnreachable),
             _ => None,
         };
     }
@@ -152,6 +194,9 @@ pub struct PeerAuth {
     pub peer: [u8; 32],
     pub policy: Arc<TrustPolicy>,
     pub rate_limiter: Arc<RateLimiter>,
+    /// Separate budget for model pulls, keyed by originator. See
+    /// [`PULL_REQUESTS_PER_MINUTE`].
+    pub pull_rate_limiter: Arc<RateLimiter>,
 }
 
 /// Decide which identity a relay request is authorized as.
@@ -195,6 +240,17 @@ pub trait RelayForwarder: Send + Sync {
         header: &RelayHeader,
         body: &[u8],
         model: &str,
+    ) -> Result<quinn::RecvStream, RelayError>;
+
+    /// Open a relay to the directly connected peer whose key is `target` and
+    /// return its response stream. Used for requests addressed to a machine
+    /// rather than to whoever serves a model (a pull). Fails with
+    /// [`RelayError::TargetUnreachable`] when `target` is not a live peer.
+    async fn forward_to(
+        &self,
+        header: &RelayHeader,
+        body: &[u8],
+        target: &[u8; 32],
     ) -> Result<quinn::RecvStream, RelayError>;
 }
 
@@ -500,14 +556,42 @@ async fn relay_through_backend(
         }
         "pull" => {
             let req: PullRequestBody = serde_json::from_slice(body)?;
-            // A pull provisions a model on the responder's disk, so it is
-            // gated by the same (peer, model) trust check as invocation: a
-            // peer allowed to use the model may ask us to make it available.
-            //
-            // Deliberately not forwarded: a pull names the machine that should
-            // end up holding the model, so silently provisioning it somewhere
-            // else would do something the caller did not ask for.
-            authorize(send, auth, principal, &req.model)?;
+            let target = match req.target.as_deref() {
+                Some(hex) => Some(infermesh_crypto::provenance::hex_decode_32(hex).ok_or_else(
+                    || RelayError::BadRequest("pull target is not a 32-byte hex key".into()),
+                )?),
+                None => None,
+            };
+            // Addressed to another node: pass it on rather than act on it. A
+            // pull names the machine that should end up holding the model, so
+            // it is only ever forwarded to exactly that machine, never to
+            // whichever peer happens to be convenient.
+            if let (Some(target), Some(ctx)) = (target, forward)
+                && target != ctx.self_key
+            {
+                // This node's own policy still applies to the originator: a
+                // peer we would not serve does not get to use us as a path.
+                authorize(send, auth, principal, &req.model)?;
+                forward_pull(send, header, body, &target, ctx).await?;
+                send.finish()?;
+                return Ok(());
+            }
+            // A pull that reached us through another node must say it was
+            // meant for us. Without that, a forwarder holding a signed pull
+            // for one node could replay it at any other node the originator
+            // is allowed to provision.
+            if let Some(a) = auth
+                && a.peer != *principal
+                && target.is_none()
+            {
+                return Err(RelayError::BadRequest(
+                    "a forwarded pull must name its target node".into(),
+                ));
+            }
+            // A pull writes to this node's disk, a stronger capability than
+            // running a model, so it needs its own explicit permission. The
+            // open default never grants it.
+            authorize_pull(auth, principal, &req.model)?;
             let mut stream = backend.pull(&req.model).await.map_err(map_backend_err)?;
             while let Some(chunk) = stream.next().await {
                 let bytes = chunk.map_err(RelayError::from)?;
@@ -581,6 +665,14 @@ async fn forward_or(
         hops_left = next.hops_remaining.unwrap_or(0),
         "forwarding relay request to a peer that can serve it",
     );
+    pipe_forwarded(send, &mut recv).await
+}
+
+/// Copy a forwarded response back to the stream it was requested on.
+async fn pipe_forwarded(
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+) -> Result<(), RelayError> {
     let mut buf = vec![0u8; 8192];
     loop {
         match recv.read(&mut buf).await {
@@ -600,6 +692,71 @@ async fn forward_or(
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+/// Pass a pull on to the directly connected node it is addressed to and pipe
+/// that node's progress back.
+///
+/// The same hop budget and loop guard as forwarded inference apply, through
+/// [`RelayHeader::forwarded`]. The target makes its own decision from the
+/// originator's signature, so forwarding lends the originator nothing.
+async fn forward_pull(
+    send: &mut quinn::SendStream,
+    header: &RelayHeader,
+    body: &[u8],
+    target: &[u8; 32],
+    ctx: &ForwardContext<'_>,
+) -> Result<(), RelayError> {
+    let Some(next) = header.forwarded(&ctx.self_key) else {
+        return Err(RelayError::TargetUnreachable(
+            "no hop budget left, or the request has already passed through this node".into(),
+        ));
+    };
+    let mut recv = ctx.forwarder.forward_to(&next, body, target).await?;
+    tracing::info!(
+        target_node = %infermesh_core::trust::hex_encode_32(target),
+        hops_left = next.hops_remaining.unwrap_or(0),
+        "forwarding model pull to the node it is addressed to",
+    );
+    pipe_forwarded(send, &mut recv).await
+}
+
+/// Decide whether `principal` may have this node download `model`, then
+/// charge the request against its rate limits.
+fn authorize_pull(
+    auth: Option<&PeerAuth>,
+    principal: &[u8; 32],
+    model: &str,
+) -> Result<(), RelayError> {
+    let Some(auth) = auth else {
+        return Ok(());
+    };
+    if let TrustDecision::Deny(reason) = auth.policy.evaluate_pull(principal, model) {
+        tracing::warn!(
+            peer = %infermesh_core::trust::hex_encode_32(principal),
+            model = %model,
+            reason = %reason,
+            "denied model pull",
+        );
+        return Err(RelayError::PullNotPermitted(reason));
+    }
+    // The pull budget is checked first so that a pull refused for it does not
+    // also spend one of the peer's inference requests.
+    let within_budget = auth
+        .pull_rate_limiter
+        .try_acquire(principal, PULL_REQUESTS_PER_MINUTE)
+        && auth
+            .policy
+            .rate_limit_for(principal)
+            .is_none_or(|cap| auth.rate_limiter.try_acquire(principal, cap));
+    if !within_budget {
+        tracing::warn!(
+            peer = %infermesh_core::trust::hex_encode_32(principal),
+            "rate limited model pull",
+        );
+        return Err(RelayError::RateLimited);
     }
     Ok(())
 }
@@ -716,6 +873,7 @@ mod tests {
             peer: connection_peer,
             policy: Arc::new(TrustPolicy::allow_all()),
             rate_limiter: Arc::new(RateLimiter::new()),
+            pull_rate_limiter: Arc::new(RateLimiter::new()),
         }
     }
 
@@ -968,10 +1126,52 @@ mod tests {
     fn pull_request_body_roundtrip() {
         let body = PullRequestBody {
             model: "qwen2.5-coder".to_string(),
+            target: Some("ab".repeat(32)),
         };
         let bytes = serde_json::to_vec(&body).unwrap();
         let back: PullRequestBody = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(back.model, "qwen2.5-coder");
+        assert_eq!(back.target, body.target);
+    }
+
+    #[test]
+    fn pull_request_body_target_is_optional_on_the_wire() {
+        // From a node that predates forwarded pulls: no target field.
+        let old: PullRequestBody = serde_json::from_slice(br#"{"model":"m"}"#).unwrap();
+        assert_eq!(old.target, None);
+        // And nothing new is sent when there is no target to name.
+        let json = serde_json::to_string(&PullRequestBody {
+            model: "m".to_string(),
+            target: None,
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"model":"m"}"#);
+    }
+
+    #[test]
+    fn pull_refusals_have_their_own_reset_codes() {
+        assert_eq!(
+            reset_code_for(&RelayError::PullNotPermitted("x".into())),
+            Some(RESET_PULL_NOT_PERMITTED)
+        );
+        assert_eq!(
+            reset_code_for(&RelayError::TargetUnreachable("x".into())),
+            Some(RESET_TARGET_UNREACHABLE)
+        );
+        assert_eq!(
+            reset_code_for(&RelayError::RateLimited),
+            Some(RESET_RATE_LIMITED)
+        );
+        let e = quinn::ReadError::Reset(VarInt::from_u32(RESET_PULL_NOT_PERMITTED));
+        assert_eq!(
+            classify_read_error(&e),
+            Some(RelayResetKind::PullNotPermitted)
+        );
+        let e = quinn::ReadError::Reset(VarInt::from_u32(RESET_TARGET_UNREACHABLE));
+        assert_eq!(
+            classify_read_error(&e),
+            Some(RelayResetKind::TargetUnreachable)
+        );
     }
 
     #[test]

@@ -548,7 +548,11 @@ Generate embeddings for one or more inputs. Requests route to the local Ollama i
 
 ## POST /v1/models/pull
 
-Ask a mesh peer to provision (download or warm) a model and stream the peer's pull progress back. The proxy relays the request over the mesh to the target peer, which runs the pull on its own backend (Ollama `POST /api/pull`). Backends that cannot provision models (OpenAI-compatible servers) return an error. The peer gates the request through its trust policy, so a `403`/`429` means the peer refused or rate-limited it. Requires a key with the `admin` [scope](#key-scopes) when authentication is configured.
+Ask a node in the mesh to provision (download or warm) a model and stream its pull progress back. The proxy relays the request over the mesh to the target node, which runs the pull on its own backend (Ollama `POST /api/pull`). Backends that cannot provision models (OpenAI-compatible servers) return an error. Requires a key with the `admin` [scope](#key-scopes) when authentication is configured.
+
+The target may be a connected peer or a node one hop past a connected peer. For the second kind the peer in between forwards the request and the progress, under the same hop limit and loop guard as forwarded inference.
+
+The target acts on a pull only if its trust policy holds a grant for this node's key that sets `allow_pull` and whose `models` cover the model (see [`/v1/trust`](#get--post-v1trust)). `default_allow = true` is not enough: it permits inference and never a pull. This applies to a connected peer and to a node further out alike. A node in between applies its ordinary trust policy to the request before carrying it. Each node also limits pulls to 10 per minute per originating node.
 
 ### Request
 
@@ -562,8 +566,8 @@ Ask a mesh peer to provision (download or warm) a model and stream the peer's pu
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `model` | string | Yes | Model to provision on the peer |
-| `peer` | string | One of `peer`/`anywhere` | Node name of the peer to pull on |
-| `anywhere` | bool | One of `peer`/`anywhere` | Pull on any one connected peer instead of a named one |
+| `peer` | string | One of `peer`/`anywhere` | The node to pull on: its node name, its fingerprint, or its 64-hex public key. A connected peer is preferred over a node further out with the same name |
+| `anywhere` | bool | One of `peer`/`anywhere` | Pull on any one connected peer instead of a named one. Never reaches past a connected peer |
 
 ### Response
 
@@ -575,7 +579,18 @@ Ask a mesh peer to provision (download or warm) a model and stream the peer's pu
 {"status":"success"}
 ```
 
-Errors: `400` (empty model, no target, or mesh disabled), `404` (named peer not connected / no peers), `403`/`429` (peer trust policy denied or rate-limited), `502` (peer unreachable or closed the stream).
+Errors:
+
+| Status | `code` | Meaning |
+|--------|--------|---------|
+| `400` | | Empty model, no target, or mesh disabled |
+| `400` | `ambiguous_peer` | `peer` matches more than one node. The message lists them with their fingerprints; name the one you mean by fingerprint |
+| `403` | `pull_not_permitted` | The target has no grant for this node with `allow_pull` covering the model |
+| `403` | | The target, or the node in between, refused the request under its ordinary trust policy |
+| `404` | | No reachable node matches `peer` (the message lists the nodes that can be reached and through which peer), or there are no connected peers |
+| `429` | | The target or the node in between rate-limited the request |
+| `502` | `target_unreachable` | The node in between is no longer connected to the target, or the hop limit does not allow the forward |
+| `502` | | A node was unreachable, its backend failed, or it closed the stream |
 
 CLI: `infermesh models pull <model> --peer <node>` or `--anywhere` drives this endpoint and renders the progress.
 
@@ -661,7 +676,7 @@ View and edit the node's per-peer authorization policy, the same policy the rela
 {
   "default_allow": false,
   "grants": [
-    { "peer": "d6994ddb...c98530", "models": ["llama*"], "rate_per_minute": 60 }
+    { "peer": "d6994ddb...c98530", "models": ["llama*"], "rate_per_minute": 60, "allow_pull": true }
   ],
   "peers": [
     { "peer": "d6994ddb...c98530", "fingerprint": "ctsuGZShfHz", "node_name": "workstation" }
@@ -669,7 +684,7 @@ View and edit the node's per-peer authorization policy, the same policy the rela
 }
 ```
 
-A grant stores the peer's 64-hex public key. `peers` gives the same key's `fingerprint`, the short handle `/v1/status` and `infermesh peers list` use, and its `node_name` when that peer is connected right now. Join the two on `peer`.
+`allow_pull` appears on a grant only when it is set. A grant stores the peer's 64-hex public key. `peers` gives the same key's `fingerprint`, the short handle `/v1/status` and `infermesh peers list` use, and its `node_name` when that peer is connected right now. Join the two on `peer`.
 
 **`POST`** applies one edit (tagged by `action`) and returns the updated policy in the same shape as `GET`:
 
@@ -677,7 +692,7 @@ A grant stores the peer's 64-hex public key. `peers` gives the same key's `finge
 { "action": "set_default", "allow": false }
 { "action": "revoke", "peer": "<64-hex public key>" }
 { "action": "remove", "peer": "<64-hex public key>" }
-{ "action": "add", "peer": "<64-hex>", "models": ["llama*"], "rate": 60, "expires_hours": 24, "note": "Bob's laptop" }
+{ "action": "add", "peer": "<64-hex>", "models": ["llama*"], "rate": 60, "expires_hours": 24, "note": "Bob's laptop", "allow_pull": false }
 ```
 
 | Action | Fields | Effect |
@@ -685,7 +700,7 @@ A grant stores the peer's 64-hex public key. `peers` gives the same key's `finge
 | `set_default` | `allow` (bool) | Allow or deny peers with no explicit grant |
 | `revoke` | `peer` | Replace a peer's entry with deny-all. The entry stays and overrides the default |
 | `remove` | `peer` | Delete a peer's entry, so the peer is judged by the default again |
-| `add` | `peer`, `models`, optional `rate`/`expires_hours`/`note` | Grant a peer access to model globs |
+| `add` | `peer`, `models`, optional `rate`/`expires_hours`/`note`/`allow_pull` | Grant a peer access to model globs. `allow_pull: true` also lets the peer make this node download those models ([`POST /v1/models/pull`](#post-v1modelspull)); it defaults to `false` and replaces whatever the peer's previous entry said |
 
 `peer` must be the 64-hex public key here; the fingerprint and node-name shorthand is a convenience of the `infermesh trust` command, which resolves it against the peers this node has saved.
 

@@ -229,7 +229,11 @@ enum ModelsAction {
     Pull {
         /// Model to provision on the peer (e.g. "qwen2.5-coder").
         model: String,
-        /// Node name of the peer to pull on. Mutually exclusive with --anywhere.
+        /// The node to pull on: its name, its fingerprint, or its full public
+        /// key. It may be a connected peer or a node one hop past one. That
+        /// node must grant this node the pull permission
+        /// (`infermesh trust add <key> --model <pattern> --allow-pull`).
+        /// Mutually exclusive with --anywhere.
         #[arg(long, conflicts_with = "anywhere")]
         peer: Option<String>,
         /// Pull on any one connected peer instead of a named one.
@@ -312,6 +316,11 @@ enum TrustAction {
         /// Free-form note attached to the grant.
         #[arg(long)]
         note: Option<String>,
+        /// Also let the peer ask this node to download the granted models
+        /// (`models pull`). A pull writes to this node's disk, so it is never
+        /// allowed without this flag, whatever the default policy says.
+        #[arg(long)]
+        allow_pull: bool,
     },
     /// Deny a peer everything by rewriting their entry to deny-all. The
     /// entry stays and overrides the default; use `trust remove` to delete
@@ -2501,9 +2510,10 @@ fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
                         .expires_at
                         .map(|t| format!("expires {t}"))
                         .unwrap_or_else(|| "no expiry".into());
+                    let pull = if g.allow_pull { "pull=yes  " } else { "" };
                     let note = g.note.as_deref().unwrap_or("");
                     println!(
-                        "  {short}  models={:?}  rate={rate}  {exp}  {note}",
+                        "  {short}  models={:?}  rate={rate}  {exp}  {pull}{note}",
                         g.models
                     );
                 }
@@ -2515,6 +2525,7 @@ fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
             rate,
             expires_hours,
             note,
+            allow_pull,
         } => {
             let peer = resolve_trust_peer(&peer, &saved)?;
             let expires_at = match expires_hours {
@@ -2534,7 +2545,7 @@ fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
                 }
             };
             policy
-                .upsert_grant(&peer, models, rate, expires_at, note)
+                .upsert_grant(&peer, models, rate, expires_at, note, allow_pull)
                 .map_err(|e| anyhow!(e))?;
             policy.save(&path).context("failed to write trust.toml")?;
             println!(
@@ -2544,6 +2555,12 @@ fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
                 ),
                 path.display()
             );
+            if allow_pull {
+                println!(
+                    "This peer may also make this node download the models the grant covers \
+                     (`infermesh models pull`)."
+                );
+            }
             print_trust_takes_effect();
         }
         TrustAction::Revoke { peer } => {

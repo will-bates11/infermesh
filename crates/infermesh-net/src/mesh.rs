@@ -4,7 +4,7 @@ use crate::peers_file::{PeersFile, SavedPeer};
 use crate::relay;
 use crate::transport;
 use infermesh_core::capability::{
-    CapabilityMessage, ModelCapability, PeerResources, ReachableModel,
+    CapabilityMessage, ModelCapability, NeighborNode, PeerResources, ReachableModel,
 };
 use infermesh_core::translate::models_match;
 use infermesh_crypto::certs::NodeCert;
@@ -89,6 +89,44 @@ pub struct PeerStatus {
 /// connection already known to be dead.
 fn offers_models(peer: &ConnectedPeer) -> bool {
     peer.capabilities.accepting_requests && peer.connection.close_reason().is_none()
+}
+
+/// Where a pull addressed to a node should be sent. See
+/// [`Mesh::resolve_pull_target`].
+pub struct PullRoute {
+    /// The connected peer to open the relay on: the target itself, or the
+    /// peer that lists the target as a neighbor.
+    pub via: ConnectedPeer,
+    pub target: [u8; 32],
+    pub target_name: String,
+    /// Whether `via` is the target.
+    pub direct: bool,
+}
+
+/// Why a pull target could not be resolved. Each carries display lines of the
+/// form `name (fingerprint)` or `name (fingerprint) via peer`.
+#[derive(Debug)]
+pub enum PullTargetError {
+    /// Nothing matched. Carries every node a pull could be addressed to.
+    NotFound(Vec<String>),
+    /// More than one node matched. Carries the candidates.
+    Ambiguous(Vec<String>),
+}
+
+/// Whether `wanted`, as typed by an operator, refers to the node with this
+/// key and name: its name, its short fingerprint, or its full key in hex.
+fn node_matches(wanted: &str, key: &[u8; 32], name: &str) -> bool {
+    wanted == name
+        || wanted == bs58::encode(&key[..8]).into_string()
+        || wanted.eq_ignore_ascii_case(&infermesh_core::trust::hex_encode_32(key))
+}
+
+fn describe_node(name: &str, key: &[u8; 32], via: Option<&str>) -> String {
+    let fingerprint = bs58::encode(&key[..8]).into_string();
+    match via {
+        Some(via) => format!("{name} ({fingerprint}) via {via}"),
+        None => format!("{name} ({fingerprint})"),
+    }
 }
 
 /// Counts one relay request as in flight for as long as it is held.
@@ -208,6 +246,9 @@ pub struct Mesh {
     /// stable per key. In-memory only; directory abuse is a live-traffic
     /// concern, so there is no restart-survival requirement here.
     directory_rate_limiter: Arc<infermesh_core::trust::RateLimiter>,
+    /// Per-originator budget for model pulls served by this node. In memory
+    /// only: a restart handing back a few pulls is not worth persisting.
+    pull_rate_limiter: Arc<infermesh_core::trust::RateLimiter>,
     /// Peer keys this node has registered with as a rendezvous. Only a
     /// `PunchHint` pushed over a connection from one of these peers is
     /// honored; a hint from any other connected peer is dropped. This
@@ -684,6 +725,7 @@ impl Mesh {
             // asked what it holds. None until then, which peers read as no
             // information rather than as an empty backend.
             resources: None,
+            neighbors: Vec::new(),
         };
 
         let peers: Arc<RwLock<PeerTable>> = Arc::new(RwLock::new(Arc::new(HashMap::new())));
@@ -727,6 +769,7 @@ impl Mesh {
             ),
             rate_limiter,
             directory_rate_limiter: Arc::new(infermesh_core::trust::RateLimiter::new()),
+            pull_rate_limiter: Arc::new(infermesh_core::trust::RateLimiter::new()),
             rendezvous_keys: Arc::new(PlRwLock::new(HashSet::new())),
             pending_punch_keys,
             routing_log: Arc::new(crate::routing_log::RoutingLog::default()),
@@ -927,6 +970,7 @@ impl Mesh {
     pub async fn outbound_capabilities_for(&self, recipient: &[u8; 32]) -> CapabilityMessage {
         let mut caps = self.our_capabilities.read().await.clone();
         caps.reachable = self.compute_reachable(&caps, Some(recipient)).await;
+        caps.neighbors = self.neighbors_for(recipient).await;
         self.withhold_what_recipient_may_not_use(&mut caps, recipient);
         caps
     }
@@ -954,6 +998,33 @@ impl Mesh {
         self.relays_in_flight.load(Ordering::SeqCst)
     }
 
+    /// The nodes directly connected to this one, as told to `recipient`.
+    ///
+    /// Lets the recipient address a request to a machine one hop past us (a
+    /// model pull), which model reachability cannot do: a node with no models
+    /// is in nobody's reachable set. The recipient itself is left out, since
+    /// it does not need to be told it is our peer.
+    ///
+    /// This discloses who we are connected to, so it follows the trust
+    /// policy: a recipient the policy shuts out is told nothing. See
+    /// [`Mesh::withhold_what_recipient_may_not_use`].
+    async fn neighbors_for(&self, recipient: &[u8; 32]) -> Vec<NeighborNode> {
+        let mut out: Vec<NeighborNode> = self
+            .peers_snapshot()
+            .await
+            .iter()
+            .filter(|(key, peer)| *key != recipient && peer.connection.close_reason().is_none())
+            .map(|(key, peer)| NeighborNode {
+                key: infermesh_core::trust::hex_encode_32(key),
+                name: peer.capabilities.node_name.clone(),
+            })
+            .collect();
+        // Deterministic, so an unchanged mesh is an unchanged advertisement.
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        out.truncate(infermesh_core::capability::MAX_ADVERTISED_NEIGHBORS);
+        out
+    }
+
     /// What we advertise over a connection whose peer key is `key`.
     ///
     /// A connection with no verifiable key has no grant to look up, so it is
@@ -972,6 +1043,7 @@ impl Mesh {
                 if !self.trust_policy().default_allow {
                     caps.models.clear();
                     caps.reachable.clear();
+                    caps.neighbors.clear();
                     caps.resources = None;
                     caps.accepting_requests = false;
                 }
@@ -1007,6 +1079,12 @@ impl Mesh {
         let policy = self.trust_policy();
         let allowed =
             |model: &str| matches!(policy.evaluate(recipient, model), TrustDecision::Allow);
+
+        // Who else is connected here is not something to tell a peer the
+        // policy refuses outright.
+        if !policy.admits(recipient) {
+            caps.neighbors.clear();
+        }
 
         let had_something = !caps.models.is_empty() || !caps.reachable.is_empty();
         caps.models.retain(|m| allowed(&m.name));
@@ -1106,6 +1184,7 @@ impl Mesh {
                 let unchanged = last.get(key).is_some_and(|sent| {
                     sent.models == caps.models
                         && sent.reachable == caps.reachable
+                        && sent.neighbors == caps.neighbors
                         && sent.resources == caps.resources
                         && sent.accepting_requests == caps.accepting_requests
                 });
@@ -1321,6 +1400,7 @@ impl Mesh {
                     peer: peer_key,
                     policy: Arc::clone(&self.trust_policy.read()),
                     rate_limiter: Arc::clone(&self.rate_limiter),
+                    pull_rate_limiter: Arc::clone(&self.pull_rate_limiter),
                 };
                 // Give the relay a way to forward on: this node may be the hub
                 // between two peers that cannot see each other.
@@ -1949,6 +2029,112 @@ impl Mesh {
             .values()
             .find(|p| p.capabilities.node_name == node_name)
             .cloned()
+    }
+
+    /// Work out which node a pull addressed to `wanted` should land on, and
+    /// which connected peer to send it through.
+    ///
+    /// `wanted` is a node name, a fingerprint, or a full public key. A
+    /// directly connected node wins over a node further out, so a name that
+    /// worked before neighbors were advertised still means the same machine.
+    /// A node further out is one that a connected peer lists as its neighbor;
+    /// that listing is the peer's claim, and the worst a false one can do is
+    /// make the pull fail, because the node named is the only one that will
+    /// act on it and it decides from our signature, not from the route.
+    ///
+    /// Names are not unique. When `wanted` matches more than one key the
+    /// answer is an error rather than a guess, since guessing would download
+    /// onto a machine the operator did not mean.
+    pub async fn resolve_pull_target(&self, wanted: &str) -> Result<PullRoute, PullTargetError> {
+        let snapshot = self.peers_snapshot().await;
+        let self_key = self.identity.public_key_bytes();
+        let live = |p: &&ConnectedPeer| p.connection.close_reason().is_none();
+
+        let direct: Vec<&ConnectedPeer> = snapshot
+            .values()
+            .filter(live)
+            .filter(|p| node_matches(wanted, &p.public_key, &p.capabilities.node_name))
+            .collect();
+        match direct.as_slice() {
+            [only] => {
+                return Ok(PullRoute {
+                    via: (*only).clone(),
+                    target: only.public_key,
+                    target_name: only.capabilities.node_name.clone(),
+                    direct: true,
+                });
+            }
+            [] => {}
+            many => {
+                return Err(PullTargetError::Ambiguous(
+                    many.iter()
+                        .map(|p| describe_node(&p.capabilities.node_name, &p.public_key, None))
+                        .collect(),
+                ));
+            }
+        }
+
+        // Nodes one hop out, keyed by public key so a node seen through two
+        // peers is one candidate. The route kept is the first in node-name
+        // order, which makes the choice stable from one call to the next.
+        let mut via_sorted: Vec<&ConnectedPeer> = snapshot.values().filter(live).collect();
+        via_sorted.sort_by(|a, b| a.capabilities.node_name.cmp(&b.capabilities.node_name));
+        let mut further: Vec<([u8; 32], String, &ConnectedPeer)> = Vec::new();
+        // With no hop budget a forwarded pull would be refused at the first
+        // node, so nodes further out are not offered at all.
+        if self.max_relay_hops > 0 {
+            for via in via_sorted {
+                for n in &via.capabilities.neighbors {
+                    let Some(key) = infermesh_core::trust::hex_decode_32(&n.key) else {
+                        continue;
+                    };
+                    if key == self_key
+                        || snapshot.contains_key(&key)
+                        || further.iter().any(|(k, _, _)| *k == key)
+                    {
+                        continue;
+                    }
+                    further.push((key, n.name.clone(), via));
+                }
+            }
+        }
+
+        let matches: Vec<&([u8; 32], String, &ConnectedPeer)> = further
+            .iter()
+            .filter(|(key, name, _)| node_matches(wanted, key, name))
+            .collect();
+        match matches.as_slice() {
+            [(key, name, via)] => Ok(PullRoute {
+                via: (*via).clone(),
+                target: *key,
+                target_name: name.clone(),
+                direct: false,
+            }),
+            [] => {
+                let mut known: Vec<String> = snapshot
+                    .values()
+                    .filter(live)
+                    .map(|p| describe_node(&p.capabilities.node_name, &p.public_key, None))
+                    .collect();
+                known.sort();
+                known.extend(further.iter().map(|(key, name, via)| {
+                    describe_node(name, key, Some(&via.capabilities.node_name))
+                }));
+                Err(PullTargetError::NotFound(known))
+            }
+            many => Err(PullTargetError::Ambiguous(
+                many.iter()
+                    .map(|(key, name, via)| {
+                        describe_node(name, key, Some(&via.capabilities.node_name))
+                    })
+                    .collect(),
+            )),
+        }
+    }
+
+    /// This node's public key as 64 hex chars, the form a trust grant takes.
+    pub fn public_key_hex(&self) -> String {
+        infermesh_core::trust::hex_encode_32(&self.identity.public_key_bytes())
     }
 
     /// All currently-connected peers. Used by operations that pick a target
@@ -2627,5 +2813,26 @@ impl relay::RelayForwarder for Mesh {
         }
         Err(last
             .unwrap_or_else(|| relay::RelayError::Upstream(format!("no peer can serve '{model}'"))))
+    }
+    /// Relay a request to the directly connected peer it is addressed to.
+    ///
+    /// Exactly that peer or nothing: a pull says which machine should hold
+    /// the model, so there is no next-best candidate to fall back on.
+    async fn forward_to(
+        &self,
+        header: &relay::RelayHeader,
+        body: &[u8],
+        target: &[u8; 32],
+    ) -> Result<quinn::RecvStream, relay::RelayError> {
+        let snapshot = self.peers_snapshot().await;
+        let Some(peer) = snapshot
+            .get(target)
+            .filter(|p| p.connection.close_reason().is_none())
+        else {
+            return Err(relay::RelayError::TargetUnreachable(
+                "the target node is not connected to this node".into(),
+            ));
+        };
+        relay::send_relay_request(&peer.connection, header, body).await
     }
 }
