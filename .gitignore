@@ -33,7 +33,7 @@ desktop.ini
 # Logs
 *.log
 
-# Docs that should not be published
+# Working notes that should not be published
 PLAN.md
 TASKS.md
 TODO.md

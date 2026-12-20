@@ -12,29 +12,25 @@ InferMesh is a peer-to-peer system where each node runs:
 2. **QUIC Mesh Listener**: A Quinn QUIC endpoint for peer-to-peer communication
 3. **Health Monitor**: A background task that detects dead peers, drops them from the active set, and keeps redialing every saved peer that is not connected
 
-```
-                    ┌──────────────────────────────────────────────┐
-                    │                 InferMesh Node                 │
-                    │                                              │
-   HTTP Clients ──► │  ┌──────────┐    ┌───────────┐              │
-                    │  │  axum    │───►│  Ollama   │ (local)      │
-                    │  │  proxy   │    │  Client   │              │
-                    │  │  :8080   │    └───────────┘              │
-                    │  │          │                                │
-                    │  │          │──► ┌───────────────────┐       │
-                    │  └──────────┘   │  Mesh Router      │       │
-                    │                 │  (score + retry)   │       │
-                    │                 └────────┬──────────┘       │
-                    │                          │                   │
-                    │  ┌──────────────────────┐│                   │
-                    │  │  QUIC Endpoint :9990 ││                   │
-                    │  │  ┌────────────────┐  ││                   │
-  Mesh Peers ◄────►│  │  │ Relay Handler  │◄─┘│                   │
-                    │  │  │ Cap Exchange   │   │                   │
-                    │  │  │ Health Monitor │   │                   │
-                    │  │  └────────────────┘   │                   │
-                    │  └──────────────────────┘                    │
-                    └──────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    clients["HTTP clients"]
+    peers["Mesh peers"]
+    subgraph node["InferMesh node"]
+        proxy["axum proxy<br/>:8080"]
+        backend["Ollama client<br/>(local backend)"]
+        router["Mesh router<br/>(score + retry)"]
+        subgraph quic["QUIC endpoint :9990"]
+            relay["Relay handler"]
+            caps["Capability exchange"]
+            health["Health monitor"]
+        end
+        proxy --> backend
+        proxy --> router
+        router --> relay
+    end
+    clients --> proxy
+    peers <--> quic
 ```
 
 ---
@@ -197,6 +193,23 @@ relay → relay request
 
 The relay protocol is a simple framing over QUIC bidirectional streams:
 
+```mermaid
+sequenceDiagram
+    participant C as Requesting node
+    participant S as Serving node
+    C->>S: RelayHeader (one JSON line)
+    C->>S: Request body (JSON, Ollama format)
+    C->>S: FIN (close send direction)
+    alt request served
+        S-->>C: NDJSON response (one JSON object for embed)
+        S-->>C: FIN (close send direction)
+    else request refused or failed
+        S--xC: Stream reset with a reason code
+    end
+```
+
+The exact framing:
+
 ```
 Client → Server:
   Line 1: JSON RelayHeader {"method":"chat","stream":true,...}\n
@@ -304,35 +317,20 @@ onward.
 
 ### Request Flow
 
-```
-Client Request
-    │
-    ▼
-Try local backend
-    │
-    ├── Success → Return response
-    ├── Fails with anything but "model not found" (404) or
-    │   "backend unreachable" (502) → Return that error
-    │
-    ▼
-Query Mesh for model (direct peers, then peers reachable via a forward)
-    │
-    ├── No peers → Return 404 if the local backend lacked the model,
-    │              otherwise the local error
-    │
-    ▼
-Sort peers by score (ascending); indirect candidates follow direct ones
-    │
-    ▼
-For each peer (best first):
-    │
-    ├── Start RequestGuard (tracks timing + increments active count)
-    ├── Send relay request
-    │   ├── Success → record_success(guard), return response
-    │   └── Failure → record_failure(guard), try next peer
-    │
-    ▼
-All peers failed → Return last error
+```mermaid
+flowchart TD
+    req["Client request"] --> local["Try local backend"]
+    local -->|"Success"| ok["Return response"]
+    local -->|"Any other failure"| err["Return that error"]
+    local -->|"Model not found (404) or<br/>backend unreachable (502)"| query["Query mesh for model<br/>(direct peers, then peers<br/>reachable via a forward)"]
+    query -->|"No peers"| none["Return 404 if the local backend<br/>lacked the model, otherwise<br/>the local error"]
+    query -->|"Candidates found"| sort["Sort peers by score (ascending);<br/>indirect candidates follow direct ones"]
+    sort --> next{"Another peer<br/>to try?"}
+    next -->|"Yes, best first"| send["Start RequestGuard<br/>(tracks timing, increments active count),<br/>send relay request"]
+    send -->|"Success"| rs["record_success(guard),<br/>return response"]
+    send -->|"Failure"| rf["record_failure(guard)"]
+    rf --> next
+    next -->|"No"| last["Return last error"]
 ```
 
 ### Scoring
@@ -435,21 +433,12 @@ Not currently protected against:
 
 ### Certificate flow
 
-```
-Ed25519 SigningKey
-    │
-    ▼
-rcgen generates X.509 cert:
-  - Subject CN: "infermesh-{fingerprint}"
-  - SAN: "infermesh.local"
-  - Key: Ed25519 (PKCS8 v2, RFC 8410)
-  - Self-signed
-    │
-    ▼
-Used in QUIC handshake (rustls):
-  Server: TrustedClientsVerifier (checks key against the trusted set;
-          admits any key only while TOFU / accept_any is on)
-  Client: PeerKeyVerifier (rejects if key != expected)
+```mermaid
+flowchart TD
+    key["Ed25519 SigningKey"] --> cert["rcgen generates a self-signed X.509 cert<br/>Subject CN: infermesh-{fingerprint}<br/>SAN: infermesh.local<br/>Key: Ed25519 (PKCS8 v2, RFC 8410)"]
+    cert --> hs["Used in the QUIC handshake (rustls)"]
+    hs --> srv["Server: TrustedClientsVerifier<br/>checks the key against the trusted set;<br/>admits any key only while<br/>TOFU / accept_any is on"]
+    hs --> cli["Client: PeerKeyVerifier<br/>rejects if key != expected"]
 ```
 
 The server extracts the peer's Ed25519 public key from its certificate and checks it against the trusted-keys set. While trust-on-first-use is enabled (the default, so invites can be redeemed) an unknown key is admitted and remembered; with `--no-tofu` an unknown key is rejected. The client verifies the server's certificate contains the expected public key (from the invite code).

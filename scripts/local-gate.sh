@@ -16,18 +16,59 @@
 #
 # Steps are run to completion rather than stopping at the first failure, so
 # one run reports everything that is broken. Exit status is 0 only when no
-# step failed; steps skipped for a missing tool are reported separately and
-# do not fail the run, since an unavailable tool is not a broken change.
+# step failed.
+#
+# A missing tool is treated according to what the step protects. The advisory
+# audit and the MSRV check are required: when hosted CI is unavailable this
+# script is the only gate, and a security or compatibility check that passes
+# by being absent is a hole in it, so a missing cargo-audit or MSRV toolchain
+# fails the run with the command that installs it. Pass --allow-skips on a
+# machine that cannot have them, to report those steps as skipped instead.
+# The remaining tool-dependent steps (the Windows cross-check and the
+# dashboard tests) duplicate coverage or depend on the host, and are always
+# skipped with a message when their tool is absent.
+#
+# Usage: scripts/local-gate.sh [--allow-skips]
 
 set -uo pipefail
 
+ALLOW_SKIPS=0
+for arg in "$@"; do
+    case "$arg" in
+        --allow-skips) ALLOW_SKIPS=1 ;;
+        -h|--help)
+            echo "usage: scripts/local-gate.sh [--allow-skips]"
+            echo "  --allow-skips  report a missing cargo-audit or MSRV toolchain as skipped"
+            echo "                 instead of failing the run"
+            exit 0
+            ;;
+        *)
+            echo "unknown argument: $arg (try --help)" >&2
+            exit 2
+            ;;
+    esac
+done
+
 cd "$(git rev-parse --show-toplevel)" || exit 1
+
+# On a Windows host the test step already executes the cfg(windows) code, so
+# there is nothing to cross-check. It also must not get the cross toolchain
+# variables below: they are keyed by target triple, and on a windows-gnu host
+# that triple is the host itself, so they would redirect every native C build
+# (ring, aws-lc-sys) to tools that only exist under those names on Linux.
+HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+case "$HOST_TRIPLE" in
+    *-windows-*) HOST_IS_WINDOWS=1 ;;
+    *) HOST_IS_WINDOWS=0 ;;
+esac
 
 # Cross-compiling ring and aws-lc-sys to Windows needs a C toolchain for the
 # target. mingw provides it; without these the windows-gnu step is skipped.
-export CC_x86_64_pc_windows_gnu="${CC_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-gcc}"
-export CXX_x86_64_pc_windows_gnu="${CXX_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-g++}"
-export AR_x86_64_pc_windows_gnu="${AR_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-ar}"
+if [ "$HOST_IS_WINDOWS" -eq 0 ]; then
+    export CC_x86_64_pc_windows_gnu="${CC_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-gcc}"
+    export CXX_x86_64_pc_windows_gnu="${CXX_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-g++}"
+    export AR_x86_64_pc_windows_gnu="${AR_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-ar}"
+fi
 
 PASSED=()
 FAILED=()
@@ -54,6 +95,22 @@ skip() {
     SKIPPED+=("$name ($why)")
 }
 
+# require <name> <how to install>
+#
+# For a step whose tool is missing and whose absence must not pass silently.
+# Fails the run unless --allow-skips was given.
+require() {
+    local name="$1" how="$2"
+    if [ "$ALLOW_SKIPS" -eq 1 ]; then
+        skip "$name" "$how (skipped by --allow-skips)"
+        return
+    fi
+    log "$name"
+    printf 'MISSING: %s\n' "$how"
+    printf 'This step is required. Install the tool, or pass --allow-skips.\n'
+    FAILED+=("$name (required tool missing: $how)")
+}
+
 # --- ci.yml: lint job -------------------------------------------------------
 
 run "fmt" cargo fmt --all -- --check
@@ -66,7 +123,7 @@ MSRV="$(grep -m1 '^rust-version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
 if rustup toolchain list | grep -q "^${MSRV}-"; then
     run "msrv (${MSRV})" cargo "+${MSRV}" check --workspace
 else
-    skip "msrv (${MSRV})" "toolchain not installed; rustup toolchain install ${MSRV}"
+    require "msrv (${MSRV})" "toolchain not installed; rustup toolchain install ${MSRV}"
 fi
 
 # --- ci.yml: test job (host platform only) ----------------------------------
@@ -76,7 +133,10 @@ run "release build" cargo build --release
 
 # --- stands in for ci.yml's windows matrix leg ------------------------------
 
-if rustup target list --installed | grep -q '^x86_64-pc-windows-gnu$' \
+if [ "$HOST_IS_WINDOWS" -eq 1 ]; then
+    skip "windows cross-check" \
+        "host is Windows ($HOST_TRIPLE); the test step runs the cfg(windows) code natively"
+elif rustup target list --installed | grep -q '^x86_64-pc-windows-gnu$' \
     && command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
     run "windows cross-check (type-check only)" \
         cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
@@ -90,7 +150,7 @@ fi
 if command -v cargo-audit >/dev/null 2>&1; then
     run "cargo audit" cargo audit
 else
-    skip "cargo audit" "not installed; cargo install --locked cargo-audit"
+    require "cargo audit" "not installed; cargo install --locked cargo-audit"
 fi
 
 # --- repository checks CI does not run --------------------------------------

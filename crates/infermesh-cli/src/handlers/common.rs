@@ -289,6 +289,44 @@ pub fn extract_request_id(headers: &HeaderMap) -> Option<String> {
 /// mesh completions) used to inline this exact loop; centralizing it keeps
 /// the per-line cost at the BytesMut::split_to fast path and removes the
 /// risk of one path drifting out of sync with the others on edge cases.
+/// Switch a streamed response's `model` to the name the backend reports.
+///
+/// A caller may name a model without its tag (`mistral`) and be served by
+/// `mistral:latest`. The non-streaming path returns the backend's name, so
+/// the streaming paths adopt it too as soon as a chunk carries one, and a
+/// client sees a single name for a model however it asked. A backend that
+/// sends no name leaves the requested one in place.
+pub fn adopt_resolved_model(model: &mut String, from_backend: &str) {
+    if !from_backend.is_empty() && model != from_backend {
+        *model = from_backend.to_string();
+    }
+}
+
+/// The name to file a routing decision under: the one the chosen peer
+/// advertises for the requested model.
+///
+/// The decision is recorded before any response exists, when only the
+/// requested name is known. Recording that verbatim split one model across
+/// two rows of the routing log depending on whether the caller typed the tag.
+/// The peer's advertisement already holds the resolved name, and routing
+/// matched against it to pick the peer, so the same match recovers it here.
+/// Falls back to the requested name when nothing matches, which should not
+/// happen for a peer routing just selected.
+pub fn route_model_name(
+    capabilities: &infermesh_core::capability::CapabilityMessage,
+    requested: &str,
+) -> String {
+    use infermesh_core::translate::models_match;
+    capabilities
+        .models
+        .iter()
+        .map(|m| m.name.as_str())
+        .chain(capabilities.reachable.iter().map(|m| m.name.as_str()))
+        .find(|name| models_match(name, requested))
+        .unwrap_or(requested)
+        .to_string()
+}
+
 pub fn pop_ndjson_line(buffer: &mut BytesMut) -> Option<String> {
     loop {
         let pos = buffer.iter().position(|&b| b == b'\n')?;
@@ -308,6 +346,46 @@ pub fn pop_ndjson_line(buffer: &mut BytesMut) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_model_name_follows_the_backend_and_survives_its_silence() {
+        let mut model = "mistral".to_string();
+        adopt_resolved_model(&mut model, "");
+        assert_eq!(model, "mistral", "no name from the backend keeps ours");
+        adopt_resolved_model(&mut model, "mistral:latest");
+        assert_eq!(model, "mistral:latest");
+        adopt_resolved_model(&mut model, "");
+        assert_eq!(model, "mistral:latest", "a later empty name is not a reset");
+    }
+
+    #[test]
+    fn a_route_is_filed_under_the_name_the_peer_advertises() {
+        use infermesh_core::capability::{CapabilityMessage, ModelCapability, ReachableModel};
+        let caps = CapabilityMessage {
+            kind: "capability".to_string(),
+            node_name: "node-b".to_string(),
+            models: vec![ModelCapability {
+                name: "mistral:latest".to_string(),
+                ..Default::default()
+            }],
+            accepting_requests: true,
+            version: infermesh_core::capability::PROTOCOL_VERSION,
+            listen_port: None,
+            reachable: vec![ReachableModel {
+                name: "gamma:latest".to_string(),
+                via: "node-c".to_string(),
+                hops: 1,
+            }],
+            resources: None,
+        };
+        // With or without the tag, one name.
+        assert_eq!(route_model_name(&caps, "mistral"), "mistral:latest");
+        assert_eq!(route_model_name(&caps, "mistral:latest"), "mistral:latest");
+        // A model the peer only forwards to is named the same way.
+        assert_eq!(route_model_name(&caps, "gamma"), "gamma:latest");
+        // Nothing to match against: keep what the caller sent.
+        assert_eq!(route_model_name(&caps, "unknown"), "unknown");
+    }
 
     #[test]
     fn pop_ndjson_line_yields_one_line_at_a_time() {

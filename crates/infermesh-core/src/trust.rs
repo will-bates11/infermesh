@@ -258,6 +258,20 @@ impl TrustPolicy {
         Ok(())
     }
 
+    /// Delete `peer`'s entry outright, so the peer is judged by
+    /// `default_allow` again. This is the opposite of [`Self::revoke_peer`],
+    /// which leaves a deny-all entry behind. Returns whether an entry existed,
+    /// so callers can report a no-op instead of claiming a change, or an error
+    /// string if the key is malformed.
+    pub fn remove_grant(&mut self, peer: &str) -> Result<bool, String> {
+        let key = hex_decode_32(peer)
+            .ok_or_else(|| "invalid peer key: expected 64 lowercase hex chars".to_string())?;
+        let canon = hex_encode_32(&key);
+        let before = self.grants.len();
+        self.grants.retain(|g| !g.peer.eq_ignore_ascii_case(&canon));
+        Ok(self.grants.len() != before)
+    }
+
     /// Look up the per-peer rate cap; returns None when the peer has
     /// no entry or no per-minute limit set.
     pub fn rate_limit_for(&self, peer: &[u8; 32]) -> Option<u32> {
@@ -550,6 +564,52 @@ mod tests {
             p.evaluate(&peer(7), "qwen"),
             TrustDecision::Deny(_)
         ));
+    }
+
+    #[test]
+    fn removing_a_grant_returns_the_peer_to_the_default() {
+        let key = hex_encode_32(&peer(9));
+        for default_allow in [true, false] {
+            let mut p = TrustPolicy {
+                default_allow,
+                grants: vec![],
+            };
+            p.revoke_peer(&key).unwrap();
+            assert!(matches!(
+                p.evaluate(&peer(9), "llama3"),
+                TrustDecision::Deny(_)
+            ));
+
+            // Uppercase input addresses the same entry.
+            assert_eq!(p.remove_grant(&key.to_uppercase()), Ok(true));
+            assert!(p.grants.is_empty());
+            assert_eq!(
+                matches!(p.evaluate(&peer(9), "llama3"), TrustDecision::Allow),
+                default_allow,
+                "after removal the peer follows default_allow={default_allow}"
+            );
+        }
+    }
+
+    #[test]
+    fn removing_an_unknown_peer_is_reported_and_touches_nothing() {
+        let mut p = TrustPolicy::allow_all();
+        p.upsert_grant(
+            &hex_encode_32(&peer(1)),
+            vec!["llama*".into()],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p.remove_grant(&hex_encode_32(&peer(2))), Ok(false));
+        assert_eq!(p.grants.len(), 1);
+    }
+
+    #[test]
+    fn removing_with_a_malformed_key_is_an_error() {
+        let mut p = TrustPolicy::allow_all();
+        assert!(p.remove_grant("nothex").is_err());
     }
 
     #[test]

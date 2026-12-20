@@ -4087,4 +4087,238 @@ async fn denied_peer_is_not_told_what_it_may_not_use() {
     assert_eq!(r.status(), 200);
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     assert!(seen().await.is_empty(), "a revoked peer must see no models");
+
+    // Removed: the deny-all entry is gone, not rewritten. With the default
+    // still deny, B stays shut out, but by the default and not by an entry.
+    let r = edit(serde_json::json!({ "action": "remove", "peer": b_hex }))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let view: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(
+        view["grants"],
+        serde_json::json!([]),
+        "the entry is deleted"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(seen().await.is_empty());
+
+    // Opening the default now reaches B, which it could not while the
+    // deny-all entry stood: that is the difference between remove and revoke.
+    let r = edit(serde_json::json!({ "action": "set_default", "allow": true }))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(
+        !seen().await.is_empty(),
+        "with no entry left, B follows the default"
+    );
+
+    // Removing a peer that has no entry is reported, not accepted.
+    let r = edit(serde_json::json!({ "action": "remove", "peer": b_hex }))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    // And a malformed key is a bad request, as for the other actions.
+    let r = edit(serde_json::json!({ "action": "remove", "peer": "nothex" }))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+}
+
+/// A backend that, like Ollama, serves `mistral` as `mistral:latest` and says
+/// so in every response and every stream chunk.
+async fn mock_ollama_resolving_tags() -> SocketAddr {
+    fn resolved(body: &serde_json::Value) -> String {
+        let name = body.get("model").and_then(|m| m.as_str()).unwrap_or("");
+        if name.contains(':') {
+            name.to_string()
+        } else {
+            format!("{name}:latest")
+        }
+    }
+    fn reply(body: &serde_json::Value, parts: [serde_json::Value; 2]) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        if body
+            .get("stream")
+            .and_then(|s| s.as_bool())
+            .unwrap_or(false)
+        {
+            // NDJSON: one content chunk, then the terminating one.
+            format!("{}\n{}\n", parts[0], parts[1]).into_response()
+        } else {
+            axum::Json(parts[1].clone()).into_response()
+        }
+    }
+    let app = Router::new()
+        .route(
+            "/api/tags",
+            get(|| async {
+                axum::Json(serde_json::json!({"models": [{"name": "mistral:latest"}]}))
+            }),
+        )
+        .route(
+            "/api/chat",
+            post(|body: axum::Json<serde_json::Value>| async move {
+                let model = resolved(&body);
+                reply(
+                    &body,
+                    [
+                        serde_json::json!({
+                            "model": model,
+                            "message": {"role": "assistant", "content": "hi"},
+                            "done": false,
+                        }),
+                        serde_json::json!({
+                            "model": model,
+                            "message": {"role": "assistant", "content": "hi"},
+                            "done": true, "done_reason": "stop",
+                            "prompt_eval_count": 1, "eval_count": 1,
+                        }),
+                    ],
+                )
+            }),
+        )
+        .route(
+            "/api/generate",
+            post(|body: axum::Json<serde_json::Value>| async move {
+                let model = resolved(&body);
+                reply(
+                    &body,
+                    [
+                        serde_json::json!({"model": model, "response": "hi", "done": false}),
+                        serde_json::json!({
+                            "model": model, "response": "hi",
+                            "done": true, "done_reason": "stop",
+                            "prompt_eval_count": 1, "eval_count": 1,
+                        }),
+                    ],
+                )
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// Every `model` value in a response body: the one field of a JSON response,
+/// or one per `data:` chunk of an SSE stream.
+fn reported_models(body: &str) -> Vec<String> {
+    let chunks: Vec<serde_json::Value> = if body.trim_start().starts_with('{') {
+        vec![serde_json::from_str(body).unwrap()]
+    } else {
+        body.lines()
+            .filter_map(|l| l.strip_prefix("data:"))
+            .map(str::trim)
+            .filter(|d| *d != "[DONE]")
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect()
+    };
+    chunks
+        .iter()
+        .map(|c| {
+            c["model"]
+                .as_str()
+                .expect("chunk names a model")
+                .to_string()
+        })
+        .collect()
+}
+
+/// One model has one name, however it was asked for and whichever path
+/// served it. A request may omit the tag; the response used to report the
+/// resolved name when not streaming and echo the requested one when
+/// streaming, and the routing log filed the two spellings as two models.
+#[tokio::test]
+async fn a_model_is_reported_under_one_name_on_every_path() {
+    init_crypto();
+    let ollama = mock_ollama_resolving_tags().await;
+
+    // Node A serves the model; node B has no backend and reaches it over the
+    // mesh. A local proxy in front of the same backend covers the local path.
+    let (mesh_a, addr_a) = make_mesh_node("node-a", format!("http://{ollama}")).await;
+    mesh_a
+        .update_capabilities(vec![infermesh_core::capability::ModelCapability {
+            name: "mistral:latest".to_string(),
+            ..Default::default()
+        }])
+        .await;
+    let (mesh_b, _addr_b) = make_mesh_node("node-b", "http://127.0.0.1:1".to_string()).await;
+    let invite =
+        infermesh_crypto::invite::InviteData::new(addr_a, mesh_a.identity().public_key_bytes());
+    mesh_b.connect_to_peer(&invite).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let relayed = serve_node_proxy(Arc::clone(&mesh_b), "node-b").await;
+
+    let local_app = create_router_with_config(
+        AppState {
+            backend: Arc::new(OllamaBackend::new(&format!("http://{ollama}")).unwrap()),
+            mesh: None,
+            auth: Arc::new(AuthState::from_config(&AuthConfig::default())),
+            node_name: "local".to_string(),
+        },
+        RouterConfig {
+            allowed_origins: vec![],
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, local_app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    for (path_name, proxy) in [("local", local), ("relayed", relayed)] {
+        for requested in ["mistral", "mistral:latest"] {
+            for stream in [false, true] {
+                for (endpoint, body) in [
+                    (
+                        "chat/completions",
+                        serde_json::json!({
+                            "model": requested, "stream": stream,
+                            "messages": [{"role": "user", "content": "hi"}]
+                        }),
+                    ),
+                    (
+                        "completions",
+                        serde_json::json!({"model": requested, "stream": stream, "prompt": "hi"}),
+                    ),
+                ] {
+                    let what = format!("{path_name} {endpoint} model={requested} stream={stream}");
+                    let r = client
+                        .post(format!("http://{proxy}/v1/{endpoint}"))
+                        .json(&body)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(r.status(), 200, "{what}");
+                    let models = reported_models(&r.text().await.unwrap());
+                    assert!(!models.is_empty(), "{what}: no chunks");
+                    for model in models {
+                        assert_eq!(model, "mistral:latest", "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    // The routing log files every one of B's requests under the one name.
+    let status: serde_json::Value = client
+        .get(format!("http://{relayed}/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let routes = status["recent_routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 8, "two spellings, two modes, two endpoints");
+    for route in routes {
+        assert_eq!(route["model"], "mistral:latest", "{route}");
+    }
 }

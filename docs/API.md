@@ -676,18 +676,20 @@ A grant stores the peer's 64-hex public key. `peers` gives the same key's `finge
 ```json
 { "action": "set_default", "allow": false }
 { "action": "revoke", "peer": "<64-hex public key>" }
+{ "action": "remove", "peer": "<64-hex public key>" }
 { "action": "add", "peer": "<64-hex>", "models": ["llama*"], "rate": 60, "expires_hours": 24, "note": "Bob's laptop" }
 ```
 
 | Action | Fields | Effect |
 |--------|--------|--------|
 | `set_default` | `allow` (bool) | Allow or deny peers with no explicit grant |
-| `revoke` | `peer` | Replace a peer's entry with deny-all |
+| `revoke` | `peer` | Replace a peer's entry with deny-all. The entry stays and overrides the default |
+| `remove` | `peer` | Delete a peer's entry, so the peer is judged by the default again |
 | `add` | `peer`, `models`, optional `rate`/`expires_hours`/`note` | Grant a peer access to model globs |
 
 `peer` must be the 64-hex public key here; the fingerprint and node-name shorthand is a convenience of the `infermesh trust` command, which resolves it against the peers this node has saved.
 
-Errors: `400` (mesh disabled, malformed peer key, empty `models` on `add`, or an `expires_hours` too large to represent). These mirror the `infermesh trust` subcommands.
+Errors: `400` (mesh disabled, malformed peer key, empty `models` on `add`, or an `expires_hours` too large to represent), `404` (`remove` for a peer that has no entry). These mirror the `infermesh trust` subcommands.
 
 ---
 

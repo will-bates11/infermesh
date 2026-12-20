@@ -174,10 +174,7 @@ pub async fn fetch_latest_release(http: &reqwest::Client) -> Result<LatestReleas
         .await
         .context("failed to query GitHub releases API")?;
     if !resp.status().is_success() {
-        return Err(anyhow!(
-            "GitHub releases API returned HTTP {}",
-            resp.status()
-        ));
+        return Err(release_lookup_error(resp.status()));
     }
     let body: serde_json::Value = resp
         .json()
@@ -217,6 +214,27 @@ pub async fn fetch_latest_release(http: &reqwest::Client) -> Result<LatestReleas
         sha256_url,
         sig_url,
     })
+}
+
+/// Turn a failed "latest release" lookup into an error that says what the
+/// status means. GitHub answers 404 when the repository has no published
+/// stable release (pre-releases do not count as "latest"), which is an
+/// expected state and not a fault, so it gets its own message instead of a
+/// bare status code. A 403 or 429 from the unauthenticated API is almost
+/// always the per-address rate limit.
+fn release_lookup_error(status: reqwest::StatusCode) -> anyhow::Error {
+    match status {
+        reqwest::StatusCode::NOT_FOUND => anyhow!(
+            "no release has been published yet for {UPDATE_REPO} (GitHub returned 404 for the \
+             latest release). There is nothing to update to; rebuild from source to pick up \
+             newer code."
+        ),
+        reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS => anyhow!(
+            "GitHub refused the release lookup (HTTP {status}), most likely the unauthenticated \
+             API rate limit for this address. Try again later."
+        ),
+        _ => anyhow!("GitHub releases API returned HTTP {status}"),
+    }
 }
 
 fn find_asset_url(assets: &[serde_json::Value], name: &str) -> Option<String> {
@@ -714,6 +732,29 @@ mod tests {
             s,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         );
+    }
+
+    #[test]
+    fn missing_release_is_reported_as_such_not_as_a_bare_status() {
+        let msg = release_lookup_error(reqwest::StatusCode::NOT_FOUND).to_string();
+        assert!(msg.contains("no release has been published yet"), "{msg}");
+        assert!(msg.contains(UPDATE_REPO), "{msg}");
+    }
+
+    #[test]
+    fn rate_limit_and_other_failures_keep_their_status() {
+        for status in [
+            reqwest::StatusCode::FORBIDDEN,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let msg = release_lookup_error(status).to_string();
+            assert!(msg.contains("rate limit"), "{msg}");
+            assert!(msg.contains(status.as_str()), "{msg}");
+            assert!(!msg.contains("no release has been published"), "{msg}");
+        }
+        let msg = release_lookup_error(reqwest::StatusCode::BAD_GATEWAY).to_string();
+        assert!(msg.contains("502"), "{msg}");
+        assert!(!msg.contains("no release has been published"), "{msg}");
     }
 
     #[test]

@@ -8,16 +8,19 @@
 
 InferMesh puts the models running on all your machines behind a single OpenAI-compatible endpoint. Any application that speaks the OpenAI API can point at InferMesh and reach a model on whichever machine in the mesh can serve it; each request is routed as a whole to the best available peer - no central server, no cloud, no external API keys. It routes whole requests to one machine at a time; it does not combine several machines' compute on a single request (see [What InferMesh is (and isn't)](#what-infermesh-is-and-isnt)).
 
-```
-+-----------------------+         QUIC/mTLS          +-----------------------+
-|  Machine A            |<-------------------------->|  Machine B            |
-|  infermesh :8080        |   Ed25519 peer identity    |  infermesh :8081        |
-|  Ollama -> llama3.2   |   encrypted + pinned       |  Ollama -> mistral    |
-+-----------------------+                            +-----------------------+
-        ^                                                     ^
-        |  OpenAI-compatible API                              |
-   Your app, IDE plugin,                                 Your app
-   Open WebUI, Continue, etc.
+```mermaid
+flowchart LR
+    appA["Your app, IDE plugin,<br/>Open WebUI, Continue, etc."]
+    appB["Your app"]
+    subgraph A["Machine A"]
+        ia["infermesh :8080"] --> oa["Ollama: llama3.2"]
+    end
+    subgraph B["Machine B"]
+        ib["infermesh :8081"] --> ob["Ollama: mistral"]
+    end
+    appA -->|"OpenAI-compatible API"| ia
+    appB -->|"OpenAI-compatible API"| ib
+    ia <-->|"QUIC / mTLS<br/>Ed25519 peer identity,<br/>encrypted + pinned"| ib
 ```
 
 ## What InferMesh is (and isn't)
@@ -400,7 +403,8 @@ for the full model.
 | `trust show` | Print the current policy parsed from `trust.toml` |
 | `trust list` | List per-peer grants in a compact table |
 | `trust add <PEER> --model <GLOB>...` | Grant a peer access to one or more model patterns (`*`, `llama*`, exact). Optional: `--rate <N>` (requests/minute cap), `--expires-hours <H>`, `--note <TEXT>` |
-| `trust revoke <PEER>` | Revoke a peer's grants (rewrites their entry to deny-all) |
+| `trust revoke <PEER>` | Deny a peer everything: rewrites their entry to deny-all, which overrides the default until the entry is removed |
+| `trust remove <PEER>` | Delete a peer's entry, so the peer is judged by the default again. Undoes `trust add` and `trust revoke`; fails if the peer has no entry |
 | `trust default --allow` / `--deny` | Set whether peers without an explicit grant are allowed |
 
 ```bash

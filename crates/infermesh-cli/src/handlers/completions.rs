@@ -16,8 +16,8 @@ use tokio_stream::StreamExt;
 
 use crate::auth::{Caller, CallerId};
 use crate::handlers::common::{
-    OaiErrorResponse, extract_request_id, map_relay_read_error, map_relay_read_to_end_error,
-    now_unix, oai_error, pop_ndjson_line, text_completion_id,
+    OaiErrorResponse, adopt_resolved_model, extract_request_id, map_relay_read_error,
+    map_relay_read_to_end_error, now_unix, oai_error, pop_ndjson_line, text_completion_id,
 };
 use crate::proxy::{AppState, OaiJson};
 
@@ -220,6 +220,9 @@ async fn handle_streaming(
         .unwrap_or(false);
 
     let stream = async_stream::stream! {
+        // The requested name until the backend's first chunk names the model
+        // it resolved to, so streaming reports what non-streaming does.
+        let mut model = model;
         tokio::pin!(byte_stream);
 
         let mut buffer = BytesMut::with_capacity(8192);
@@ -248,6 +251,7 @@ async fn handle_streaming(
                     Ok(c) => c,
                     Err(_) => continue,
                 };
+                adopt_resolved_model(&mut model, &ollama_chunk.model);
 
                 if ollama_chunk.done {
                     caller.record(
@@ -357,6 +361,7 @@ async fn handle_mesh_completion(
         }
 
         let node = peer.capabilities.node_name.as_str();
+        let route_model = crate::handlers::common::route_model_name(&peer.capabilities, &req.model);
         let score = peer.metrics.score();
         tracing::info!(
             model = %req.model,
@@ -371,7 +376,7 @@ async fn handle_mesh_completion(
         match try_mesh_completion_peer(mesh, peer, req, stream, request_id, caller.clone()).await {
             Ok(response) => {
                 peer.metrics.record_success(guard);
-                mesh.record_route(&req.model, node, score, true);
+                mesh.record_route(&route_model, node, score, true);
                 infermesh_net::prom::record_peer_relay(
                     node,
                     "success",
@@ -381,7 +386,7 @@ async fn handle_mesh_completion(
             }
             Err(e) => {
                 peer.metrics.record_failure(guard);
-                mesh.record_route(&req.model, node, score, false);
+                mesh.record_route(&route_model, node, score, false);
                 infermesh_net::prom::record_peer_relay(
                     node,
                     crate::handlers::common::relay_outcome(e.0),
@@ -473,6 +478,7 @@ async fn try_mesh_completion_peer(
             let mut buffer = BytesMut::with_capacity(8192);
             buffer.extend_from_slice(&seed);
             let mut raw_buf = vec![0u8; 8192];
+            let mut model = model;
 
             loop {
                 while let Some(line) = pop_ndjson_line(&mut buffer) {
@@ -481,6 +487,7 @@ async fn try_mesh_completion_peer(
                             Ok(c) => c,
                             Err(_) => continue,
                         };
+                    adopt_resolved_model(&mut model, &ollama_chunk.model);
 
                     if ollama_chunk.done {
                         caller.record(

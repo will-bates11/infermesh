@@ -1,0 +1,5 @@
+# Shell scripts must keep LF endings on every platform. A Windows checkout
+# with core.autocrlf would otherwise give them CRLF, which breaks the
+# container entrypoint once it is copied into a Linux image and breaks the
+# gate under a POSIX shell.
+*.sh text eol=lf

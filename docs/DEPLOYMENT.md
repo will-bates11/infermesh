@@ -51,21 +51,13 @@ the server. A desktop reaches the other desktop's models through the
 server, which forwards the request (requests are forwarded at most two
 hops).
 
-```
-  ┌───────────────┐                         ┌───────────────┐
-  │ workstation   │                         │ laptop        │
-  │ wg: 10.42.0.2 │                         │ wg: 10.42.0.3 │
-  │ infermesh :9990 │                         │ infermesh :9990 │
-  └───────┬───────┘                         └───────┬───────┘
-          │  WireGuard tunnel                       │
-          │                                         │
-          ▼                                         ▼
-                  ┌─────────────────────────┐
-                  │ server (public IP)      │
-                  │ wg: 10.42.0.1           │
-                  │ wg listen: udp/51820    │
-                  │ infermesh :9990           │
-                  └─────────────────────────┘
+```mermaid
+flowchart TD
+    ws["workstation<br/>wg: 10.42.0.2<br/>infermesh :9990"]
+    lt["laptop<br/>wg: 10.42.0.3<br/>infermesh :9990"]
+    srv["server (public IP)<br/>wg: 10.42.0.1<br/>wg listen: udp/51820<br/>infermesh :9990"]
+    ws -->|"WireGuard tunnel"| srv
+    lt -->|"WireGuard tunnel"| srv
 ```
 
 If the server is reachable from both clients, hub-and-spoke is enough:
@@ -296,9 +288,21 @@ infermesh trust default --deny
 infermesh trust list
 infermesh trust show     # full TOML
 
-# Revoke a peer (rewrites their entry to deny-all):
+# Revoke a peer (rewrites their entry to deny-all, which overrides the default):
 infermesh trust revoke ctsuGZShfHz
+
+# Delete a peer's entry, returning it to the default (undoes add and revoke):
+infermesh trust remove ctsuGZShfHz
 ```
+
+`revoke` and `remove` are not the same. A revoked peer keeps an entry that
+denies it every model even when `default_allow = true`; a removed peer has no
+entry and is allowed or denied by the default like any other ungranted peer.
+
+Deleting `trust.toml` under a running node does not reset the policy: the
+daemon keeps enforcing what it last loaded until the file reappears or the node
+restarts. `trust show` and `trust list` read the file, so they warn when it is
+missing and a daemon is recorded in the same data directory.
 
 A peer can also be given as its full 64-hex public key, which is what
 `trust.toml` stores and what `peers list --json` prints as `public_key`. Use
@@ -321,7 +325,8 @@ note = "workstation"
 
 Glob patterns: `"*"` matches anything, `"prefix*"` and `"*suffix"` match
 affixes, anything else is exact. An empty `models = []` is the "explicit
-revoke" shape produced by `trust revoke`.
+revoke" shape produced by `trust revoke`; `trust remove` deletes the
+entry instead.
 
 The rate limiter is per-peer (one token bucket per pubkey, shared
 across concurrent streams). State is snapshotted to
@@ -385,19 +390,14 @@ others register with it. This is the built-in rendezvous mechanism.
 
 ### Topology
 
-```
-  ┌───────────────┐                    ┌───────────────┐
-  │ workstation   │                    │ laptop        │
-  │ (no public IP)│                    │ (no public IP)│
-  └───┬───────┬───┘                    └───────┬───────┘
-      │       │ register / lookup              │
-      │       └───────┐         ┌──────────────┘
-      │               ▼         ▼
-      │           ┌──────────────────┐
-      └──────────►│ server           │
-                  │ public IP        │
-                  │ --enable-directory
-                  └──────────────────┘
+```mermaid
+flowchart TD
+    ws["workstation<br/>(no public IP)"]
+    lt["laptop<br/>(no public IP)"]
+    srv["server<br/>public IP<br/>--enable-directory"]
+    ws -->|"register / lookup"| srv
+    lt -->|"register / lookup"| srv
+    ws -->|"QUIC mesh connection"| srv
 ```
 
 Each node still talks QUIC directly to every other node it has a

@@ -77,6 +77,9 @@ pub enum TrustEdit {
     SetDefault { allow: bool },
     /// Revoke a peer (deny-all), addressed by 64-hex public key.
     Revoke { peer: String },
+    /// Delete a peer's entry, returning it to the default. Unlike `Revoke`
+    /// this leaves nothing behind.
+    Remove { peer: String },
     /// Grant a peer access to one or more model globs.
     Add {
         peer: String,
@@ -103,6 +106,18 @@ pub async fn edit_trust(
     match edit {
         TrustEdit::SetDefault { allow } => policy.default_allow = allow,
         TrustEdit::Revoke { peer } => policy.revoke_peer(&peer).map_err(bad_request)?,
+        TrustEdit::Remove { peer } => {
+            // Reported rather than accepted: a caller who mistyped a key
+            // should not be told the peer was returned to the default.
+            if !policy.remove_grant(&peer).map_err(bad_request)? {
+                return Err(oai_error(
+                    StatusCode::NOT_FOUND,
+                    "no trust entry for that peer; it is already judged by the default",
+                    "invalid_request_error",
+                    None,
+                ));
+            }
+        }
         TrustEdit::Add {
             peer,
             models,

@@ -313,10 +313,19 @@ enum TrustAction {
         #[arg(long)]
         note: Option<String>,
     },
-    /// Revoke a peer's grants by rewriting their entry to deny-all.
+    /// Deny a peer everything by rewriting their entry to deny-all. The
+    /// entry stays and overrides the default; use `trust remove` to delete
+    /// it and return the peer to the default instead.
     Revoke {
         /// The peer to revoke: fingerprint, node name, or full public key
         /// (64 hex chars), as for `trust add`.
+        peer: String,
+    },
+    /// Delete a peer's entry, so the peer is judged by the default again.
+    /// Undoes both `trust add` and `trust revoke`.
+    Remove {
+        /// The peer whose entry to delete: fingerprint, node name, or full
+        /// public key (64 hex chars), as for `trust add`.
         peer: String,
     },
     /// Switch the default-allow flag. With --deny, peers without an
@@ -2421,11 +2430,43 @@ fn resolve_trust_peer(arg: &str, saved: &[infermesh_net::peers_file::SavedPeer])
     }
 }
 
+/// Warning for `trust show` and `trust list` when the file they read is gone
+/// but a daemon has recorded itself in the same data directory.
+///
+/// A daemon deliberately keeps the policy it last loaded when `trust.toml`
+/// vanishes (a missing file is more likely an accident mid-rewrite than an
+/// instruction to open the node up), so in that state the file-derived output
+/// of these commands is not what the node enforces. Without this note,
+/// deleting the file looks like it reset the policy when it did not.
+fn missing_trust_file_warning(trust_file_exists: bool, daemon_pid: Option<u32>) -> Option<String> {
+    if trust_file_exists {
+        return None;
+    }
+    let pid = daemon_pid?;
+    Some(format!(
+        "warning: trust.toml does not exist, but a daemon (pid {pid}) is recorded as running \
+         from this data directory.\n\
+         If it is running, it is still enforcing the policy it last loaded, not the default \
+         shown here.\n\
+         To replace that policy, write one explicitly (for example `infermesh trust default \
+         --allow`), or restart the node."
+    ))
+}
+
 fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
     use infermesh_core::trust::TrustPolicy;
     let path = TrustPolicy::default_path(data_dir);
     let mut policy = TrustPolicy::load(data_dir).context("failed to load trust.toml")?;
     let saved = saved_peers_for_trust(data_dir);
+
+    if matches!(action, TrustAction::Show | TrustAction::List)
+        && let Some(warning) = missing_trust_file_warning(
+            path.exists(),
+            daemon::DaemonEndpoint::load(data_dir).map(|d| d.pid),
+        )
+    {
+        eprintln!("{warning}");
+    }
 
     match action {
         TrustAction::Show => {
@@ -2510,6 +2551,29 @@ fn run_trust(data_dir: &Path, action: TrustAction) -> Result<()> {
             policy.revoke_peer(&peer).map_err(|e| anyhow!(e))?;
             policy.save(&path).context("failed to write trust.toml")?;
             println!("Revoked peer in {}.", path.display());
+            println!(
+                "The peer is now denied every model, whatever default_allow says. \
+                 To drop the entry and return the peer to the default, use `infermesh trust remove`."
+            );
+            print_trust_takes_effect();
+        }
+        TrustAction::Remove { peer } => {
+            let peer = resolve_trust_peer(&peer, &saved)?;
+            if !policy.remove_grant(&peer).map_err(|e| anyhow!(e))? {
+                bail!(
+                    "no trust entry for that peer in {}; it is already judged by the default \
+                     (default_allow = {})",
+                    path.display(),
+                    policy.default_allow
+                );
+            }
+            policy.save(&path).context("failed to write trust.toml")?;
+            println!(
+                "Removed the peer's entry from {}. It is now judged by the default \
+                 (default_allow = {}).",
+                path.display(),
+                policy.default_allow
+            );
             print_trust_takes_effect();
         }
         TrustAction::Default { allow, deny } => {
@@ -2753,6 +2817,17 @@ mod cli_parse_tests {
         assert_eq!(resolve_trust_peer("node-b", &peers).unwrap(), key_b);
         // A full key needs no saved peer: granting ahead of a connection.
         assert_eq!(resolve_trust_peer(&key_b, &[]).unwrap(), key_b);
+    }
+
+    #[test]
+    fn missing_trust_file_is_flagged_only_when_a_daemon_is_recorded() {
+        let warning = missing_trust_file_warning(false, Some(4242)).expect("should warn");
+        assert!(warning.contains("4242"), "{warning}");
+        assert!(warning.contains("still enforcing"), "{warning}");
+        // The file is there: what the command prints is what gets loaded.
+        assert!(missing_trust_file_warning(true, Some(4242)).is_none());
+        // No daemon recorded: the default shown is what a start would use.
+        assert!(missing_trust_file_warning(false, None).is_none());
     }
 
     #[test]

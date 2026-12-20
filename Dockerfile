@@ -1,12 +1,9 @@
 # ---- Build stage ----
 FROM rust:1.88-slim-bookworm AS builder
 
-# reqwest links native-tls (openssl) through its default features, so the
-# build needs the openssl headers and pkg-config.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
-
+# No system packages are needed to build. TLS is rustls with the ring and
+# aws-lc providers, which compile their own C sources with the toolchain the
+# base image already carries; nothing links the system openssl.
 WORKDIR /build
 COPY . .
 RUN cargo build --release --bin infermesh
@@ -14,13 +11,15 @@ RUN cargo build --release --bin infermesh
 # ---- Runtime stage ----
 FROM debian:bookworm-slim AS runtime
 
-# libssl3: the shared openssl the binary links against.
-# ca-certificates: required. The daemon's HTTP client loads the system's root
-# certificates when it is built and the daemon will not start without them,
-# whether or not the backend it talks to is https. Also what verifies outbound
-# HTTPS (https inference backends, self-update).
+# ca-certificates is the one runtime package, and it is required. The daemon's
+# HTTP client loads the system's root certificates when it is built and the
+# daemon will not start without them, whether or not the backend it talks to
+# is https. It is also what verifies outbound HTTPS (https inference backends,
+# self-update). Nothing is installed for TLS itself: TLS is rustls, and the
+# binary links only libc, libm and libgcc. (libssl3 is still present in the
+# image, but only as a dependency of the ca-certificates tooling.)
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libssl3 ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Run unprivileged; data lives under the user's home.

@@ -1100,7 +1100,13 @@
               return g.note ? esc(g.note) : '<span class="c-muted">&mdash;</span>';
             } },
           { label: '', cell: function (g) {
-              return '<button type="button" class="ghost mini" data-revoke-peer="' + esc(g.peer) + '">Revoke</button>';
+              // Revoke turns the entry into deny-all; Remove deletes it so the
+              // peer follows the default again. An entry that is already
+              // deny-all has nothing left to revoke.
+              var revoked = !(g.models && g.models.length);
+              return (revoked ? '' :
+                  '<button type="button" class="ghost mini" data-revoke-peer="' + esc(g.peer) + '">Revoke</button> ') +
+                '<button type="button" class="ghost mini" data-remove-peer="' + esc(g.peer) + '">Remove</button>';
             } },
         ], grants));
       });
@@ -1131,9 +1137,18 @@
   });
   $('trust-grants').addEventListener('click', function (e) {
     var btn = e.target.closest && e.target.closest('[data-revoke-peer]');
+    if (btn) {
+      if (!confirm('Deny this peer everything, whatever the default says?')) return;
+      trustEdit({ action: 'revoke', peer: btn.getAttribute('data-revoke-peer') });
+      return;
+    }
+    btn = e.target.closest && e.target.closest('[data-remove-peer]');
     if (!btn) return;
-    if (!confirm('Revoke all access for this peer?')) return;
-    trustEdit({ action: 'revoke', peer: btn.getAttribute('data-revoke-peer') });
+    var consequence = trustDefaultAllow
+      ? 'The default allows ungranted peers, so this peer will be allowed every model.'
+      : 'The default denies ungranted peers, so this peer will be denied.';
+    if (!confirm('Delete this entry? ' + consequence)) return;
+    trustEdit({ action: 'remove', peer: btn.getAttribute('data-remove-peer') });
   });
 
   // ── Poll loop ─────────────────────────────────────────────────────────

@@ -8,7 +8,7 @@ InferMesh is in early development (v0.x) and no release has been published yet. 
 
 **Please do not report security vulnerabilities through public GitHub issues.**
 
-To report a vulnerability, email the maintainer directly at the address listed in the repository's GitHub profile. Include:
+To report a vulnerability, use GitHub's private vulnerability reporting: open the repository's **Security** tab and choose **Report a vulnerability** (direct link: <https://github.com/will-bates11/infermesh/security/advisories/new>). The report is visible only to the maintainer. Include:
 
 - A description of the vulnerability and its potential impact.
 - Steps to reproduce, or a proof-of-concept if available.

@@ -61,7 +61,11 @@ Some integration tests start real network listeners; they use ephemeral ports an
 ./scripts/local-gate.sh
 ```
 
-It runs every step to completion rather than stopping at the first failure, prints a pass/skip/fail summary, and exits non-zero only if a step actually failed. A step whose tool is not installed is reported as skipped, with the command to install it, and does not fail the run.
+It runs every step to completion rather than stopping at the first failure, prints a pass/skip/fail summary, and exits non-zero if any step failed.
+
+**The local gate is the authority whenever hosted CI is unavailable.** A hosted run that did not execute says nothing about a change; a gate run does. For that to hold, the two checks that protect something no other step covers are required: the advisory audit and the MSRV check fail the run when `cargo-audit` or the MSRV toolchain is not installed, and print the command that installs it. On a machine that cannot have them, `./scripts/local-gate.sh --allow-skips` reports them as skipped instead. A gate run with skipped steps is not a complete validation and should not be the last one before a push.
+
+The Windows cross-check and the dashboard tests are skipped with a message when their tools are absent, and the cross-check is always skipped on a Windows host, where the test step runs the `cfg(windows)` code directly.
 
 | Step | Mirrors |
 |------|---------|
@@ -76,18 +80,25 @@ It runs every step to completion rather than stopping at the first failure, prin
 | release asset names | not in CI |
 | em dash scan | not in CI |
 
-Optional tooling, each skipped with a message when absent:
+Required tooling (the gate fails without it unless `--allow-skips` is passed):
 
 ```bash
 rustup toolchain install 1.88                 # MSRV check
-rustup target add x86_64-pc-windows-gnu       # Windows cross-check
-sudo apt-get install mingw-w64                # C toolchain the cross-check needs
 cargo install --locked cargo-audit            # advisory scan
 ```
 
+Optional tooling, each skipped with a message when absent:
+
+```bash
+rustup target add x86_64-pc-windows-gnu       # Windows cross-check (Linux hosts)
+sudo apt-get install mingw-w64                # C toolchain the cross-check needs
+```
+
+Node.js is needed for the dashboard markdown tests. On Windows, run the gate from Git Bash.
+
 ### What it cannot cover
 
-CI runs the test suite on Linux, Windows, and macOS runners; the gate executes tests on the host only.
+CI runs the test suite on Linux, Windows, and macOS runners; the gate executes tests on the host only. Whatever the host, at least one of the three platforms is type-checked at most and one is not covered at all, so a change to platform-specific code (the data-directory lock, the self-update binary swap, identity key permissions, signal handling) is not fully validated until hosted CI has run it.
 
 For Windows it substitutes a cross-compiled `cargo check`, which type-checks the `cfg(windows)` code (the self-update backup-and-swap path, the identity key ACL hardening) but does not run it. Note this targets `windows-gnu` while CI uses `windows-msvc`, so the ABI differs even though the same `cfg(windows)` branches are compiled.
 

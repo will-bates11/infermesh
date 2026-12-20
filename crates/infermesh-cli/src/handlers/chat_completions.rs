@@ -16,8 +16,8 @@ use tokio_stream::StreamExt;
 
 use crate::auth::{Caller, CallerId};
 use crate::handlers::common::{
-    OaiErrorResponse, chat_completion_id, extract_request_id, map_relay_read_error,
-    map_relay_read_to_end_error, now_unix, oai_error, pop_ndjson_line,
+    OaiErrorResponse, adopt_resolved_model, chat_completion_id, extract_request_id,
+    map_relay_read_error, map_relay_read_to_end_error, now_unix, oai_error, pop_ndjson_line,
 };
 use crate::proxy::{AppState, OaiJson};
 
@@ -255,30 +255,14 @@ async fn handle_streaming(
         .unwrap_or(false);
 
     let stream = async_stream::stream! {
-        // Send initial chunk with role
-        let initial_chunk = ChatCompletionChunk {
-            id: id.clone(),
-            object: "chat.completion.chunk".to_string(),
-            created,
-            model: model.clone(),
-            choices: vec![ChatChunkChoice {
-                index: 0,
-                delta: ChatDelta {
-                    role: Some("assistant".to_string()),
-                    content: Some(String::new()),
-                    tool_calls: None,
-                },
-                finish_reason: None,
-            }],
-            usage: None,
-        };
-        match serde_json::to_string(&initial_chunk) {
-            Ok(json) => yield Ok::<_, std::convert::Infallible>(Event::default().data(json)),
-            Err(e) => {
-                tracing::error!("Failed to serialize initial chunk: {e}");
-                return;
-            }
-        }
+        // Starts as the name the caller sent and becomes the name the backend
+        // resolved it to (`mistral` -> `mistral:latest`) as soon as the first
+        // chunk arrives, so every chunk reports the same name the
+        // non-streaming path does.
+        let mut model = model;
+        // The role chunk waits for the backend's first chunk for that reason:
+        // sent any earlier it could only carry the requested name.
+        let mut role_emitted = false;
 
         tokio::pin!(byte_stream);
 
@@ -310,6 +294,34 @@ async fn handle_streaming(
                     Ok(c) => c,
                     Err(_) => continue,
                 };
+                adopt_resolved_model(&mut model, &ollama_chunk.model);
+
+                if !role_emitted {
+                    role_emitted = true;
+                    let initial_chunk = ChatCompletionChunk {
+                        id: id.clone(),
+                        object: "chat.completion.chunk".to_string(),
+                        created,
+                        model: model.clone(),
+                        choices: vec![ChatChunkChoice {
+                            index: 0,
+                            delta: ChatDelta {
+                                role: Some("assistant".to_string()),
+                                content: Some(String::new()),
+                                tool_calls: None,
+                            },
+                            finish_reason: None,
+                        }],
+                        usage: None,
+                    };
+                    match serde_json::to_string(&initial_chunk) {
+                        Ok(json) => yield Ok::<_, std::convert::Infallible>(Event::default().data(json)),
+                        Err(e) => {
+                            tracing::error!("Failed to serialize initial chunk: {e}");
+                            return;
+                        }
+                    }
+                }
 
                 let tool_calls = ollama_tool_calls_to_openai(
                     ollama_chunk.message.tool_calls.as_ref(),
@@ -452,6 +464,7 @@ async fn handle_mesh_chat(
         }
 
         let node = peer.capabilities.node_name.as_str();
+        let route_model = crate::handlers::common::route_model_name(&peer.capabilities, &req.model);
         let score = peer.metrics.score();
         tracing::info!(
             model = %req.model,
@@ -466,7 +479,7 @@ async fn handle_mesh_chat(
         match try_mesh_chat_peer(mesh, peer, req, stream, request_id, caller.clone()).await {
             Ok(response) => {
                 peer.metrics.record_success(guard);
-                mesh.record_route(&req.model, node, score, true);
+                mesh.record_route(&route_model, node, score, true);
                 infermesh_net::prom::record_peer_relay(
                     node,
                     "success",
@@ -476,7 +489,7 @@ async fn handle_mesh_chat(
             }
             Err(e) => {
                 peer.metrics.record_failure(guard);
-                mesh.record_route(&req.model, node, score, false);
+                mesh.record_route(&route_model, node, score, false);
                 infermesh_net::prom::record_peer_relay(
                     node,
                     crate::handlers::common::relay_outcome(e.0),
@@ -572,6 +585,9 @@ async fn try_mesh_chat_peer(
             buffer.extend_from_slice(&seed);
             let mut raw_buf = vec![0u8; 8192];
             let mut role_emitted = false;
+            // The requested name until the peer's first chunk names the model
+            // it resolved to; see the local streaming path.
+            let mut model = model;
 
             loop {
                 // Drain complete lines currently buffered (the seed on the
@@ -582,6 +598,7 @@ async fn try_mesh_chat_peer(
                             Ok(c) => c,
                             Err(_) => continue,
                         };
+                    adopt_resolved_model(&mut model, &ollama_chunk.model);
 
                     let tool_calls = ollama_tool_calls_to_openai(
                         ollama_chunk.message.tool_calls.as_ref(),
