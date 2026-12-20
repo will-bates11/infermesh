@@ -90,7 +90,7 @@ pub static PEER_RELAY_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
 });
 
 /// Caller-side relay outcomes per peer. `outcome` is one of "success",
-/// "failure", "timeout", "denied", "rate_limited", so failover rate and
+/// "failure", "denied", "rate_limited", so failover rate and
 /// denial/limit hits are graphable.
 pub static PEER_RELAY_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     prometheus::register_int_counter_vec!(
@@ -146,7 +146,7 @@ pub fn publish_routing_scores<'a>(scores: impl IntoIterator<Item = (&'a str, i64
 
 /// Record one caller-side relay attempt against `peer`: bump its outcome
 /// counter and observe its round-trip duration. `outcome` is one of
-/// "success", "failure", "timeout", "denied", "rate_limited".
+/// "success", "failure", "denied", "rate_limited".
 pub fn record_peer_relay(peer: &str, outcome: &str, elapsed_secs: f64) {
     PEER_RELAY_TOTAL.with_label_values(&[peer, outcome]).inc();
     PEER_RELAY_DURATION

@@ -152,12 +152,12 @@ pub fn map_relay_read_error(peer: &str, e: &infermesh_net::relay::ReadError) -> 
 /// Classify a caller-side relay error's HTTP status into a metrics outcome
 /// label for `infermesh_mesh_peer_relay_total`. Mirrors the status codes
 /// `map_relay_read_to_end_error` produces: 403 -> denied, 429 ->
-/// rate_limited, 504 -> timeout, everything else -> failure.
+/// rate_limited, everything else -> failure. A peer that times out is a
+/// failure too: the relay reports it as 502, not as a status of its own.
 pub fn relay_outcome(status: StatusCode) -> &'static str {
     match status {
         StatusCode::FORBIDDEN => "denied",
         StatusCode::TOO_MANY_REQUESTS => "rate_limited",
-        StatusCode::GATEWAY_TIMEOUT => "timeout",
         _ => "failure",
     }
 }
@@ -625,7 +625,8 @@ mod tests {
     fn relay_outcome_maps_denial_statuses() {
         assert_eq!(relay_outcome(StatusCode::FORBIDDEN), "denied");
         assert_eq!(relay_outcome(StatusCode::TOO_MANY_REQUESTS), "rate_limited");
-        assert_eq!(relay_outcome(StatusCode::GATEWAY_TIMEOUT), "timeout");
+        // No relay path produces 504, so it has no label of its own.
+        assert_eq!(relay_outcome(StatusCode::GATEWAY_TIMEOUT), "failure");
         assert_eq!(relay_outcome(StatusCode::BAD_GATEWAY), "failure");
         assert_eq!(relay_outcome(StatusCode::INTERNAL_SERVER_ERROR), "failure");
     }

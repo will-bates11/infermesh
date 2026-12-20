@@ -9,6 +9,12 @@ All notable changes to InferMesh are documented here.
 ### Fixed
 
 - Web console: the line under a reply could name the wrong node. When two peers held the same model it named the one the status lists for that model, whichever peer had served the request. It now reads the routing log after the reply and names the peer in the matching record. It says nothing when that record cannot be singled out (another client routed a request at the same moment, or the key in use is not shown the routing log).
+- Web console: a numbered list interrupted by a code block restarted at 1 after it. A list now keeps the number its first line carries.
+- `recent_routes[].score` in `GET /v1/status` was computed with the default routing weights. It now uses the node's `[mesh.routing]` weights, as `peers[].routing_score` does.
+
+### Removed
+
+- The `timeout` outcome of `infermesh_mesh_peer_relay_total` was documented in the code and never emitted: no relay path produces the status it was mapped from. A peer that times out is counted as `failure`, as before.
 
 ---
 
