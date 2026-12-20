@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="800" viewBox="0 0 1040 800" font-family="'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" role="img" aria-label="Routing: try the local backend, then mesh peers in score order, retrying on failure">
+<title>Routing: try the local backend, then mesh peers in score order, retrying on failure</title>
+<defs><marker id="ae" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="#424a53"/></marker><marker id="as" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M10,1 L1,5 L10,9 z" fill="#424a53"/></marker><marker id="aeA" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="#0969da"/></marker><marker id="asA" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M10,1 L1,5 L10,9 z" fill="#0969da"/></marker><marker id="aeB" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="#cf222e"/></marker><marker id="asB" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M10,1 L1,5 L10,9 z" fill="#cf222e"/></marker><marker id="x" viewBox="0 0 12 12" refX="6" refY="6" markerWidth="11" markerHeight="11" orient="auto"><path d="M2,2 L10,10 M10,2 L2,10" stroke="#424a53" stroke-width="2" fill="none"/></marker><marker id="xB" viewBox="0 0 12 12" refX="6" refY="6" markerWidth="11" markerHeight="11" orient="auto"><path d="M2,2 L10,10 M10,2 L2,10" stroke="#cf222e" stroke-width="2" fill="none"/></marker></defs>
+<rect width="1040" height="800" fill="#ffffff"/>
+<rect x="453" y="20" width="134" height="40" rx="8" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+<text x="520" y="44.5" text-anchor="middle" fill="#1f2328" font-weight="600">Client request</text>
+<rect x="442" y="100" width="156" height="40" rx="8" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+<text x="520" y="124.5" text-anchor="middle" fill="#1f2328">Try local backend</text>
+<rect x="79" y="100" width="142" height="40" rx="8" fill="#dafbe1" stroke="#1a7f37" stroke-width="1.5"/>
+<text x="150" y="124.5" text-anchor="middle" fill="#1f2328">Return response</text>
+<rect x="812" y="100" width="156" height="40" rx="8" fill="#ffebe9" stroke="#cf222e" stroke-width="1.5"/>
+<text x="890" y="124.5" text-anchor="middle" fill="#1f2328">Return that error</text>
+<rect x="412.5" y="232" width="215" height="76" rx="8" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+<text x="520" y="256.5" text-anchor="middle" fill="#1f2328">Query mesh for model</text>
+<text x="520" y="274.5" text-anchor="middle" fill="#1f2328">(direct peers, then peers</text>
+<text x="520" y="292.5" text-anchor="middle" fill="#1f2328">reachable via a forward)</text>
+<rect x="42.5" y="232" width="215" height="76" rx="8" fill="#ffebe9" stroke="#cf222e" stroke-width="1.5"/>
+<text x="150" y="256.5" text-anchor="middle" fill="#1f2328">Return 404 if the local</text>
+<text x="150" y="274.5" text-anchor="middle" fill="#1f2328">backend lacked the model,</text>
+<text x="150" y="292.5" text-anchor="middle" fill="#1f2328">otherwise the local error</text>
+<rect x="365.5" y="371" width="309" height="58" rx="8" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+<text x="520" y="395.5" text-anchor="middle" fill="#1f2328">Sort peers by score (ascending);</text>
+<text x="520" y="413.5" text-anchor="middle" fill="#1f2328">indirect candidates follow direct ones</text>
+<polygon points="520,464 615.5,510 520,556 424.5,510" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+<text x="520" y="505.5" text-anchor="middle" fill="#1f2328">Another peer</text>
+<text x="520" y="523.5" text-anchor="middle" fill="#1f2328">to try?</text>
+<rect x="72" y="490" width="156" height="40" rx="8" fill="#ffebe9" stroke="#cf222e" stroke-width="1.5"/>
+<text x="150" y="514.5" text-anchor="middle" fill="#1f2328">Return last error</text>
+<rect x="354.5" y="602" width="331" height="76" rx="8" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+<text x="520" y="626.5" text-anchor="middle" fill="#1f2328">Start RequestGuard</text>
+<text x="520" y="644.5" text-anchor="middle" fill="#1f2328">(tracks timing, increments active count),</text>
+<text x="520" y="662.5" text-anchor="middle" fill="#1f2328">send relay request</text>
+<rect x="133.5" y="721" width="193" height="58" rx="8" fill="#dafbe1" stroke="#1a7f37" stroke-width="1.5"/>
+<text x="230" y="745.5" text-anchor="middle" fill="#1f2328">record_success(guard),</text>
+<text x="230" y="763.5" text-anchor="middle" fill="#1f2328">return response</text>
+<rect x="757.5" y="730" width="185" height="40" rx="8" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+<text x="850" y="754.5" text-anchor="middle" fill="#1f2328">record_failure(guard)</text>
+<polyline points="520,60 520,100" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+<polyline points="442,120 221,120" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+<rect x="302.4" y="109" width="58.199999999999996" height="22" rx="4" fill="#ffffff"/>
+<text x="331.5" y="124" text-anchor="middle" font-size="12" fill="#57606a">Success</text>
+<polyline points="598,120 812,120" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+<rect x="642.9" y="109" width="124.19999999999999" height="22" rx="4" fill="#ffffff"/>
+<text x="705" y="124" text-anchor="middle" font-size="12" fill="#57606a">Any other failure</text>
+<polyline points="520,140 520,232" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+<rect x="431.5" y="167" width="177" height="38" rx="4" fill="#ffffff"/>
+<text x="520" y="182" text-anchor="middle" font-size="12" fill="#57606a">Model not found (404) or</text>
+<text x="520" y="198" text-anchor="middle" font-size="12" fill="#57606a">backend unreachable (502)</text>
+<polyline points="412.5,270 257.5,270" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+<rect x="302.6" y="259" width="64.8" height="22" rx="4" fill="#ffffff"/>
+<text x="335" y="274" text-anchor="middle" font-size="12" fill="#57606a">No peers</text>
+<polyline points="520,308 520,371" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+<rect x="461.2" y="328.5" width="117.6" height="22" rx="4" fill="#ffffff"/>
+<text x="520" y="343.5" text-anchor="middle" font-size="12" fill="#57606a">Candidates found</text>
+<polyline points="520,429 520,464" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+<polyline points="424.5,510 228,510" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+<rect x="313.65" y="499" width="25.2" height="22" rx="4" fill="#ffffff"/>
+<text x="326.25" y="514" text-anchor="middle" font-size="12" fill="#57606a">No</text>
+<polyline points="520,556 520,602" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+<rect x="464.5" y="568" width="111" height="22" rx="4" fill="#ffffff"/>
+<text x="520" y="583" text-anchor="middle" font-size="12" fill="#57606a">Yes, best first</text>
+<polyline points="460,678 460,750 326.5,750" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+<rect x="430.9" y="704" width="58.199999999999996" height="22" rx="4" fill="#ffffff"/>
+<text x="460" y="719" text-anchor="middle" font-size="12" fill="#57606a">Success</text>
+<polyline points="580,678 580,750 757.5,750" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+<rect x="550.9" y="704" width="58.199999999999996" height="22" rx="4" fill="#ffffff"/>
+<text x="580" y="719" text-anchor="middle" font-size="12" fill="#57606a">Failure</text>
+<polyline points="850,730 850,510 615.5,510" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+<rect x="787.9" y="609" width="124.19999999999999" height="22" rx="4" fill="#ffffff"/>
+<text x="850" y="624" text-anchor="middle" font-size="12" fill="#57606a">try the next peer</text>
+</svg>

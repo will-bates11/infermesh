@@ -8,20 +8,7 @@
 
 InferMesh puts the models running on all your machines behind a single OpenAI-compatible endpoint. Any application that speaks the OpenAI API can point at InferMesh and reach a model on whichever machine in the mesh can serve it; each request is routed as a whole to the best available peer - no central server, no cloud, no external API keys. It routes whole requests to one machine at a time; it does not combine several machines' compute on a single request (see [What InferMesh is (and isn't)](#what-infermesh-is-and-isnt)).
 
-```mermaid
-flowchart LR
-    appA["Your app, IDE plugin,<br/>Open WebUI, Continue, etc."]
-    appB["Your app"]
-    subgraph A["Machine A"]
-        ia["infermesh :8080"] --> oa["Ollama: llama3.2"]
-    end
-    subgraph B["Machine B"]
-        ib["infermesh :8081"] --> ob["Ollama: mistral"]
-    end
-    appA -->|"OpenAI-compatible API"| ia
-    appB -->|"OpenAI-compatible API"| ib
-    ia <-->|"QUIC / mTLS<br/>Ed25519 peer identity,<br/>encrypted + pinned"| ib
-```
+![Two machines, each running infermesh in front of Ollama, joined by an encrypted QUIC link](docs/images/overview.png)
 
 ## What InferMesh is (and isn't)
 

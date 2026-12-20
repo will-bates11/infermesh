@@ -51,14 +51,7 @@ the server. A desktop reaches the other desktop's models through the
 server, which forwards the request (requests are forwarded at most two
 hops).
 
-```mermaid
-flowchart TD
-    ws["workstation<br/>wg: 10.42.0.2<br/>infermesh :9990"]
-    lt["laptop<br/>wg: 10.42.0.3<br/>infermesh :9990"]
-    srv["server (public IP)<br/>wg: 10.42.0.1<br/>wg listen: udp/51820<br/>infermesh :9990"]
-    ws -->|"WireGuard tunnel"| srv
-    lt -->|"WireGuard tunnel"| srv
-```
+![A workstation and a laptop each reach a public server over a WireGuard tunnel](images/wireguard-topology.png)
 
 If the server is reachable from both clients, hub-and-spoke is enough:
 the WireGuard config tells each client to route the entire `10.42.0.0/24`
@@ -403,15 +396,7 @@ others register with it. This is the built-in rendezvous mechanism.
 
 ### Topology
 
-```mermaid
-flowchart TD
-    ws["workstation<br/>(no public IP)"]
-    lt["laptop<br/>(no public IP)"]
-    srv["server<br/>public IP<br/>--enable-directory"]
-    ws -->|"register / lookup"| srv
-    lt -->|"register / lookup"| srv
-    ws -->|"QUIC mesh connection"| srv
-```
+![Two nodes without public addresses register with and look each other up on a public server](images/rendezvous-topology.png)
 
 Each node still talks QUIC directly to every other node it has a
 connection with; the directory only answers "where is peer X right

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="470" viewBox="0 0 980 470" font-family="'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" role="img" aria-label="A node certificate is derived from its Ed25519 key and checked by both sides of the QUIC handshake">
+<title>A node certificate is derived from its Ed25519 key and checked by both sides of the QUIC handshake</title>
+<defs><marker id="ae" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="#424a53"/></marker><marker id="as" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M10,1 L1,5 L10,9 z" fill="#424a53"/></marker><marker id="aeA" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="#0969da"/></marker><marker id="asA" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M10,1 L1,5 L10,9 z" fill="#0969da"/></marker><marker id="aeB" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="#cf222e"/></marker><marker id="asB" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M10,1 L1,5 L10,9 z" fill="#cf222e"/></marker><marker id="x" viewBox="0 0 12 12" refX="6" refY="6" markerWidth="11" markerHeight="11" orient="auto"><path d="M2,2 L10,10 M10,2 L2,10" stroke="#424a53" stroke-width="2" fill="none"/></marker><marker id="xB" viewBox="0 0 12 12" refX="6" refY="6" markerWidth="11" markerHeight="11" orient="auto"><path d="M2,2 L10,10 M10,2 L2,10" stroke="#cf222e" stroke-width="2" fill="none"/></marker></defs>
+<rect width="980" height="470" fill="#ffffff"/>
+<rect x="408.5" y="20" width="163" height="40" rx="8" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+<text x="490" y="44.5" text-anchor="middle" fill="#1f2328" font-weight="600">Ed25519 SigningKey</text>
+<rect x="328" y="103" width="324" height="94" rx="8" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+<text x="490" y="127.5" text-anchor="middle" fill="#1f2328" font-weight="600">rcgen generates a self-signed X.509 cert</text>
+<text x="490" y="145.5" text-anchor="middle" fill="#1f2328">Subject CN: infermesh-{fingerprint}</text>
+<text x="490" y="163.5" text-anchor="middle" fill="#1f2328">SAN: infermesh.local</text>
+<text x="490" y="181.5" text-anchor="middle" fill="#1f2328">Key: Ed25519 (PKCS8 v2, RFC 8410)</text>
+<rect x="346" y="245" width="288" height="40" rx="8" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+<text x="490" y="269.5" text-anchor="middle" fill="#1f2328">Used in the QUIC handshake (rustls)</text>
+<rect x="91.5" y="348" width="317" height="94" rx="8" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+<text x="250" y="372.5" text-anchor="middle" fill="#1f2328" font-weight="600">Server: TrustedClientsVerifier</text>
+<text x="250" y="390.5" text-anchor="middle" fill="#1f2328">checks the key against the trusted set;</text>
+<text x="250" y="408.5" text-anchor="middle" fill="#1f2328">admits any key only while</text>
+<text x="250" y="426.5" text-anchor="middle" fill="#1f2328">TOFU / accept_any is on</text>
+<rect x="629" y="348" width="222" height="58" rx="8" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+<text x="740" y="372.5" text-anchor="middle" fill="#1f2328" font-weight="600">Client: PeerKeyVerifier</text>
+<text x="740" y="390.5" text-anchor="middle" fill="#1f2328">rejects if key != expected</text>
+<polyline points="490,60 490,103" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+<polyline points="490,197 490,245" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+<polyline points="450,285 450,320 250,320 250,348" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+<polyline points="530,285 530,320 740,320 740,348" fill="none" stroke="#424a53" stroke-width="1.5" marker-end="url(#ae)"/>
+</svg>
