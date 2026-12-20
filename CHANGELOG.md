@@ -6,6 +6,10 @@ All notable changes to InferMesh are documented here.
 
 ## [Unreleased]
 
+---
+
+## [0.1.2] - 2026-12-20
+
 ### Changed
 
 - The web console's chat view is redesigned. A new conversation opens with the message box in the middle of the view; once it starts, what you asked sits in a bubble on the right and the reply is plain text across the column. The model picker, instructions (the former system prompt) and send button are inside the message box.
@@ -20,6 +24,7 @@ All notable changes to InferMesh are documented here.
 ### Documentation
 
 - `docs/PRIVACY.md` states what a node sends, to whom, and what it keeps.
+- The documentation was checked against the code and corrected throughout. The README no longer says that no release or package exists, and now covers OpenAI-compatible backends and which key each endpoint needs. `docs/API.md` corrects error types, the meaning of `routing_score` and `peer_count`, fields that are accepted and ignored, and metric help text, and drops a `timeout` relay outcome that is never emitted. The architecture, networking, deployment, threat model, privacy, security and contributing documents are brought in line with the relay reset codes, rendezvous and LAN discovery behaviour, and what the web console stores.
 
 ---
 
