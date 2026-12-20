@@ -59,17 +59,29 @@ cargo install --path crates/infermesh-cli
 
 This builds the release binary and copies it to `~/.cargo/bin/infermesh`.
 
+Prebuilt binaries for Linux (x86_64), macOS (Apple silicon and Intel) and
+Windows (x86_64) are attached to each
+[release](https://github.com/will-bates11/infermesh/releases), as an archive
+and as a raw binary with a `.sha256` and a detached Ed25519 `.sig`. A binary
+installed that way updates itself with `infermesh self-update`.
+
 ### Docker
 
-Build and run a node in a container. The image auto-generates a node identity
-on first start, so a single command gets you a running proxy:
+Run a node in a container. The image auto-generates a node identity on first
+start, so a single command gets you a running proxy. Each release publishes a
+multi-arch image (linux/amd64 and linux/arm64) to
+`ghcr.io/will-bates11/infermesh`, tagged with the version; `latest` follows
+stable releases:
 
 ```bash
-docker build -t infermesh .
 docker run --rm -p 8080:8080 -p 9990:9990/udp \
   -v infermesh-data:/home/infermesh/.infermesh \
-  infermesh start --host 0.0.0.0 --ollama-url http://host.docker.internal:11434
+  ghcr.io/will-bates11/infermesh:latest \
+  start --host 0.0.0.0 --ollama-url http://host.docker.internal:11434
 ```
+
+To build the image from a checkout instead, run `docker build -t infermesh .`
+and use `infermesh` as the image name.
 
 Or with Compose (`docker compose up --build`), which wires the ports, a
 persistent volume for `~/.infermesh`, and `host.docker.internal` for reaching an
@@ -422,12 +434,6 @@ infermesh completions fish > ~/.config/fish/completions/infermesh.fish
 ```
 
 ### `infermesh self-update`
-
-> **Not usable yet.** No release has been published, and no release public
-> key is embedded in the source, so every current build refuses to install
-> an update. Until the first signed release, update by rebuilding from source
-> (`cargo install --path crates/infermesh-cli`). The rest of this section
-> describes how the command behaves once releases exist.
 
 Download the latest released binary for this platform from the project's
 GitHub Releases, verify its sha256 (transit integrity) **and its Ed25519
