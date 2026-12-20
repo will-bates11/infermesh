@@ -6,6 +6,10 @@ All notable changes to InferMesh are documented here.
 
 ## [Unreleased]
 
+---
+
+## [0.1.3] - 2026-12-20
+
 ### Added
 
 - The mesh listener accepts IPv6 as well as IPv4, on one socket. An invite could always carry an IPv6 address, but nothing was listening on one. A host with no IPv6 stack falls back to IPv4 and logs a warning.
