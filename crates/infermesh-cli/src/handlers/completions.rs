@@ -362,7 +362,7 @@ async fn handle_mesh_completion(
 
         let node = peer.capabilities.node_name.as_str();
         let route_model = crate::handlers::common::route_model_name(&peer.capabilities, &req.model);
-        let score = peer.metrics.score();
+        let score = peer.metrics.score_with_weights(mesh.score_weights());
         tracing::info!(
             model = %req.model,
             peer = %node,

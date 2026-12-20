@@ -807,6 +807,12 @@ impl Mesh {
         self.routing_log.total()
     }
 
+    /// The routing weights this node ranks peers with, so a caller recording
+    /// a decision scores it the way the ranking did.
+    pub fn score_weights(&self) -> &ScoreWeights {
+        &self.score_weights
+    }
+
     /// Recent mesh routing decisions, newest first.
     pub fn recent_routes(&self) -> Vec<crate::routing_log::RouteRecord> {
         self.routing_log.recent()

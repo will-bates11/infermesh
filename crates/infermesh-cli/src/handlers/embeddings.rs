@@ -141,7 +141,7 @@ async fn mesh_embeddings(
         let node = peer.capabilities.node_name.as_str();
         // Taken before the request starts, as chat and completions do, so the
         // logged score is the one the routing decision was made on.
-        let score = peer.metrics.score();
+        let score = peer.metrics.score_with_weights(mesh.score_weights());
         let route_model =
             crate::handlers::common::route_model_name(&peer.capabilities, &ollama_req.model);
         let model = route_model.as_str();

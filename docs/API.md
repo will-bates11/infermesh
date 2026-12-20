@@ -850,7 +850,7 @@ That is enough to pick a model and see whether the mesh is up. It leaves out `pe
 | `peers[].metrics.consecutive_failures` | int | Failures since the last success. Returns to zero on the next success |
 | `local_models` | array | Models available on the local backend |
 | `mesh_models` | array | Models this node can route to through the mesh |
-| `recent_routes` | array | The most recent mesh routing decisions (up to 50), newest first: `model`, the `peer` chosen, its measured `score` at that moment (computed with the default weights, whatever `[mesh.routing]` sets), whether the attempt succeeded (`ok`), and `unix_secs` |
+| `recent_routes` | array | The most recent mesh routing decisions (up to 50), newest first: `model`, the `peer` chosen, its measured `score` at that moment (computed with the node's `[mesh.routing]` weights, without the per-model cold and CPU-only penalties), whether the attempt succeeded (`ok`), and `unix_secs` |
 | `auth_keys` | array | Per-key usage since the daemon started: `name`, `scope`, `rate_per_minute` (null when the key has no quota), `requests`, `prompt_tokens`, `completion_tokens`. Present only when keys are configured. Key values are never included |
 
 `mesh_models` covers both models a connected peer serves itself and models

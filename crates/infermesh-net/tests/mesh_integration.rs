@@ -1461,3 +1461,40 @@ async fn retry_connects_a_saved_peer_that_came_up_later() {
     assert_eq!(mesh.peer_count().await, 1);
     assert_eq!(mesh.connected_peers().await[0].node_name, "late");
 }
+
+/// The routing log scores a decision with the weights the node was started
+/// with. Recording it with the defaults made the log disagree with the peer
+/// table on any node that tunes `[mesh.routing]`.
+#[tokio::test]
+async fn score_weights_are_the_configured_ones() {
+    init_crypto();
+    let backend: Arc<dyn infermesh_core::backend::Backend> = Arc::new(
+        infermesh_core::backend_ollama::OllamaBackend::new("http://localhost:11434").unwrap(),
+    );
+    let weights = infermesh_net::metrics::ScoreWeights {
+        active_request_penalty_ms: 1234,
+        ..Default::default()
+    };
+    let mesh = Mesh::new(
+        NodeIdentity::generate(),
+        "127.0.0.1:0".parse().unwrap(),
+        "tuned".to_string(),
+        backend,
+        None,
+        true,
+        weights,
+        None,
+        infermesh_net::transport::TransportTimeouts::default(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(mesh.score_weights().active_request_penalty_ms, 1234);
+    let metrics = infermesh_net::metrics::PeerMetrics::default();
+    let _in_flight = metrics.start_request();
+    assert_ne!(
+        metrics.score_with_weights(mesh.score_weights()),
+        metrics.score(),
+        "a tuned weight must change the recorded score"
+    );
+}
