@@ -8,6 +8,8 @@ All notable changes to InferMesh are documented here.
 
 ### Added
 
+- The release signing public key is embedded in the binary, so `infermesh self-update` can verify a signed release. No release has been published yet.
+
 - A workflow (`.github/workflows/docker.yml`) that builds the container image for linux/amd64 and linux/arm64 on a `vX.Y.Z` tag and pushes it to `ghcr.io/will-bates11/infermesh`, tagged with the version, and with `latest` for a tag that is not a pre-release. Each architecture builds on a runner of its own architecture. It has not run yet: no tag has been pushed, so no image is published.
 
 - `infermesh models pull --peer` reaches a node one hop past a connected peer, so a spoke of a hub-and-spoke mesh can provision another spoke. The peer in between forwards the request and streams the progress back, under the same hop limit and loop guard as forwarded inference. `--peer` (and `peer` on `POST /v1/models/pull`) now takes a node name, a fingerprint or a full public key; a name shared by two nodes is an error that lists both, never a guess. An unknown node gets a `404` listing the nodes that can be reached and through which peer. `--anywhere` still picks a connected peer only.

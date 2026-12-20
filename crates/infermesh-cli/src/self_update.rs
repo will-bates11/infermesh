@@ -13,9 +13,9 @@
 //! so anyone able to replace release assets could replace both. The detached
 //! signature is the authenticity gate: it is verified against
 //! `RELEASE_PUBLIC_KEY_HEX`, a key baked into this binary at build time, so a
-//! tampered or attacker-substituted download is rejected before install. If
-//! no signing key is embedded (the default for source builds), self-update
-//! fails closed rather than installing an unverifiable binary.
+//! tampered or attacker-substituted download is rejected before install. A
+//! build with no key embedded (a fork that blanks the constant) fails closed
+//! rather than installing an unverifiable binary.
 //!
 //! Replacement strategy is OS-aware:
 //!
@@ -44,20 +44,22 @@ const UPDATE_REPO: &str = "will-bates11/infermesh";
 const USER_AGENT: &str = "infermesh-self-update";
 
 /// Ed25519 public key (64 lowercase hex chars = 32 bytes) that release
-/// artifacts are signed with. **Empty until an operator provisions release
-/// signing.**
+/// artifacts are signed with. The private half exists only as the
+/// `INFERMESH_RELEASE_SIGNING_KEY` GitHub Actions secret, which the release
+/// workflow signs each raw binary with.
 ///
-/// To enable signed self-update, generate a keypair once with
+/// Rotating the key: generate a keypair with
 /// `openssl genpkey -algorithm ed25519 -out infermesh-release.pem`, extract the
 /// 32-byte public key as hex with
 /// `openssl pkey -in infermesh-release.pem -pubout -outform DER | tail -c 32 | xxd -p -c 64`
-/// and paste it here, then store the private-key PEM as the
-/// `INFERMESH_RELEASE_SIGNING_KEY` GitHub Actions secret (the release workflow
-/// signs each raw binary with it).
+/// and paste it here, then replace the secret with the new private-key PEM.
+/// Binaries built before the rotation only trust the old key, so they cannot
+/// self-update to a release signed with the new one and must be reinstalled.
 ///
-/// While this is empty, `self-update` refuses to install anything (fail
-/// closed) rather than trusting a binary it cannot authenticate.
-const RELEASE_PUBLIC_KEY_HEX: &str = "";
+/// If this is empty, `self-update` refuses to install anything (fail closed)
+/// rather than trusting a binary it cannot authenticate.
+const RELEASE_PUBLIC_KEY_HEX: &str =
+    "9d2e9cb039c8871e1cd3c94f8641d8fa9590edd3ec9297e750f1b40b01c837bd";
 
 /// Whether `host` is one the updater will download release assets from.
 /// GitHub serves the releases API from github.com and redirects asset
@@ -89,7 +91,11 @@ fn validate_download_url(url: &str) -> Result<()> {
 /// when no key is configured or it is malformed, so callers never proceed to
 /// install an unverifiable binary.
 fn release_public_key() -> Result<VerifyingKey> {
-    let hex = RELEASE_PUBLIC_KEY_HEX.trim();
+    parse_release_public_key(RELEASE_PUBLIC_KEY_HEX)
+}
+
+fn parse_release_public_key(hex: &str) -> Result<VerifyingKey> {
+    let hex = hex.trim();
     if hex.is_empty() {
         return Err(anyhow!(
             "this build has no release signing key embedded, so self-update cannot verify a \
@@ -815,10 +821,20 @@ mod tests {
 
     #[test]
     fn release_public_key_fails_closed_when_unconfigured() {
-        // The shipped constant is empty until an operator provisions signing,
-        // so the verifier must refuse rather than admit an unsigned binary.
-        assert!(RELEASE_PUBLIC_KEY_HEX.is_empty());
-        assert!(release_public_key().is_err());
+        // A build with the key blanked must refuse rather than admit an
+        // unsigned binary, and a malformed key must not be read as "no check".
+        assert!(parse_release_public_key("").is_err());
+        assert!(parse_release_public_key("   ").is_err());
+        assert!(parse_release_public_key("abcd").is_err());
+        assert!(parse_release_public_key(&"zz".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn embedded_release_public_key_is_a_valid_ed25519_key() {
+        // A typo in the constant would make every self-update fail, and would
+        // only be noticed after a release shipped with it.
+        assert_eq!(RELEASE_PUBLIC_KEY_HEX.len(), 64);
+        assert!(release_public_key().is_ok());
     }
 
     #[test]

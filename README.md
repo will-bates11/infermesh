@@ -444,11 +444,11 @@ The release workflow publishes human-friendly archives (`.tar.gz` /
 it never has to unpack archives. Restart any running daemon after updating
 to pick up the new code.
 
-Self-update **fails closed**: a build with no embedded release public key
-(every build today) refuses to install rather than trust an unverifiable
-download. See `RELEASE_PUBLIC_KEY_HEX` in
-`crates/infermesh-cli/src/self_update.rs` for how to provision release
-signing.
+Every download is checked against the release public key embedded in the
+binary (`RELEASE_PUBLIC_KEY_HEX` in
+`crates/infermesh-cli/src/self_update.rs`) before it is installed.
+Self-update **fails closed**: a binary whose signature does not verify is
+never installed, and a build with the key removed refuses to update at all.
 
 Self-update is for binaries you installed yourself. No Homebrew, Scoop or
 winget package of InferMesh exists yet; the check below is in place for when
@@ -666,10 +666,10 @@ publish for each platform:
 - the raw binary with its own `.sha256` and a detached Ed25519 `.sig`, which is
   what `infermesh self-update` downloads and verifies.
 
-Signing requires the `INFERMESH_RELEASE_SIGNING_KEY` repository secret, and the
-matching public key has to be embedded as `RELEASE_PUBLIC_KEY_HEX` in
-`crates/infermesh-cli/src/self_update.rs` before the tag is cut. The workflow
-fails closed if the secret is unset rather than publishing unsigned binaries.
+Signing uses the `INFERMESH_RELEASE_SIGNING_KEY` repository secret; the matching
+public key is embedded as `RELEASE_PUBLIC_KEY_HEX` in
+`crates/infermesh-cli/src/self_update.rs`. The workflow fails closed if the
+secret is unset rather than publishing unsigned binaries.
 
 ## Benchmarks
 
