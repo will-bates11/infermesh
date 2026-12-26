@@ -35,6 +35,10 @@ fn free_mesh_port() -> u16 {
                 .port();
         };
         let port = v6.local_addr().unwrap().port();
+        // On Linux and macOS that socket already holds the IPv4 side of the
+        // port. Release it before checking IPv4, which is the side Windows
+        // leaves unchecked.
+        drop(v6);
         if UdpSocket::bind(("0.0.0.0", port)).is_ok() {
             return port;
         }
