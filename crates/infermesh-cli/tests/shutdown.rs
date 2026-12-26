@@ -21,6 +21,27 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// A UDP port free for both families a moment ago. The daemon binds its mesh
+/// port for IPv4 and IPv6 together, so a port that is free on IPv4 alone can
+/// still be held by another test's daemon through IPv6.
+fn free_mesh_port() -> u16 {
+    for _ in 0..50 {
+        let Ok(v6) = UdpSocket::bind("[::]:0") else {
+            // No IPv6 on this host: the daemon falls back to IPv4 as well.
+            return UdpSocket::bind("0.0.0.0:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+        };
+        let port = v6.local_addr().unwrap().port();
+        if UdpSocket::bind(("0.0.0.0", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no UDP port free on both IPv4 and IPv6");
+}
+
 /// A stand-in Ollama that lists one model and streams a chat reply as
 /// `chunks` pieces, `gap` apart. Enough chunks and it outlasts any test.
 fn slow_backend(chunks: usize, gap: Duration) -> String {
@@ -112,11 +133,7 @@ fn start(data_dir: &Path, backend: &str, drain_secs: u64) -> (KillOnDrop, u16) {
         .local_addr()
         .unwrap()
         .port();
-    let mesh_port = UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let mesh_port = free_mesh_port();
     let child = Command::new(BIN)
         .arg("--data-dir")
         .arg(data_dir)

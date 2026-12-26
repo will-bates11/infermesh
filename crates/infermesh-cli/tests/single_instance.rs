@@ -11,14 +11,31 @@ use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_infermesh");
 
+/// A UDP port free for both families a moment ago. The daemon binds its mesh
+/// port for IPv4 and IPv6 together, so a port that is free on IPv4 alone can
+/// still be held by another test's daemon through IPv6.
+fn free_mesh_port() -> u16 {
+    for _ in 0..50 {
+        let Ok(v6) = UdpSocket::bind("[::]:0") else {
+            // No IPv6 on this host: the daemon falls back to IPv4 as well.
+            return UdpSocket::bind("0.0.0.0:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+        };
+        let port = v6.local_addr().unwrap().port();
+        if UdpSocket::bind(("0.0.0.0", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no UDP port free on both IPv4 and IPv6");
+}
+
 /// A TCP port and a UDP port that were free a moment ago.
 fn free_ports() -> (u16, u16) {
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-    (
-        tcp.local_addr().unwrap().port(),
-        udp.local_addr().unwrap().port(),
-    )
+    (tcp.local_addr().unwrap().port(), free_mesh_port())
 }
 
 fn start(data_dir: &Path) -> Child {
