@@ -6,6 +6,10 @@ All notable changes to InferMesh are documented here.
 
 ## [Unreleased]
 
+---
+
+## [0.1.4] - 2026-12-26
+
 ### Changed
 
 - Dependencies: rustls 0.23.49, quinn 0.11.12, socket2 0.6.5 and rand 0.10.5. The rustls update carries two TLS 1.3 and QUIC handshake fixes from 0.23.47. The mesh keeps the *ring* cryptography provider, which rustls now marks deprecated for lacking post-quantum key exchange.
