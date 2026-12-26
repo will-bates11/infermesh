@@ -141,7 +141,9 @@ pub fn build_server_config(
         pending_punch_keys,
         accept_any,
     });
-    let mut tls_config = rustls::ServerConfig::builder()
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TransportError::Tls(e.to_string()))?
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(vec![node_cert.cert_der()], node_cert.private_key_der())
         .map_err(|e| TransportError::Tls(e.to_string()))?;
@@ -174,7 +176,9 @@ pub fn build_client_config(
 ) -> Result<quinn::ClientConfig, TransportError> {
     let verifier = Arc::new(PeerKeyVerifier { expected_peer_key });
 
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TransportError::Tls(e.to_string()))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(vec![node_cert.cert_der()], node_cert.private_key_der())
@@ -198,6 +202,20 @@ pub fn build_client_config(
     client_config.transport_config(Arc::new(transport));
 
     Ok(client_config)
+}
+
+/// The cryptography the mesh's TLS runs on. It is named in this one place and
+/// passed to each TLS config, instead of being whatever the process installed
+/// as its default.
+///
+/// rustls marks the *ring* provider deprecated because it has no post-quantum
+/// key exchange, which only aws-lc-rs offers. ring is still maintained and is
+/// not known to be unsafe. Moving to aws-lc-rs brings a C library, and with
+/// it a C toolchain in every release build, so it is a decision of its own
+/// and not something a patch update should make.
+#[allow(deprecated)]
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 /// Start a QUIC endpoint that can both listen and connect.

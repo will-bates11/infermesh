@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 fn init_crypto() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = infermesh_net::transport::crypto_provider().install_default();
 }
 
 async fn make_mesh(name: &str) -> Mesh {

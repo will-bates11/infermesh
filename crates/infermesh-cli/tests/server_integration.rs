@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 fn init_crypto() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = infermesh_net::transport::crypto_provider().install_default();
 }
 
 fn no_mesh_state(ollama_url: &str) -> AppState {

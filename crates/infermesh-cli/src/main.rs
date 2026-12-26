@@ -718,7 +718,7 @@ async fn main() {
 async fn run() -> Result<()> {
     // Install rustls crypto provider (ring) explicitly since both ring
     // and aws-lc-rs may be pulled in transitively.
-    rustls::crypto::ring::default_provider()
+    infermesh_net::transport::crypto_provider()
         .install_default()
         .map_err(|_| anyhow!("failed to install rustls crypto provider"))?;
 
